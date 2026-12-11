@@ -227,6 +227,11 @@ pub mut:
 	stat_engram_lat_us u64 // submit -> completion latency (stall + hidding time)
 	stat_gpu_us        u64
 
+	// --profile: pinned-expert hit accounting (reset in clear_profile).
+	pin_hits   u64
+	pin_total  u64
+	ncpu_hist  [9]u64
+
 	// prefill stage totals (wall clock, incl. any blocking syncs in the group)
 	pf_stat_hc_us   u64
 	pf_stat_attn_us u64
@@ -1094,6 +1099,10 @@ fn (mut m Model) run_moe(l int, x_in u64) ! {
 
 	if m.n_pinned == 0 {
 		// ---- untouched CPU-only path (n_pinned == 0) ----
+		if m.profile {
+			m.pin_total += u64(top_k)
+			m.ncpu_hist[top_k] += 1
+		}
 		t_cpu0 := C.qw4_now_us()
 		rc := C.avx2_moe_layer(m.cpu_pool, a.expert_quant, layer_exp, a.h_moe_pkt,
 			unsafe { &f32(a.h_y_delta) })
@@ -1133,6 +1142,11 @@ fn (mut m Model) run_moe(l int, x_in u64) ! {
 			miss_w[mm] = rws[e]
 			mm++
 		}
+	}
+	if m.profile {
+		m.pin_total += u64(top_k)
+		m.pin_hits += u64(kk)
+		m.ncpu_hist[mm] += 1
 	}
 	t_add := C.qw4_now_us()
 	if kk == 0 {
@@ -2758,6 +2772,9 @@ fn (mut m Model) clear_profile() {
 	m.prof_gdn_ng_us = 0
 	m.prof_gdn_step_us = 0
 	m.prof_gdn_out_us = 0
+	m.pin_hits = 0
+	m.pin_total = 0
+	m.ncpu_hist = [9]u64{}
 }
 
 fn (mut m Model) print_profile(nf f64) {
@@ -2791,6 +2808,16 @@ fn (mut m Model) print_profile(nf f64) {
 		}
 	}
 	println('  ${pad('sum', 15)} ${f64(sum) / 1e3 / nf:8.2f} ms')
+	if m.pin_total > 0 {
+		hitp := f64(m.pin_hits) / f64(m.pin_total) * 100.0
+		mut hist := ''
+		for b in 0 .. m.ncpu_hist.len {
+			if m.ncpu_hist[b] > 0 {
+				hist += ' ${b}:${m.ncpu_hist[b]}'
+			}
+		}
+		println('  ${pad('pin', 15)} hits=${m.pin_hits}/${m.pin_total} (${hitp:.1f}%) n_pinned=${m.n_pinned} n_cpu hist:${hist}')
+	}
 }
 
 fn (mut m Model) gen_streamed(n int, temp f32, seed u64, stop bool, ids []u32) !int {

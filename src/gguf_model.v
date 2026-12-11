@@ -1338,6 +1338,17 @@ fn gguf_moe_step(drv &CudaDriver, kt &KernelTable, g &GgufMoe, layer int, gate_i
 			}
 		}
 	}
+	if prof.track_on {
+		pinnable := gt == .iq3_s && ut == .iq3_s && dt == .iq3_s
+		unsafe {
+			prof.moe_total += u64(top_k)
+			if pinnable {
+				prof.moe_pinnable += u64(top_k)
+			}
+			prof.moe_hits += u64(n_gpu)
+			prof.ncpu_hist[n_cpu] += 1
+		}
+	}
 
 	// GPU-pinned experts (all IQ3_S): gate/up -> SiLU -> down -> weighted sum.
 	// Enqueued on compute before the CPU pool call so the two run concurrently.
@@ -1797,6 +1808,12 @@ pub mut:
 	moe_gpu u64
 	moe_cpu u64
 	head    u64
+	// Pinned-expert hit accounting (--gguf-profile), decode steps only.
+	track_on     bool
+	moe_hits     u64
+	moe_pinnable u64 // routed calls on full-IQ3_S (pinnable) layers
+	moe_total    u64 // routed calls on all 40 layers
+	ncpu_hist    [9]u64
 }
 
 struct GgufLayer {
@@ -2425,6 +2442,21 @@ fn (mut rt GgufRuntime) forward_token(tok u32, temp f32) !u32 {
 fn (mut rt GgufRuntime) profile_report(n int) {
 	nf := if n > 0 { f64(n) } else { 1.0 }
 	println('  hc=${f64(rt.prof.hc) / 1e3 / nf:.2f} gdn=${f64(rt.prof.gdn) / 1e3 / nf:.2f} qsa=${f64(rt.prof.qsa) / 1e3 / nf:.2f} ple=${f64(rt.prof.ple) / 1e3 / nf:.2f} moe_cpu=${f64(rt.prof.moe_cpu) / 1e3 / nf:.2f} moe_gpu=${f64(rt.prof.moe_gpu) / 1e3 / nf:.2f} head=${f64(rt.prof.head) / 1e3 / nf:.2f} ms/token')
+	if rt.prof.moe_total > 0 {
+		hitp := if rt.prof.moe_pinnable > 0 {
+			f64(rt.prof.moe_hits) / f64(rt.prof.moe_pinnable) * 100.0
+		} else {
+			f64(0)
+		}
+		cov := f64(rt.prof.moe_hits) / f64(rt.prof.moe_total) * 100.0
+		mut hist := ''
+		for b in 0 .. rt.prof.ncpu_hist.len {
+			if rt.prof.ncpu_hist[b] > 0 {
+				hist += ' ${b}:${rt.prof.ncpu_hist[b]}'
+			}
+		}
+		println('  pin hits=${rt.prof.moe_hits}/${rt.prof.moe_pinnable} pinnable_calls (${hitp:.1f}%) coverage=${cov:.1f}% of ${rt.prof.moe_total} n_pinned=${rt.moe.pin_count} n_cpu hist:${hist}')
+	}
 }
 
 fn gguf_vmswap_kb() int {
@@ -2571,6 +2603,7 @@ fn run_gguf_profile(path string, ids []int, n int, engram string, ctx int, pin_m
 		last = rt.forward_token(u32(id), f32(0))!
 	}
 	rt.prof.prof_on = true
+	rt.prof.track_on = true
 	mut t0 := C.qw4_now_us()
 	for _ in 0 .. n {
 		println('TOK ${last}')
