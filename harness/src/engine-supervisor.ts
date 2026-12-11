@@ -10,7 +10,7 @@
  * control is disabled with `QWEN4_CONTROL=0`.
  */
 
-import { existsSync, rmSync, statSync } from "node:fs";
+import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
 
 export type EngineState = "stopped" | "starting" | "running" | "stopping" | "error";
 
@@ -23,13 +23,17 @@ export interface EngineStatus {
   started_at: number | null;
   uptime_s: number | null;
   socket: string;
+  /** Artifact path the engine is (or will be) started from. */
+  core?: string | null;
+  /** Candidate artifacts discovered on this host (.q4e / .gguf). */
+  artifacts?: string[];
   error: string | null;
   last_line: string | null;
   log: string[];
 }
 
 export interface EngineControl {
-  start(): Promise<EngineStatus>;
+  start(core?: string): Promise<EngineStatus>;
   stop(): Promise<EngineStatus>;
   restart(): Promise<EngineStatus>;
   status(): EngineStatus;
@@ -62,9 +66,32 @@ interface ChildProc {
 const DEFAULT_MAX_LOG_LINES = 200;
 const STOP_GRACE_MS = 8000;
 
+/** Candidate engine artifacts on this host: env overrides + `~/qwen4/*.{q4e,gguf}`. */
+function discoverArtifacts(primary: string): string[] {
+  const out = new Set<string>();
+  const add = (p?: string | null) => {
+    if (p && p.trim() !== "" && existsSync(p)) out.add(p);
+  };
+  const home = process.env["HOME"] ?? "";
+  add(process.env["QWEN4_CORE"]);
+  add(process.env["QWEN4_GGUF"]);
+  add(primary);
+  add(`${home}/qwen4/qwen4_core.q4e`);
+  for (const p of (process.env["QWEN4_ARTIFACTS"] ?? "").split(":")) add(p);
+  try {
+    for (const f of readdirSync(`${home}/qwen4`)) {
+      if (f.endsWith(".gguf") || f.endsWith(".q4e")) add(`${home}/qwen4/${f}`);
+    }
+  } catch {
+    // no ~/qwen4 directory; env/defaults above still apply
+  }
+  return [...out];
+}
+
 export class EngineSupervisor implements EngineControl {
   private readonly bin: string;
-  private readonly core: string;
+  private core: string;
+  private readonly artifacts: string[];
   private readonly tokenizerBin: string;
   private readonly socket: string;
   private readonly threads: number;
@@ -86,6 +113,7 @@ export class EngineSupervisor implements EngineControl {
   constructor(config: EngineSupervisorConfig) {
     this.bin = config.bin;
     this.core = config.core;
+    this.artifacts = discoverArtifacts(config.core);
     this.tokenizerBin = config.tokenizerBin;
     this.socket = config.socket;
     this.threads = config.threads;
@@ -110,13 +138,19 @@ export class EngineSupervisor implements EngineControl {
       started_at: this.startedAt,
       uptime_s: uptime,
       socket: this.socket,
+      core: this.core,
+      artifacts: this.artifacts,
       error: this.error,
       last_line: this.lastLine,
       log: this.log.slice(-100),
     };
   }
 
-  async start(): Promise<EngineStatus> {
+  async start(core?: string): Promise<EngineStatus> {
+    if (core !== undefined && core.trim() !== "") {
+      // Select the engine by artifact: .q4e vs .gguf is inferred by --serve-uds.
+      this.core = core.trim();
+    }
     if (this.proc !== null) return this.status();
     if (this.isConnected()) {
       // An engine started outside the gateway is already serving the socket.
@@ -227,7 +261,7 @@ export class EngineSupervisor implements EngineControl {
     if (this.log.length > this.maxLogLines) this.log.shift();
     this.lastLine = text;
 
-    const ctx = /arena: ctx=(\d+)/.exec(text);
+    const ctx = /ctx=(\d+)/.exec(text);
     if (ctx !== null) this.ctx = Number(ctx[1]);
 
     if (text.includes("READY uds=")) {

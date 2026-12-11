@@ -91,9 +91,11 @@ identical Engram/tokenizer and greedy decoding:
 | peak host RSS | **2.7 GiB** | 13.3 GiB |
 
 **Keep both:** `.q4e` is the fast path (~1.9× decode); IQ3_XXS is the quality /
-low-host-RAM path (~10% lower PPL, ~5× less RSS) at equal VRAM. The gateway/HUD below
-spawns the `.q4e` UDS engine (`bin/qwen4_serve`); drive GGUF through `--gguf-serve` or
-`chat.py --core model.gguf`. Full CLI examples: `docs/GGUF_USAGE.md`.
+low-host-RAM path (~10% lower PPL, ~5× less RSS) at equal VRAM. The gateway/HUD
+selects the engine by **artifact**: its Engine Control card lists the `.q4e` and
+`.gguf` files found on the host, and `bin/qwen4_serve --serve-uds` infers the engine
+from the extension — so pointing `QWEN4_CORE` at a `.gguf` serves IQ3_XXS over the
+same socket. Full CLI examples: `docs/GGUF_USAGE.md`.
 
 ## Run
 

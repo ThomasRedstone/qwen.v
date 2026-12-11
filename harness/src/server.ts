@@ -285,6 +285,8 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
       started_at: s.started_at,
       uptime_s: s.uptime_s,
       socket: s.socket,
+      core: s.core ?? null,
+      artifacts: s.artifacts ?? [],
       error: s.error,
       last_line: s.last_line,
       log: s.log.slice(-40),
@@ -1010,7 +1012,14 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
           if (control === null) {
             throw new HttpError(404, "control_disabled", "engine control is disabled (QWEN4_CONTROL=0)");
           }
-          await control.start();
+          let core: string | undefined;
+          try {
+            const body = (await req.json()) as { core?: unknown } | null;
+            if (body && typeof body.core === "string") core = body.core;
+          } catch {
+            // Start accepts an optional {"core": "..."} body; absent is fine.
+          }
+          await control.start(core);
           return respond(json({ ok: true, ...controlView() }));
         }
 

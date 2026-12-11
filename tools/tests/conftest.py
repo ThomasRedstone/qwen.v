@@ -39,6 +39,11 @@ def vbin(tmp_path_factory):
         shutil.copy(f, d / f.name)
     for f in SRC.glob("*.h"):
         shutil.copy(f, d / f.name)
+    # V subpackages (`uds`, `prefix`) live in nested dirs; `import uds` resolves
+    # via the module tree, so copy every source subdirectory alongside.
+    for sub in SRC.iterdir():
+        if sub.is_dir() and any(sub.glob("*.v")):
+            shutil.copytree(sub, d / sub.name)
 
     # The routed-expert C object must sit next to the copied sources so the
     # generated `#flag @VMODROOT/avx2_moe.o` resolves to it.

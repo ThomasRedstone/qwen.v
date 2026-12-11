@@ -227,6 +227,113 @@ fn run_uds_session(core string, tokenizer_path string, threads int, socket_path 
 	eng.close()
 }
 
+// GGUF arm of `--serve-uds`: same NDJSON protocol, but the forward path is the
+// IQ3_XXS GGUF runtime (`gguf_runtime_open` / `forward_token`). The engine is
+// chosen by the artifact extension, so the HUD and `run-local.sh` select it just
+// by pointing `QWEN4_CORE` at a `.gguf`. No incremental prefix cache here, so
+// every request cold-prefills.
+fn run_uds_gguf_request(mut server uds.Server, mut rt GgufRuntime, req uds.GenerateRequest) {
+	if req.prompt_ids.len == 0 {
+		server.send_error(req.req_id, 'unsupported',
+			'prompt_ids required: start the gateway with QWEN4_TOKENIZER')
+		return
+	}
+	rt.reset() or {
+		server.send_error(req.req_id, 'internal', err.str())
+		return
+	}
+	t0 := C.qw4_now_us()
+	mut next := u32(0)
+	for id in req.prompt_ids {
+		next = rt.forward_token(id, f32(0)) or {
+			server.send_error(req.req_id, 'internal', err.str())
+			return
+		}
+	}
+	server.send_progress(req.req_id, req.prompt_ids.len, req.prompt_ids.len)
+	mut emitted := 0
+	mut completed := false
+	for {
+		if server.cancelled() {
+			server.send_done(req.req_id, 'abort', emitted, req.prompt_ids.len, uds_elapsed_ms(t0))
+			return
+		}
+		if next == gen_eos_token || next == gen_im_end_token {
+			completed = true
+			server.send_done(req.req_id, 'stop', emitted, req.prompt_ids.len, uds_elapsed_ms(t0))
+			break
+		}
+		server.send_token(req.req_id, next, true, rt.pos, -1)
+		emitted++
+		if emitted >= req.max_tokens {
+			completed = true
+			server.send_done(req.req_id, 'length', emitted, req.prompt_ids.len, uds_elapsed_ms(t0))
+			break
+		}
+		next = rt.forward_token(next, req.temperature) or {
+			server.send_error(req.req_id, 'internal', err.str())
+			break
+		}
+	}
+	_ = completed
+}
+
+fn run_uds_gguf_session(core string, tokenizer_path string, threads int, socket_path string) {
+	println('artifact: GGUF ${core} threads=${threads}')
+	mut drv := cuda_driver_open() or {
+		println('CUDA init failed: ${err}')
+		exit(1)
+	}
+	drv.load_module() or {
+		println('module load failed: ${err}')
+		exit(1)
+	}
+	mut kt := KernelTable{}
+	kt.resolve(&drv) or {
+		println('kernel resolve failed: ${err}')
+		exit(1)
+	}
+	// Engram: QWEN4_ENGRAM, else a sibling `qwen4_engram.bin`, else none.
+	mut engram := os.getenv_opt('QWEN4_ENGRAM') or { '' }
+	if engram == '' {
+		sib := os.join_path(os.dir(core), 'qwen4_engram.bin')
+		if os.exists(sib) {
+			engram = sib
+		}
+	}
+	if engram == '' {
+		engram = '-'
+	}
+	ctx := os.getenv_opt('QWEN4_CTX') or { '4096' }.int()
+	mut rt := gguf_runtime_open(mut drv, kt, core, engram, threads, ctx, -1, '') or {
+		println('runtime init failed: ${err}')
+		exit(1)
+	}
+	println('engine: ctx=${ctx} quant=IQ3_XXS pin=${rt.moe.pin_count} engram=${engram != '-'}')
+	mut server := uds.new_server(uds.Config{
+		socket_path:    socket_path
+		tokenizer_path: tokenizer_path
+		meta:           uds.Meta{
+			model_id:       'qwen4-35b-a3b-iq3_xxs'
+			quant:          'IQ3_XXS'
+			max_ctx:        ctx
+			engine_version: 'uds-gguf-0.1.0'
+			think_open:     '<think>'
+			think_close:    '</think>'
+		}
+	}) or {
+		println('uds init failed: ${err}')
+		exit(1)
+	}
+	println('READY uds=${socket_path} tokenizer=${tokenizer_path} engram=${engram != '-'}')
+	C.qw4_flush_stdout()
+	for {
+		req := server.next_request() or { break }
+		run_uds_gguf_request(mut server, mut rt, req)
+	}
+	server.stop()
+}
+
 // --uds-echo [socket] [tokenizer.bin]
 //
 // CUDA-free protocol smoke test: answers every generate with the token ids for
@@ -274,5 +381,9 @@ pub fn cmd_serve_uds(rest []string) {
 	} else {
 		os.getenv_opt('QWEN4_ENGINE_SOCKET') or { '/tmp/engine.sock' }
 	}
-	run_uds_session(core, tokenizer, threads, socket_path)
+	if core.to_lower().ends_with('.gguf') {
+		run_uds_gguf_session(core, tokenizer, threads, socket_path)
+	} else {
+		run_uds_session(core, tokenizer, threads, socket_path)
+	}
 }

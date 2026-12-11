@@ -242,6 +242,7 @@
     <div class="debug-head">
       <h2>Engine Control <span class="muted" id="ctrlMeta"></span></h2>
       <div class="debug-actions">
+        <select id="ctrlArtifact" title="engine artifact (.q4e or .gguf)" style="max-width:24rem"></select>
         <span class="pill" id="ctrlState">—</span>
         <button id="ctrlStart" type="button">START</button>
         <button id="ctrlStop" type="button">STOP</button>
@@ -365,7 +366,9 @@
   const ctrlDetail = $("ctrlDetail");
   const ctrlLog = $("ctrlLog");
   const ctrlMeta = $("ctrlMeta");
+  const ctrlArtifact = $("ctrlArtifact");
   let lastCtrlLog = "";
+  let lastArtifactSig = "";
 
   function fmt(value, digits) {
     if (value === null || value === undefined || Number.isNaN(value)) return "—";
@@ -647,6 +650,22 @@
     ctrlStart.disabled = state === "starting" || state === "running" || state === "stopping";
     ctrlStop.disabled = state === "stopped" || state === "stopping";
     ctrlRestart.disabled = state === "starting" || state === "stopping";
+    if (ctrlArtifact && Array.isArray(control.artifacts)) {
+      const arts = control.artifacts;
+      const sig = arts.join("|");
+      if (sig !== lastArtifactSig) {
+        ctrlArtifact.textContent = "";
+        for (const a of arts) {
+          const opt = document.createElement("option");
+          opt.value = a;
+          opt.textContent = a;
+          ctrlArtifact.appendChild(opt);
+        }
+        lastArtifactSig = sig;
+      }
+      if (control.core && arts.includes(control.core)) ctrlArtifact.value = control.core;
+      ctrlArtifact.disabled = state === "starting" || state === "running" || state === "stopping";
+    }
     const lines = Array.isArray(control.log) ? control.log : [];
     const text = lines.length ? lines.join("\n") : "engine not started";
     if (text !== lastCtrlLog) {
@@ -659,7 +678,12 @@
 
   async function controlAction(action) {
     try {
-      const res = await fetch(apiUrl("/control/engine/" + action), { method: "POST" });
+      const opts = { method: "POST" };
+      if (action === "start" && ctrlArtifact && ctrlArtifact.value) {
+        opts.headers = { "content-type": "application/json" };
+        opts.body = JSON.stringify({ core: ctrlArtifact.value });
+      }
+      const res = await fetch(apiUrl("/control/engine/" + action), opts);
       const data = await res.json();
       if (data && data.supported !== undefined) renderControl(data);
     } catch { /* ignore */ }

@@ -10,8 +10,9 @@ afterEach(async () => {
   while (CLEANUPS.length > 0) await CLEANUPS.pop()!();
 });
 
-function fakeControl(): { control: EngineControl; calls: string[] } {
+function fakeControl(): { control: EngineControl; calls: string[]; cores: Array<string | undefined> } {
   const calls: string[] = [];
+  const cores: Array<string | undefined> = [];
   let state: EngineStatus = {
     supported: true,
     state: "stopped",
@@ -25,8 +26,9 @@ function fakeControl(): { control: EngineControl; calls: string[] } {
     last_line: null,
     log: [],
   };
-  const start = async (): Promise<EngineStatus> => {
+  const start = async (core?: string): Promise<EngineStatus> => {
     calls.push("start");
+    cores.push(core);
     state = {
       ...state,
       state: "running",
@@ -63,7 +65,7 @@ function fakeControl(): { control: EngineControl; calls: string[] } {
       calls.push("dispose");
     },
   };
-  return { control, calls };
+  return { control, calls, cores };
 }
 
 async function startGateway(extra: Partial<GatewayConfig>): Promise<Gateway> {
@@ -105,6 +107,18 @@ describe("engine control plane", () => {
     body = (await response.json()) as Record<string, unknown>;
     expect(body["state"]).toBe("stopped");
     expect(calls).toEqual(["start", "stop"]);
+  });
+
+  it("selects the engine artifact from the start body", async () => {
+    const { control, cores } = fakeControl();
+    const gateway = await startGateway({ control });
+    const response = await fetch(`${gateway.url}/control/engine/start`, {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({ core: "/tmp/model.gguf" }),
+    });
+    expect(response.status).toBe(200);
+    expect(cores).toEqual(["/tmp/model.gguf"]);
   });
 
   it("requires auth on the control plane", async () => {

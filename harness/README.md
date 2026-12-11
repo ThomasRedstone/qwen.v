@@ -51,9 +51,12 @@ QWEN4_TOKENIZER=$HOME/qwen4/tokenizer.json bun run start
 
 Or run **only** the gateway and let the HUD drive the engine: open
 `http://127.0.0.1:8000/hud` and use the **Engine Control** card (START / STOP /
-RESTART), or `POST /control/engine/start`. The gateway spawns `bin/qwen4_serve`
-with `QWEN4_CORE`/`QWEN4_TOKENIZER_BIN` and streams its startup log (including
-`arena: ctx=…`) into the card. Set `QWEN4_CONTROL=0` to disable this.
+RESTART), or `POST /control/engine/start`. The card lists the artifacts discovered on
+this host (`.q4e` and `.gguf`); picking one selects the engine, because
+`qwen4_serve --serve-uds` infers GGUF vs `.q4e` from the file extension. A start can
+also carry a body, `POST /control/engine/start {"core":"…"}`. The gateway spawns
+`bin/qwen4_serve` with `QWEN4_CORE`/`QWEN4_TOKENIZER_BIN` and streams its startup log
+(including `ctx=…`) into the card. Set `QWEN4_CONTROL=0` to disable this.
 
 Point an OpenAI-compatible agent at `http://127.0.0.1:8000/v1` with model id
 `qwen4-35b-a3b` (or whatever the engine reports in `meta.model_id`). If
@@ -104,7 +107,10 @@ Point an OpenAI-compatible agent at `http://127.0.0.1:8000/v1` with model id
 | `QWEN4_DEBUG_MAX_BYTES` | `131072` | Per-body cap for the debug log (raise for long agent prompts) |
 | `QWEN4_CONTROL` | `1` | `0` disables HUD start/stop/restart of the engine |
 | `QWEN4_ENGINE_BIN` | `bin/qwen4_serve` | Engine binary the HUD spawns |
-| `QWEN4_CORE` | `$HOME/qwen4/qwen4_core.q4e` | `.q4e` core passed to the spawned engine |
+| `QWEN4_CORE` | `$HOME/qwen4/qwen4_core.q4e` | Default artifact the HUD spawns (`.q4e` **or** `.gguf`) |
+| `QWEN4_GGUF` / `QWEN4_ARTIFACTS` | unset | Extra artifacts to offer in the HUD picker (`QWEN4_ARTIFACTS` is `:`-separated) |
+| `QWEN4_CTX` | `4096` | GGUF UDS context capacity |
+| `QWEN4_ENGRAM` | sibling `qwen4_engram.bin` | GGUF Engram/PLE file |
 | `QWEN4_TOKENIZER_BIN` | `build/tokenizer.bin` | Engine detokenizer sidecar (not `QWEN4_TOKENIZER`) |
 | `QWEN4_THREADS` | `6` | Engine CPU threads |
 | `QWEN4_ALLOW_SWAP` | `1` | `0` omits `--allow-swap` from the spawn |
@@ -128,7 +134,7 @@ embedding.
 | `POST /debug/enable` | Toggle capture at runtime (`{"enabled":true}`) |
 | `POST /debug/clear` | Drop captured exchanges |
 | `GET /control/engine` | Engine supervisor state: state, pid, ctx, ready, log tail |
-| `POST /control/engine/start` | Spawn `qwen4_serve --serve-uds` and wait for it |
+| `POST /control/engine/start` | Spawn `qwen4_serve --serve-uds` (optional `{"core"}` picks the artifact) |
 | `POST /control/engine/stop` | SIGTERM the engine (SIGKILL after 8 s) |
 | `POST /control/engine/restart` | stop + start |
 | `WS /ws/telemetry` | Merged engine/session/host frames, ~10 Hz |

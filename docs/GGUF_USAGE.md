@@ -89,6 +89,25 @@ bin/qwen4_gp107 --gguf-eval-nll "$GGUF" @prompt_ids.txt "$ENGRAM" 4096
 
 Isolated per-signature GEMV bandwidth (`--gguf-bench <model> [iters]`).
 
+## Gateway / HUD (shared UDS)
+
+`bin/qwen4_serve --serve-uds <artifact> build/tokenizer.bin <threads> <sock>` serves
+either engine: it infers GGUF vs `.q4e` from the artifact extension and speaks the
+same NDJSON protocol (`harness/docs/PROTOCOL.md`). So the Bun gateway/HUD selects the
+engine purely by which file it is pointed at:
+
+```sh
+# .q4e
+./bin/qwen4_serve --serve-uds build/full/qwen4_core.q4e build/tokenizer.bin 6 /tmp/engine.sock
+# GGUF (Engram from QWEN4_ENGRAM or a sibling qwen4_engram.bin; ctx from QWEN4_CTX)
+QWEN4_CTX=4096 ./bin/qwen4_serve --serve-uds "$GGUF" build/tokenizer.bin 6 /tmp/engine.sock
+```
+
+The HUD's **Engine Control** card lists the artifacts found under `$HOME/qwen4`
+(plus `QWEN4_CORE` / `QWEN4_GGUF` / `QWEN4_ARTIFACTS`); START sends the selected path
+to `POST /control/engine/start {"core": …}`. The GGUF UDS path cold-prefills each
+request (no incremental prefix cache); `.q4e` keeps its prefix cache.
+
 ## IQ3_S expert pinning
 
 By default the GGUF engine pins the hottest full-IQ3_S routed experts into spare
