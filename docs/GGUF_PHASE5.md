@@ -147,3 +147,63 @@ unsigned grid stays the unsigned dp4a operand, matching AVX2 `dot1_iq3_s`.
 cos/pin-MB/tok-s report — was **not landed in this increment**. The kernel above is the
 verified prerequisite. Measured ceiling: at `--ctx 4096` the Arena-v2 slab leaves
 ~1,100–1,200 MiB (≈ 900 full IQ3_S experts), at `--ctx 32768` ~800–900 MiB (≈ 700).
+
+## Phase 5b (part 2) — static hot-expert VRAM pinning (hybrid GPU/CPU MoE)
+
+Wired the prerequisite `qwen4_gemv_gguf_iq3_s` into a static pin slab so a subset
+of full-IQ3_S routed experts runs **entirely on the GPU, concurrently with the
+6-thread AVX2 CPU misses**.
+
+**What landed**
+
+- `csrc/avx2_moe.c` — `avx2_moe_layer_gguf_n(pool, pkt, n_active, ...)`: evaluates
+  only the first `n_active` `(expert_id, weight)` pairs (the caller compacts the
+  misses into the packet). `n_active == 0` zeroes `y` and does not wake the pool.
+  `avx2_moe_layer_gguf` is now a thin `n_active = 8` wrapper, so `1T == 6T` and all
+  existing MoE tests are untouched.
+- `csrc/aux_sm61.cu` / `csrc/api.h` — `qwen4_axpy_f32(y, x, w, n)` (`y += w*x`) for
+  the per-hit weighted accumulate. `qwen4_axpy_f32` generated cleanly (52 kernels).
+- `src/gguf_model.v` — `GgufMoe` pin slab + flat `pin_slot[40*256]i32`; `gguf_moe_pin()`
+  (auto budget = free VRAM − 384 MiB, `--gguf-pin-mb 0` disables, `-1`/default auto);
+  `--gguf-pin-order <file>` frequency table; `gguf_moe_step(layer, ...)` partitions the
+  8 routed ids into GPU hits (`pin_slot >= 0`) and CPU misses, enqueues the GPU hits
+  (gate/up → `swiglu_f32` → `quant_q8_1` → down → `axpy`) on the compute stream, then
+  runs `avx2_moe_layer_gguf_n(n_cpu)` on the pool **while the GPU works**, and sums
+  `sdown + h_y + y_gpu` with two `add_residual`s.
+- `--gguf-trace-router <gguf> <ids|@file> <n> <out> [engram] [ctx]` — counts real router
+  selections per full-IQ3_S layer during a real forward and writes `layer expert count`.
+- `tools/tests/test_gguf.py::test_gguf_moe_pin_parity` — all-IQ3_S synthetic model,
+  logits with `--gguf-pin-mb 0` vs pinned; asserts the pin engages and the two agree.
+
+**Hot-expert trace (real IQ3_XXS).** Encoded a 1,122-token mixed prose+code prompt
+(`harness/src/tokenizer.ts`), ran it through the real model with pinning off:
+**3,779 distinct (layer, expert) pairs, 152,592 selections** over the 17 full layers.
+The distribution is strongly skewed — the top 912 experts (the max that fits at
+`ctx 4096`) cover **72.3% of full-layer routed calls** (98 of 136 per token), vs ~0%
+for the uniform `0..K` fallback. Trace: `build/ref/iq3_router_freq.txt` (generated,
+gitignored — regenerate with `--gguf-trace-router`).
+
+**Measured (`ctx 4096`, 24-token profile, same method as the Phase 4b baseline)**
+
+| config | `moe_cpu` ms/tok | `moe_gpu` | tok/s |
+| --- | --- | --- | --- |
+| `--gguf-pin-mb 0` (CPU only) | 49.1 / 51.8 | 2.8 | 11.2 / 10.9 |
+| `--gguf-pin-order …/iq3_router_freq.txt` | 45.3 / 47.5 | 2.8 | 11.7 / 11.4 |
+
+`hc/gdn/qsa/ple/head` are unchanged; `moe_gpu` is unchanged because the pinned GEMVs
+run inside the CPU interval and are fully hidden. Pin slab: **912 experts, 1,175.6 MiB**;
+peak VRAM **3,650 MiB** (fits under the 384 MiB reserve), `VmSwap: 0 kB`. Greedy token
+stream is **identical** to the no-pin run (`126,234,…`), i.e. determinism is preserved.
+
+**Honest scope of the win.** `moe_cpu` drops ~9–11% (≈4–5 ms/token) for ~+4–5% tok/s, not
+the 13.3–14.1 tok/s stretch target. Only **17 of 40** layers are full-IQ3_S (pinnable); the
+other 23 stay 100% CPU, and at `ctx 4096` the ~1.1–1.2 GiB pin budget caps the slab at ~53
+experts/layer. CPU savings are also sublinear: when `n_cpu` shrinks the 6-thread pool's
+per-layer fixed cost dominates. Bigger wins need either a larger VRAM budget (lower ctx /
+smaller reserve), pinning partial-IQ3_S layers (needs per-projection mixed-type experts on
+GPU), or a Q8_K-activation GPU IQ3_S kernel to remove the Q8_1↔Q8_K re-quant drift (the
+only reason the synthetic pin-vs-CPU parity is ~0.9999 rather than bit-identical).
+
+**Gates.** `test_gguf.py` 17/17 (incl. the new pin parity), `make gate0` 158 passed,
+`make driver` G1.1 clean, `./build/gpu_parity all` PASS, `.q4e` `make determinism`
+bit-identical. `.q4e` paths, `conftest.py`, and the 24-symbol `libcuda` surface untouched.

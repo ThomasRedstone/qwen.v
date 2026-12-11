@@ -249,6 +249,9 @@ QW4_KERNEL void qwen4_shared_expert_gate_f32(const float *w, const float *x,
 QW4_KERNEL void qwen4_add_residual(const float *a, const float *b, float *y,
                                    int n);
 
+// y += w * x (GPU-pinned expert weighted accumulate).
+QW4_KERNEL void qwen4_axpy_f32(float *y, const float *x, float w, int n);
+
 QW4_KERNEL void qwen4_swiglu_f32(const float *g, const float *u, float *y,
                                  int n);
 

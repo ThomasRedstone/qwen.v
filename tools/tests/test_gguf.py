@@ -1391,7 +1391,7 @@ def _fold(rng, n, centre=0.0):
     return wf.tobytes(), wf.astype(np.float64)
 
 
-def _fs_model(rng, path, V=16, NTOK=8, kinds=("gdn", "gdn", "qsa")):
+def _fs_model(rng, path, V=16, NTOK=8, kinds=("gdn", "gdn", "qsa"), exps_iq3s=False):
     from test_avx2_moe import _finite_iq, IQ_BB
     D, DFF, HCN, LR = 2048, 512, 4 * 2048, 256
     NEX = 256
@@ -1464,7 +1464,8 @@ def _fs_model(rng, path, V=16, NTOK=8, kinds=("gdn", "gdn", "qsa")):
                "ush": q8(f"blk.{l}.ffn_up_shexp.weight", D, DFF),
                "dsh": q8(f"blk.{l}.ffn_down_shexp.weight", DFF, D)}
         exps = {}
-        for nm, gid, nbi in (("gate", 16, 8), ("up", 16, 8), ("down", 22, 2)):
+        gtg, gtu, gtd = (21, 21, 21) if exps_iq3s else (16, 16, 22)
+        for nm, gid, nbi in (("gate", gtg, 8), ("up", gtu, 8), ("down", gtd, 2)):
             bb = IQ_BB[gid]
             rows = DFF if nm != "down" else D
             per_exp_blocks = rows * nbi
@@ -1814,6 +1815,52 @@ def test_gguf_full_forward(vbin, tmp_path):
             assert np.array_equal(got, got2), (tag, i, "replay differs")
         print(f"  full-stack {tag} step cos:", [f"{c:.6f}" for c in cs])
         assert min(cs) >= 0.9999, (tag, cs)
+
+
+def test_gguf_moe_pin_parity(vbin, tmp_path):
+    """GPU-pinned IQ3_S routed experts (--gguf-pin-mb) match the CPU path.
+
+    Builds the multi-layer GDN/QSA model with all three routed projections at
+    IQ3_S (so every layer is a full-IQ3_S pin candidate), routes to experts 0..7
+    deterministically, and compares logits with pinning off vs. an explicit small
+    pin budget that covers those experts. The pinned copy runs on the GPU IQ3_S
+    kernel; the reference run is the AVX2 CPU path. They must agree closely.
+    """
+    rng = np.random.default_rng(91)
+    V, NTOK = 16, 16
+    toks = [0, 1, 5, 2, 3]
+    model = tmp_path / "pin.gguf"
+    _fs_model(rng, model, V=V, NTOK=NTOK, exps_iq3s=True)
+    tokstr = ",".join(map(str, toks))
+
+    outs = {}
+    for tag, budget in (("cpu", "0"), ("gpu", "40")):
+        out = tmp_path / f"pin_{tag}"
+        r = _run(vbin, "--gguf-logits", str(model), tokstr, str(out), "-", "64",
+                 "--gguf-pin-mb", budget)
+        txt = r.stdout + r.stderr
+        if r.returncode != 0 and ("CUDA" in txt or "cuInit" in txt or "cuMemAlloc" in txt
+                                  or "cuMemGetInfo" in txt or "O_DIRECT" in txt):
+            pytest.skip(txt.strip().splitlines()[-1] if txt.strip() else "skip")
+        assert r.returncode == 0, txt
+        assert "GGUF LOGITS PASS" in txt, txt
+        if tag == "gpu":
+            # The pin must actually engage, otherwise the test proves nothing.
+            assert "pin: experts=" in txt, txt
+        outs[tag] = out
+
+    for i in range(len(toks)):
+        a = np.fromfile(outs["cpu"] / f"logits_{i}.f32", dtype=np.float32)
+        b = np.fromfile(outs["gpu"] / f"logits_{i}.f32", dtype=np.float32)
+        assert a.size == V and b.size == V, (i, a.size, b.size)
+        c = _cos(a, b)
+        print(f"  pin parity step {i} cos={c:.7f}")
+        # The GPU pinned run uses the packet's Q8_1 activation directly; the CPU
+        # path re-quantises Q8_1 -> float -> Q8_K. Both are independently within
+        # ~1e-4 of the float reference (test_gguf_full_forward gates 0.9999 vs
+        # float), so their mutual cos is ~1e-4; the real-model greedy stream is
+        # identical. 0.9998 is the mutual-equivalence bound.
+        assert c >= 0.9998, (i, c)
 
 
 def test_gguf_cli_smoke(vbin, tmp_path):
