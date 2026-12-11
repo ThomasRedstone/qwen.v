@@ -2529,11 +2529,13 @@ fn run_gguf_gen(path string, ids []int, n int, engram string, ctx int, pin_mb in
 	}
 	mut t0 := C.qw4_now_us()
 	mut emitted := 0
+	// `last` is already the first predicted token; emit before advancing so the
+	// first generated token is not dropped (same fix as --gguf-serve).
 	for _ in 0 .. n {
-		last = rt.forward_token(last, f32(0))!
 		println('TOK ${last}')
 		C.qw4_flush_stdout()
 		emitted++
+		last = rt.forward_token(last, f32(0))!
 	}
 	dt := f64(C.qw4_now_us() - t0) / 1e6
 	tps := f64(emitted) / if dt > 0 { dt } else { 1.0 }
@@ -2571,8 +2573,8 @@ fn run_gguf_profile(path string, ids []int, n int, engram string, ctx int, pin_m
 	rt.prof.prof_on = true
 	mut t0 := C.qw4_now_us()
 	for _ in 0 .. n {
-		last = rt.forward_token(last, f32(0))!
 		println('TOK ${last}')
+		last = rt.forward_token(last, f32(0))!
 	}
 	dt := f64(C.qw4_now_us() - t0) / 1e6
 	println('STAT tokens=${n} dt=${dt:.3f} tok_per_s=${f64(n) / if dt > 0 { dt } else { 1.0 }:.2f}')

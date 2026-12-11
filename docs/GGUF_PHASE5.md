@@ -263,7 +263,11 @@ Both `--serve` loops consumed the first post-prompt token before emitting it, so
 every interactive reply lost its first token (e.g. the opening `[` of JSON or the
 opening code fence). Fixed in `gen_streamed` and the GGUF serve loop to emit the
 first predicted token while keeping `pos`/token counts identical (`--gen`, the
-oracle and `make determinism` are untouched; all serve tests stay green).
+oracle and `make determinism` are untouched; all serve tests stay green). The same
+off-by-one was fixed in `--gguf-gen` and `--gguf-profile`, so every GGUF generation
+path now emits the true first token `g0` (`.q4e --gen` stays oracle-compatible).
+`test_serve_emits_first_token` locks in that `--gguf-serve` and `--gguf-gen` agree
+on the full token stream.
 
 ### Verdict
 

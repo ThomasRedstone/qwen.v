@@ -1901,3 +1901,103 @@ def test_gguf_cli_smoke(vbin, tmp_path):
     assert "READY engram=false" in out3, out3
     assert "OK RESET pos=0" in out3, out3
     assert out3.count("TOK ") >= 2, out3
+
+
+def test_gguf_eval_nll(vbin, tmp_path):
+    """--gguf-eval-nll: deterministic, finite per-token NLL that matches a manual
+    logsumexp over the --gguf-logits dumps (< 1e-4), with a valid top-1 id."""
+    rng = np.random.default_rng(83)
+    V, NTOK = 16, 16
+    toks = [0, 1, 5, 2, 3]
+    model = tmp_path / "nll.gguf"
+    _fs_model(rng, model, V=V, NTOK=NTOK)
+    tokstr = ",".join(map(str, toks))
+
+    def skippable(r):
+        txt = r.stdout + r.stderr
+        return r.returncode != 0 and ("CUDA" in txt or "cuInit" in txt or "cuMemAlloc" in txt
+                                      or "cuMemGetInfo" in txt or "O_DIRECT" in txt)
+
+    # Per-prefix logits: logits_{s} is the distribution after consuming tokens[0..s],
+    # i.e. the prediction for tokens[s+1]. CPU-only for determinism.
+    outl = tmp_path / "lg"
+    rl = _run(vbin, "--gguf-logits", str(model), tokstr, str(outl), "-", "64",
+              "--gguf-pin-mb", "0")
+    if skippable(rl):
+        pytest.skip((rl.stdout + rl.stderr).strip().splitlines()[-1])
+    assert rl.returncode == 0, (rl.stdout + rl.stderr)
+    assert "GGUF LOGITS PASS" in (rl.stdout + rl.stderr)
+
+    def run_nll():
+        r = _run(vbin, "--gguf-eval-nll", str(model), tokstr, "-", "64", "--gguf-pin-mb", "0")
+        if skippable(r):
+            pytest.skip((r.stdout + r.stderr).strip().splitlines()[-1])
+        assert r.returncode == 0, (r.stdout + r.stderr)
+        rows = {}
+        for ln in (r.stdout + r.stderr).splitlines():
+            m = re.match(r"NLL (\d+) (\d+) (\d+) ([0-9.]+)$", ln)
+            if m:
+                rows[int(m.group(1))] = (int(m.group(2)), int(m.group(3)), float(m.group(4)))
+        return rows, (r.stdout + r.stderr)
+
+    n1, out1 = run_nll()
+    n2, _ = run_nll()
+    assert n1 == n2, "eval-nll is not deterministic across runs"
+    assert len(n1) == len(toks) - 1, n1
+    assert "NLLSUM" in out1 and "ppl=" in out1
+
+    for pos, (tgt, top1, nll) in n1.items():
+        assert tgt == toks[pos], (pos, tgt)
+        assert 0 <= top1 < V, (pos, top1)
+        assert np.isfinite(nll) and nll >= 0.0, (pos, nll)
+        lg = np.fromfile(outl / f"logits_{pos - 1}.f32", dtype=np.float32)
+        assert lg.size == V, (pos, lg.size)
+        lg64 = lg.astype(np.float64)
+        mx = lg64.max()
+        lse = mx + np.log(np.exp(lg64 - mx).sum())
+        manual = float(lse - lg64[tgt])
+        assert abs(manual - nll) < 1e-4, (pos, manual, nll)
+        assert int(lg.argmax()) == top1, (pos, int(lg.argmax()), top1)
+
+
+def test_serve_emits_first_token(vbin, tmp_path):
+    """--gguf-serve GEN must emit the same first post-prompt token as --gguf-gen.
+
+    Locks in the off-by-one fix (88eb997): the first predicted token (g0) is
+    emitted, not consumed-then-dropped."""
+    rng = np.random.default_rng(97)
+    V, NTOK = 16, 16
+    toks = [0, 1, 5, 2, 3]
+    tokstr = ",".join(map(str, toks))
+    model = tmp_path / "first.gguf"
+    _fs_model(rng, model, V=V, NTOK=NTOK)
+
+    def skippable(r):
+        txt = r.stdout + r.stderr
+        return r.returncode != 0 and ("CUDA" in txt or "cuInit" in txt or "cuMemAlloc" in txt
+                                      or "cuMemGetInfo" in txt or "O_DIRECT" in txt)
+
+    def first_tok(out):
+        for ln in out.splitlines():
+            if ln.startswith("TOK "):
+                return int(ln[4:])
+        return None
+
+    rg = _run(vbin, "--gguf-gen", str(model), tokstr, "4", "-", "64")
+    if skippable(rg):
+        pytest.skip((rg.stdout + rg.stderr).strip().splitlines()[-1])
+    assert rg.returncode == 0, (rg.stdout + rg.stderr)
+    gen_toks = [int(ln[4:]) for ln in (rg.stdout + rg.stderr).splitlines() if ln.startswith("TOK ")]
+    assert len(gen_toks) == 4, gen_toks
+
+    stdin = f"RESET\nGEN 4 0 0 0 {tokstr}\nQUIT\n"
+    rs = subprocess.run([str(vbin), "--gguf-serve", str(model), "-", "6", "64"],
+                        input=stdin, capture_output=True, text=True, timeout=300)
+    out = rs.stdout + rs.stderr
+    if skippable(rs):
+        pytest.skip(out.strip().splitlines()[-1])
+    assert rs.returncode == 0, out
+    serve_toks = [int(ln[4:]) for ln in out.splitlines() if ln.startswith("TOK ")]
+    assert len(serve_toks) == 4, serve_toks
+    assert serve_toks[0] == gen_toks[0], (serve_toks[:2], gen_toks[:2])
+    assert serve_toks == gen_toks, (serve_toks, gen_toks)  # whole stream matches
