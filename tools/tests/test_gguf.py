@@ -1834,10 +1834,11 @@ def test_gguf_moe_pin_parity(vbin, tmp_path):
     tokstr = ",".join(map(str, toks))
 
     outs = {}
-    for tag, budget in (("cpu", "0"), ("gpu", "40")):
+    for tag, args in (("cpu", ["--gguf-pin-mb", "0"]),
+                      ("gpu", ["--gguf-pin-mb", "40",
+                               "--gguf-pin-order", "/nonexistent/iq3_router_freq.txt"])):
         out = tmp_path / f"pin_{tag}"
-        r = _run(vbin, "--gguf-logits", str(model), tokstr, str(out), "-", "64",
-                 "--gguf-pin-mb", budget)
+        r = _run(vbin, "--gguf-logits", str(model), tokstr, str(out), "-", "64", *args)
         txt = r.stdout + r.stderr
         if r.returncode != 0 and ("CUDA" in txt or "cuInit" in txt or "cuMemAlloc" in txt
                                   or "cuMemGetInfo" in txt or "O_DIRECT" in txt):

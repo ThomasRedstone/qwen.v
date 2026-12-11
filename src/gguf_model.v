@@ -1892,15 +1892,46 @@ mut:
 	count  int
 }
 
+// Locate a router-frequency table when the user did not pass --gguf-pin-order:
+// a sibling of the model file first, then the repo's committed tools/data copy.
+fn gguf_pin_discover(model_path string) string {
+	mut cands := []string{}
+	if model_path != '' {
+		cands << os.join_path(os.dir(model_path), 'iq3_router_freq.txt')
+	}
+	cands << 'tools/data/iq3_router_freq.txt'
+	exe := os.executable()
+	if exe != '' {
+		cands << os.join_path(os.dir(os.dir(exe)), 'tools/data/iq3_router_freq.txt')
+	}
+	for c in cands {
+		if os.exists(c) {
+			return c
+		}
+	}
+	return ''
+}
+
 // Pin full-IQ3_S routed experts into spare VRAM so `gguf_moe_step` can run them
 // on the GPU alongside the shared expert, concurrently with the CPU misses.
 // `pin_mb < 0` auto-sizes from free VRAM minus a 384 MiB driver/desktop reserve;
-// `pin_mb == 0` disables pinning. `order_path` is an optional
-// "layer expert [count]" frequency table (highest count first); without it we
-// pin the first K experts of every full-IQ3_S layer (uniform top-K fallback).
+// `pin_mb == 0` disables pinning. When `order_path` is empty we auto-discover a
+// `layer expert [count]` frequency table (sibling of the model, or
+// `tools/data/iq3_router_freq.txt`), and fall back to the first K experts of
+// every full-IQ3_S layer only when an explicit `--gguf-pin-mb N>0` was given.
 fn gguf_moe_pin(mut g GgufMoe, m &GgufModel, layers []GgufLayer, drv &CudaDriver,
 	pin_mb int, order_path string) ! {
 	if pin_mb == 0 {
+		return
+	}
+	mut op := order_path
+	if op == '' {
+		op = gguf_pin_discover(m.path)
+	}
+	// Default auto with no frequency table: do not spend VRAM on a ~0%-hit-rate
+	// uniform fallback. An explicit --gguf-pin-mb N>0 still opts into uniform.
+	if op == '' && pin_mb < 0 {
+		println('  pin: no router-frequency table and no explicit --gguf-pin-mb; pinning off')
 		return
 	}
 	mut full := []int{}
@@ -1925,9 +1956,9 @@ fn gguf_moe_pin(mut g GgufMoe, m &GgufModel, layers []GgufLayer, drv &CudaDriver
 		return
 	}
 	mut pins := []GgufPin{}
-	if order_path != '' && os.exists(order_path) {
+	if op != '' && os.exists(op) {
 		mut seen := map[string]bool{}
-		for line in os.read_lines(order_path)! {
+		for line in os.read_lines(op)! {
 			t := line.trim_space()
 			if t == '' || t.starts_with('#') {
 				continue
@@ -2016,7 +2047,7 @@ fn gguf_moe_pin(mut g GgufMoe, m &GgufModel, layers []GgufLayer, drv &CudaDriver
 	}
 	g.pin_count = pins.len
 	g.pin_per_layer = pins.len / full.len
-	println('  pin: experts=${pins.len} layers=${full.len} (~${g.pin_per_layer}/layer) slab=${f64(u64(pins.len) * u64(gguf_pin_expert_bytes)) / 1048576.0:.1f} MiB')
+	println('  pin: experts=${pins.len} layers=${full.len} (~${g.pin_per_layer}/layer) slab=${f64(u64(pins.len) * u64(gguf_pin_expert_bytes)) / 1048576.0:.1f} MiB order=${op}')
 }
 
 fn gguf_extract_pin(rest []string) ([]string, int, string) {
