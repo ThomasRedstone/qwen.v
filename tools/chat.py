@@ -356,12 +356,20 @@ def main() -> int:
     ap.add_argument("--threads", type=int, default=None,
                     help="with --interactive: AVX2 expert threads (default 6)")
     ap.add_argument("--gguf", action="store_true",
-                    help="drive the GGUF engine (--gguf-gen / --gguf-serve) instead of .q4e")
+                    help="drive the GGUF engine instead of .q4e (auto-detected from a .gguf --core)")
     ap.add_argument("--engram", default=None,
-                    help="engram/Layer-1 PLE file for --gguf (Q4_0 .bin or Q8_0 .gguf)")
+                    help="engram/Layer-1 PLE file for --gguf (default: qwen4_engram.bin next to --core)")
     ap.add_argument("--ctx", type=int, default=4096,
                     help="with --gguf: context capacity")
     a = ap.parse_args()
+
+    # Simplify engine selection: a `.gguf` --core implies the GGUF engine, and
+    # the Engram defaults to a sibling `qwen4_engram.bin`.
+    a.gguf = a.gguf or a.core.lower().endswith(".gguf")
+    if a.gguf and not a.engram:
+        sib = Path(a.core).with_name("qwen4_engram.bin")
+        if sib.exists():
+            a.engram = str(sib)
 
     tok = load_tokenizer(a.tokenizer)
     template = load_template(a.tokenizer, a.template)
