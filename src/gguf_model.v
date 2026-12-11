@@ -2642,6 +2642,96 @@ fn run_gguf_trace_router(path string, ids []int, n int, out string, engram strin
 	println('TRACE entries=${entries} selections=${total} tokens=${ids.len + n} out=${out}')
 }
 
+// ------------------------------------------------------------------ NLL eval
+//
+// Teacher-forced negative log-likelihood. Callers pass the *full* token stream
+// (raw text, no chat template), so position i predicts token i from tokens < i.
+// This is shared by the `.q4e` and GGUF engines.
+
+// Returns (nll, top1) for `tgt` given a host f32 logits vector of length `n`.
+fn nll_of_logits(lg &f32, n int, tgt int) (f64, int) {
+	mut mx := f32(-3.4028235e38)
+	mut top := 0
+	mut bo := f32(-3.4028235e38)
+	for j in 0 .. n {
+		v := unsafe { lg[j] }
+		if v > mx {
+			mx = v
+		}
+		if v > bo {
+			bo = v
+			top = j
+		}
+	}
+	mut se := f64(0)
+	for j in 0 .. n {
+		se += math.exp(f64(unsafe { lg[j] } - mx))
+	}
+	lse := f64(mx) + math.log(se)
+	lp := f64(unsafe { lg[tgt] }) - lse
+	return -lp, top
+}
+
+fn nll_ids_arg(s string) ![]int {
+	if s.starts_with('@') {
+		txt := os.read_file(s[1..])!
+		return gguf_parse_ids(txt.trim_space())
+	}
+	return gguf_parse_ids(s)
+}
+
+pub fn cmd_gguf_eval_nll(rest []string) {
+	pos, pin_mb, pin_order := gguf_extract_pin(rest)
+	if pos.len < 2 {
+		println('usage: --gguf-eval-nll <model.gguf> <id,id,...|@file> [engram| -] [ctx]')
+		exit(2)
+	}
+	ids := nll_ids_arg(pos[1]) or {
+		eprintln('ids: ${err}')
+		exit(1)
+	}
+	engram := if pos.len > 2 { pos[2] } else { '-' }
+	ctx := if pos.len > 3 { pos[3].int() } else { 4096 }
+	run_gguf_eval_nll(pos[0], ids, engram, ctx, pin_mb, pin_order) or {
+		eprintln('GGUF EVAL-NLL FAIL: ${err}')
+		exit(1)
+	}
+}
+
+fn run_gguf_eval_nll(path string, ids []int, engram string, ctx int, pin_mb int,
+	pin_order string) ! {
+	println('GGUF EVAL-NLL')
+	if ids.len < 2 {
+		return error('need >= 2 tokens')
+	}
+	mut drv := cuda_driver_open()!
+	drv.load_module()!
+	mut kt := KernelTable{}
+	kt.resolve(&drv)!
+	mut rt := gguf_runtime_open(mut drv, kt, path, engram, 6, ctx, pin_mb, pin_order)!
+	lg := unsafe { &f32(rt.h_logits) }
+	vs := rt.vsize
+	_ = rt.forward_token(u32(ids[0]), f32(1.0))!
+	mut nsum := f64(0)
+	mut agree := 0
+	for i in 1 .. ids.len {
+		tgt := ids[i]
+		nll, top := nll_of_logits(lg, vs, tgt)
+		println('NLL ${i} ${tgt} ${top} ${nll:.6f}')
+		nsum += nll
+		if top == tgt {
+			agree++
+		}
+		if i < ids.len - 1 {
+			_ = rt.forward_token(u32(tgt), f32(1.0))!
+		}
+	}
+	cnt := ids.len - 1
+	mean := nsum / f64(cnt)
+	println('NLLSUM n=${cnt} mean=${mean:.6f} ppl=${math.exp(mean):.6f} top1=${agree} top1_pct=${f64(agree) / f64(cnt) * 100:.2f}')
+	rt.m.free_host()
+}
+
 // ------------------------------------------------------------------ bench CLI
 //
 // Isolated per-(type,n_in,n_out) GEMV bandwidth on the real GGUF weights: one
@@ -2834,11 +2924,9 @@ pub fn cmd_gguf_serve(rest []string) {
 				}
 				mut emitted := 0
 				mut stopped := false
+				// `last` is the first predicted token; emit before advancing so the
+				// first generated token is not dropped (matches the .q4e --serve fix).
 				for _ in 0 .. n {
-					last = rt.forward_token(last, temp) or {
-						println('ERR gen: ${err}')
-						break
-					}
 					if stop && (last == gen_eos_token || last == gen_im_end_token) {
 						println('DONE emitted=${emitted} pos=${rt.pos} stop=${last} wall_s=0')
 						stopped = true
@@ -2847,6 +2935,10 @@ pub fn cmd_gguf_serve(rest []string) {
 					println('TOK ${last}')
 					C.qw4_flush_stdout()
 					emitted++
+					last = rt.forward_token(last, temp) or {
+						println('ERR gen: ${err}')
+						break
+					}
 				}
 				if !stopped {
 					println('DONE emitted=${emitted} pos=${rt.pos} stop=0 wall_s=0')

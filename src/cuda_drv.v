@@ -490,6 +490,7 @@ fn main() {
 		'--gpu-smoke' { cmd_gpu_smoke() }
 		'--bench-gemv' { cmd_bench_gemv(args[2..]) }
 		'--gen' { cmd_gen(args[2..]) }
+		'--eval-nll' { cmd_eval_nll(args[2..]) }
 		'--prefill' { cmd_prefill(args[2..]) }
 		'--serve' { cmd_serve(args[2..]) }
 		'--serve-uds' { cmd_serve_uds(args[2..]) }
@@ -506,6 +507,7 @@ fn main() {
 		'--gguf-logits' { cmd_gguf_logits(args[2..]) }
 		'--gguf-gen' { cmd_gguf_gen(args[2..]) }
 		'--gguf-profile' { cmd_gguf_profile(args[2..]) }
+		'--gguf-eval-nll' { cmd_gguf_eval_nll(args[2..]) }
 		'--gguf-trace-router' { cmd_gguf_trace_router(args[2..]) }
 		'--gguf-bench' { cmd_gguf_bench(args[2..]) }
 		'--gguf-serve' { cmd_gguf_serve(args[2..]) }
