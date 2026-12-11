@@ -4,12 +4,12 @@
  */
 
 export interface GpuSnapshot {
-  util_pct: number;
-  mem_used_mib: number;
-  mem_total_mib: number;
-  temp_c: number;
-  power_w: number;
-  clock_mhz: number;
+  util_pct: number | null;
+  mem_used_mib: number | null;
+  mem_total_mib: number | null;
+  temp_c: number | null;
+  power_w: number | null;
+  clock_mhz: number | null;
 }
 
 export interface HostSnapshot {
@@ -38,6 +38,16 @@ const SMI_QUERY = [
   "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,clocks.sm",
   "--format=csv,noheader,nounits",
 ];
+
+/** `nvidia-smi` prints `[N/A]` / `[Not Supported]` where a sensor is absent. */
+function parseField(field: string): number | null {
+  const text = field.trim();
+  if (text === "" || text === "[N/A]" || text === "[Not Supported]" || text.toLowerCase() === "n/a") {
+    return null;
+  }
+  const value = Number(text);
+  return Number.isFinite(value) ? value : null;
+}
 
 export class HwMetrics {
   private readonly intervalMs: number;
@@ -113,15 +123,19 @@ export class HwMetrics {
       await proc.exited;
       const first = stdout.split(/\r?\n/, 1)[0]?.trim();
       if (first === undefined || first === "") return null;
-      const fields = first.split(",").map((field) => Number(field.trim()));
-      if (fields.length < 6 || fields.some((value) => Number.isNaN(value))) return null;
+      const fields = first.split(",").map(parseField);
+      if (fields.length < 6) return null;
+      const [util, memUsed, memTotal, temp, power, clock] = fields;
+      // Some mobile GPUs report `[N/A]` for power.draw (and occasionally
+      // clocks); keep the fields we do have instead of dropping the snapshot.
+      if (util === null && memTotal === null) return null;
       return {
-        util_pct: fields[0]!,
-        mem_used_mib: fields[1]!,
-        mem_total_mib: fields[2]!,
-        temp_c: fields[3]!,
-        power_w: fields[4]!,
-        clock_mhz: fields[5]!,
+        util_pct: util,
+        mem_used_mib: memUsed,
+        mem_total_mib: memTotal,
+        temp_c: temp,
+        power_w: power,
+        clock_mhz: clock,
       };
     } catch {
       return null;

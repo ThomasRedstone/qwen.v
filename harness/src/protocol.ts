@@ -139,6 +139,15 @@ export interface TokenFrame {
   n_tokens?: number;
 }
 
+export interface ProgressFrame {
+  op: "progress";
+  req_id: string;
+  /** Prompt tokens forwarded so far (starts at the cached prefix length). */
+  done: number;
+  /** Total prompt tokens for this request. */
+  total: number;
+}
+
 export interface DoneFrame {
   op: "done";
   req_id: string;
@@ -159,7 +168,7 @@ export interface ErrorFrame {
   fatal?: boolean;
 }
 
-export type EngineResponseFrame = EngineMeta | TokenFrame | DoneFrame | ErrorFrame;
+export type EngineResponseFrame = EngineMeta | TokenFrame | ProgressFrame | DoneFrame | ErrorFrame;
 
 /** Engine error codes the gateway maps to specific HTTP statuses. */
 export const ENGINE_ERROR_STATUS: Record<string, number> = {
@@ -177,7 +186,7 @@ export const ENGINE_ERROR_STATUS: Record<string, number> = {
 export function isEngineResponseFrame(value: unknown): value is EngineResponseFrame {
   if (typeof value !== "object" || value === null) return false;
   const op = (value as { op?: unknown }).op;
-  return op === "meta" || op === "tok" || op === "done" || op === "err";
+  return op === "meta" || op === "tok" || op === "progress" || op === "done" || op === "err";
 }
 
 export function isGenerateFrame(value: unknown): value is GenerateFrame {

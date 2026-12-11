@@ -1,10 +1,16 @@
 /**
  * Bun gateway + HUD server.
  *
+ *   GET  /v1                   API index (never a bare 404)
  *   POST /v1/chat/completions  OpenAI-compatible (stream + non-stream)
- *   GET  /v1/models
+ *   GET  /v1/models[,/:id]
  *   GET  /healthz
  *   GET  /hud                  single-file telemetry HUD
+ *   GET  /debug/requests       recent raw HTTP exchanges (debug mode)
+ *   POST /debug/enable         toggle debug capture at runtime
+ *   POST /debug/clear          drop captured exchanges
+ *   GET  /control/engine       engine supervisor state (pid, ctx, log tail)
+ *   POST /control/engine/{start,stop,restart}
  *   WS   /ws/telemetry         10 Hz merged engine/session/hardware frames
  *
  * The bare-metal engine only ever sees rendered prompts and NDJSON token
@@ -12,7 +18,9 @@
  */
 
 import type { ServerWebSocket } from "bun";
+import { DebugLog, type DebugEntry } from "./debug-log";
 import { EngineClient, type InferenceEngine } from "./engine-client";
+import { EngineSupervisor, type EngineControl } from "./engine-supervisor";
 import { HttpError, errorBody } from "./errors";
 import { HwMetrics, type HwSnapshot } from "./hw-metrics";
 import {
@@ -63,6 +71,10 @@ export interface GatewayConfig {
   hwIntervalMs?: number;
   telemetryIntervalMs?: number;
   engineReadyTimeoutMs?: number;
+  /** Capture raw HTTP exchanges for the HUD debug panel (env: QWEN4_DEBUG=1). */
+  debug?: boolean;
+  /** Engine lifecycle control; `false` disables it (env: QWEN4_CONTROL=0). */
+  control?: EngineControl | false;
 }
 
 export interface Gateway {
@@ -72,6 +84,8 @@ export interface Gateway {
   engine: InferenceEngine;
   hub: TelemetryHub;
   hw: HwMetrics | null;
+  debug: DebugLog;
+  control: EngineControl | null;
   stop(): Promise<void>;
 }
 
@@ -182,6 +196,15 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
     tokenizer = null;
   }
   const hub = new TelemetryHub();
+  const debugMaxBytes = Number(process.env["QWEN4_DEBUG_MAX_BYTES"] ?? "");
+  const debug = new DebugLog(
+    config.debug ??
+      (process.env["QWEN4_DEBUG"] === "1" || process.env["QWEN4_DEBUG"] === "true"),
+    Number.isFinite(debugMaxBytes) && debugMaxBytes > 0
+      ? { maxBodyBytes: debugMaxBytes }
+      : {},
+  );
+  const enforceModel = config.enforceModel ?? process.env["QWEN4_ENFORCE_MODEL"] === "1";
   const ownsEngine = config.engine === undefined;
   const engine =
     config.engine ??
@@ -190,6 +213,16 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
       onStatus: (connected, meta) => {
         if (!connected) {
           console.warn(`[engine] disconnected${meta === null ? "" : ` (${meta.model_id})`}`);
+        } else if (meta !== null) {
+          console.log(
+            `[engine] ready model=${meta.model_id} quant=${meta.quant} ctx=${meta.max_ctx}`,
+          );
+          if (meta.max_ctx < 16384) {
+            console.warn(
+              `[engine] ctx=${meta.max_ctx} is small; agent prompts (Zed system+tools) often exceed it. ` +
+                "Restart the engine with the GPU free and watch for 'arena: ctx=' at startup.",
+            );
+          }
         }
       },
     });
@@ -199,6 +232,28 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
         `[engine] initial connect failed: ${err instanceof Error ? err.message : String(err)}`,
       );
     });
+  }
+
+  let control: EngineControl | null;
+  if (config.control === false) {
+    control = null;
+  } else if (config.control !== undefined) {
+    control = config.control;
+  } else if (ownsEngine && process.env["QWEN4_CONTROL"] !== "0") {
+    const repoRoot = new URL("../../", import.meta.url).pathname;
+    const home = process.env["HOME"] ?? "";
+    control = new EngineSupervisor({
+      bin: process.env["QWEN4_ENGINE_BIN"] ?? `${repoRoot}bin/qwen4_serve`,
+      core: process.env["QWEN4_CORE"] ?? `${home}/qwen4/qwen4_core.q4e`,
+      tokenizerBin: process.env["QWEN4_TOKENIZER_BIN"] ?? `${repoRoot}build/tokenizer.bin`,
+      socket: config.engineSocket ?? process.env["QWEN4_ENGINE_SOCKET"] ?? DEFAULT_ENGINE_SOCKET,
+      threads: Number(process.env["QWEN4_THREADS"] ?? 6) || 6,
+      allowSwap: process.env["QWEN4_ALLOW_SWAP"] !== "0",
+      cwd: repoRoot,
+      isConnected: () => engine.connected,
+    });
+  } else {
+    control = null;
   }
 
   let hw: HwMetrics | null;
@@ -216,6 +271,24 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
     if (config.modelId !== undefined) meta.model_id = config.modelId;
     if (config.maxCtx !== undefined) meta.max_ctx = config.maxCtx;
     return meta;
+  }
+
+  function controlView(): Record<string, unknown> {
+    if (control === null) return { supported: false };
+    const s = control.status();
+    return {
+      supported: true,
+      state: s.state,
+      pid: s.pid,
+      ready: s.ready,
+      ctx: s.ctx,
+      started_at: s.started_at,
+      uptime_s: s.uptime_s,
+      socket: s.socket,
+      error: s.error,
+      last_line: s.last_line,
+      log: s.log.slice(-40),
+    };
   }
 
   function telemetryFrame(): Record<string, unknown> {
@@ -236,6 +309,8 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
       sessions: view.sessions,
       totals: view.totals,
       spark: view.spark,
+      debug: { enabled: debug.enabled, count: debug.count },
+      control: controlView(),
       hw: (hw?.snapshot() ?? null) as HwSnapshot | null,
     };
   }
@@ -253,8 +328,9 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
     );
   }
 
-  async function handleChat(req: Request): Promise<Response> {
+  async function handleChat(req: Request, entry: DebugEntry | null): Promise<Response> {
     const raw = await readBody(req, maxBodyBytes);
+    debug.setRequestBody(entry, raw);
     let body: unknown;
     try {
       body = JSON.parse(raw);
@@ -271,10 +347,7 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
     const meta = engine.meta;
     const maxCtx = meta?.max_ctx ?? config.maxCtx ?? DEFAULT_MAX_CTX;
     const templateOptions = {
-      modelId:
-        config.enforceModel === false
-          ? undefined
-          : meta?.model_id ?? config.modelId ?? undefined,
+      modelId: enforceModel ? meta?.model_id ?? config.modelId ?? undefined : undefined,
       maxCtx,
       allowControlTokens: config.allowControlTokens,
       guardToolResults: config.guardToolResults,
@@ -290,12 +363,22 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
         snapshotAt = prefixIds.length;
       }
     }
-    if (promptIds !== undefined && promptIds.length + prepared.max_tokens > maxCtx) {
-      throw new HttpError(
-        413,
-        "context_length_exceeded",
-        `prompt (${promptIds.length} tokens) + max_tokens (${prepared.max_tokens}) exceeds context ${maxCtx}`,
-      );
+    if (promptIds !== undefined) {
+      if (promptIds.length >= maxCtx) {
+        throw new HttpError(
+          413,
+          "context_length_exceeded",
+          `prompt (${promptIds.length} tokens) leaves no room in engine context ${maxCtx}; ` +
+            "restart the engine with the GPU free (startup log shows 'arena: ctx=') to get 16k/32k",
+        );
+      }
+      if (promptIds.length + prepared.max_tokens > maxCtx) {
+        const clamped = Math.max(1, maxCtx - promptIds.length);
+        prepared.max_tokens = clamped;
+        prepared.warnings.push(
+          `max_tokens clamped to ${clamped} to fit the exact prompt (${promptIds.length} tokens)`,
+        );
+      }
     }
 
     const completion: ChatCompletionId = {
@@ -322,6 +405,7 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
         reqId,
         req.signal,
         headers,
+        entry,
       );
     }
     return await collectCompletion(
@@ -347,6 +431,7 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
     reqId: string,
     signal: AbortSignal,
     extraHeaders: Record<string, string>,
+    entry: DebugEntry | null,
   ): Response {
     const encoder = new TextEncoder();
     const parser = new Qwen4StreamParser({
@@ -369,6 +454,7 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
           if (closed) return;
           try {
             controller.enqueue(encoder.encode(text));
+            debug.appendResponse(entry, text);
           } catch {
             closed = true;
           }
@@ -379,6 +465,7 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
         const close = (): void => {
           if (closed) return;
           closed = true;
+          debug.markFinished(entry);
           try {
             controller.close();
           } catch {
@@ -523,6 +610,7 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
                 });
                 emit(parser.feed(frame.text));
               },
+              onProgress: (frame) => hub.progress(reqId, frame.done, frame.total),
               onDone: (frame) => finish(frame),
               onError: (frame) => fail(frame),
             },
@@ -549,6 +637,7 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
           hub.fail(reqId, "client_cancelled");
         }
         closed = true;
+        debug.markFinished(entry);
       },
     });
 
@@ -668,6 +757,7 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
             });
             absorb(parser.feed(frame.text));
           },
+          onProgress: (frame) => hub.progress(reqId, frame.done, frame.total),
           onDone: (done) => {
             absorb(parser.finish());
             hub.finish(reqId, {
@@ -745,83 +835,207 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
     idleTimeout: 0,
     async fetch(req, srv) {
       const url = new URL(req.url);
+      // Never let the debug panel observe its own polling (a feedback loop).
+      const entry =
+        url.pathname.startsWith("/debug/") || url.pathname.startsWith("/control/")
+          ? null
+          : debug.begin(req, url);
+      const respond = (response: Response): Response => {
+        debug.end(entry, response);
+        return response;
+      };
 
       if (req.method === "OPTIONS") {
-        return new Response(null, { status: 204, headers: CORS_HEADERS });
+        return respond(new Response(null, { status: 204, headers: CORS_HEADERS }));
       }
 
       if (url.pathname === "/ws/telemetry") {
-        if (!authorized(req, url)) return unauthorized();
+        if (!authorized(req, url)) return respond(unauthorized());
         if (srv.upgrade(req)) return undefined;
-        return json({ error: { message: "websocket upgrade failed", code: "upgrade_failed" } }, 400);
+        return respond(
+          json({ error: { message: "websocket upgrade failed", code: "upgrade_failed" } }, 400),
+        );
       }
 
       if (url.pathname === "/hud") {
-        if (!authorized(req, url)) return unauthorized();
-        return new Response(hudHtml, {
-          status: 200,
-          headers: {
-            "content-type": "text/html; charset=utf-8",
-            "cache-control": "no-store",
-            ...CORS_HEADERS,
-          },
-        });
+        if (!authorized(req, url)) return respond(unauthorized());
+        return respond(
+          new Response(hudHtml, {
+            status: 200,
+            headers: {
+              "content-type": "text/html; charset=utf-8",
+              "cache-control": "no-store",
+              ...CORS_HEADERS,
+            },
+          }),
+        );
       }
 
       if (url.pathname === "/") {
-        return Response.redirect(`${url.origin}/hud`, 302);
+        return respond(Response.redirect(`${url.origin}/hud`, 302));
       }
 
-      if (!authorized(req, url)) return unauthorized();
+      if (!authorized(req, url)) return respond(unauthorized());
 
       try {
         if (url.pathname === "/healthz") {
           const meta = currentMeta();
-          return json({
-            ok: true,
-            engine: {
-              connected: engine.connected,
+          return respond(
+            json({
+              ok: true,
+              engine: {
+                connected: engine.connected,
+                model: meta.model_id,
+                quant: meta.quant,
+                max_ctx: meta.max_ctx,
+                engine_version: meta.engine_version,
+              },
+              debug: debug.enabled,
+              uptime_s: Math.round((Date.now() - startedAt) / 1000),
+              hud: true,
+            }),
+          );
+        }
+
+        // A bare GET /v1 (or /v1/) must not be a 404: OpenAI clients and
+        // humans probe the base URL before calling /v1/models.
+        if ((url.pathname === "/v1" || url.pathname === "/v1/") && req.method === "GET") {
+          const meta = currentMeta();
+          return respond(
+            json({
+              object: "api",
+              provider: "qwen4-local",
+              protocol: PROTOCOL_VERSION,
               model: meta.model_id,
-              quant: meta.quant,
-              max_ctx: meta.max_ctx,
-              engine_version: meta.engine_version,
-            },
-            uptime_s: Math.round((Date.now() - startedAt) / 1000),
-            hud: true,
-          });
+              models: [meta.model_id],
+              endpoints: {
+                models: "/v1/models",
+                chat_completions: "/v1/chat/completions",
+                health: "/healthz",
+                hud: "/hud",
+                debug: debug.enabled ? "/debug/requests" : null,
+              },
+            }),
+          );
         }
 
         if (url.pathname === "/v1/models" && req.method === "GET") {
           const meta = currentMeta();
-          return json({
-            object: "list",
-            data: [
-              {
-                id: meta.model_id,
-                object: "model",
-                created: 0,
-                owned_by: "qwen4-local",
-                context_window: meta.max_ctx,
-                quantization: meta.quant,
-                engine_version: meta.engine_version,
-                max_batch: meta.max_batch ?? 1,
-              },
-            ],
-          });
+          return respond(
+            json({
+              object: "list",
+              data: [
+                {
+                  id: meta.model_id,
+                  object: "model",
+                  created: 0,
+                  owned_by: "qwen4-local",
+                  context_window: meta.max_ctx,
+                  quantization: meta.quant,
+                  engine_version: meta.engine_version,
+                  max_batch: meta.max_batch ?? 1,
+                },
+              ],
+            }),
+          );
+        }
+
+        if (url.pathname.startsWith("/v1/models/") && req.method === "GET") {
+          const id = decodeURIComponent(url.pathname.slice("/v1/models/".length));
+          const meta = currentMeta();
+          if (id !== meta.model_id) {
+            throw new HttpError(
+              404,
+              "model_not_found",
+              `model ${JSON.stringify(id)} is not loaded (serving ${JSON.stringify(meta.model_id)})`,
+              { param: "model" },
+            );
+          }
+          return respond(
+            json({
+              id: meta.model_id,
+              object: "model",
+              created: 0,
+              owned_by: "qwen4-local",
+              context_window: meta.max_ctx,
+              quantization: meta.quant,
+              engine_version: meta.engine_version,
+              max_batch: meta.max_batch ?? 1,
+            }),
+          );
         }
 
         if (url.pathname === "/v1/chat/completions") {
           if (req.method !== "POST") {
             throw new HttpError(405, "method_not_allowed", "use POST");
           }
-          return await handleChat(req);
+          return respond(await handleChat(req, entry));
+        }
+
+        if (url.pathname === "/debug/requests" && req.method === "GET") {
+          const sinceRaw = url.searchParams.get("since");
+          const since = sinceRaw === null ? 0 : Number(sinceRaw) || 0;
+          return respond(
+            json({ enabled: debug.enabled, entries: debug.enabled ? debug.list(since) : [] }),
+          );
+        }
+
+        if (url.pathname === "/debug/enable" && req.method === "POST") {
+          let enabled = !debug.enabled;
+          const on = url.searchParams.get("on");
+          if (on !== null) enabled = on === "1" || on === "true" || on === "on";
+          try {
+            const raw = await readBody(req, 64 * 1024);
+            if (raw.trim() !== "") {
+              const parsed = JSON.parse(raw) as { enabled?: unknown };
+              if (typeof parsed.enabled === "boolean") enabled = parsed.enabled;
+            }
+          } catch {
+            // Query string or the default wins if the body is absent/invalid.
+          }
+          debug.setEnabled(enabled);
+          return respond(json({ enabled: debug.enabled }));
+        }
+
+        if (url.pathname === "/debug/clear" && req.method === "POST") {
+          debug.clear();
+          return respond(json({ enabled: debug.enabled, cleared: true }));
+        }
+
+        if (url.pathname === "/control/engine" && req.method === "GET") {
+          return respond(json(controlView()));
+        }
+
+        if (url.pathname === "/control/engine/start" && req.method === "POST") {
+          if (control === null) {
+            throw new HttpError(404, "control_disabled", "engine control is disabled (QWEN4_CONTROL=0)");
+          }
+          await control.start();
+          return respond(json({ ok: true, ...controlView() }));
+        }
+
+        if (url.pathname === "/control/engine/stop" && req.method === "POST") {
+          if (control === null) {
+            throw new HttpError(404, "control_disabled", "engine control is disabled (QWEN4_CONTROL=0)");
+          }
+          await control.stop();
+          return respond(json({ ok: true, ...controlView() }));
+        }
+
+        if (url.pathname === "/control/engine/restart" && req.method === "POST") {
+          if (control === null) {
+            throw new HttpError(404, "control_disabled", "engine control is disabled (QWEN4_CONTROL=0)");
+          }
+          await control.restart();
+          return respond(json({ ok: true, ...controlView() }));
         }
 
         throw new HttpError(404, "not_found", `no route for ${req.method} ${url.pathname}`);
       } catch (err) {
-        if (err instanceof HttpError) return jsonError(err);
+        debug.setError(entry, err);
+        if (err instanceof HttpError) return respond(jsonError(err));
         console.error("[gateway]", err);
-        return jsonError(err);
+        return respond(jsonError(err));
       }
     },
     websocket: {
@@ -876,6 +1090,8 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
     engine,
     hub,
     hw,
+    debug,
+    control,
     async stop() {
       clearInterval(telemetryInterval);
       hw?.stop();
@@ -883,6 +1099,7 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
       // WebSocket immediately before server.stop() leaves the drain pending.
       // stop(true) closes the sockets itself and resolves promptly.
       clients.clear();
+      await control?.dispose();
       engine.close();
       await server.stop(true);
     },
@@ -895,6 +1112,12 @@ if (import.meta.main) {
   console.log(`  OpenAI:  ${gateway.url}/v1`);
   console.log(`  HUD:     ${gateway.url}/hud`);
   console.log(`  Engine:  ${gateway.engine instanceof EngineClient ? gateway.engine.path : "injected"}`);
+  if (gateway.control !== null) {
+    console.log(`  Control: ${gateway.control.status().state} (start/stop from ${gateway.url}/hud)`);
+  }
+  if (gateway.debug.enabled) {
+    console.log(`  Debug:   ON (raw API log at ${gateway.url}/debug/requests)`);
+  }
   const shutdown = async (signal: string): Promise<void> => {
     console.log(`\n${signal}: shutting down`);
     await gateway.stop();

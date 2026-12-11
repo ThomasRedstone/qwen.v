@@ -39,7 +39,8 @@ python3 ../tools/export_tokenizer.py $HOME/qwen4/tokenizer.json ../build/tokeniz
 
 # 2. Start the engine first — it LISTENS on the socket and keeps weights loaded
 #    (prints READY once weights are mapped; the gateway reports 503 until then)
-../bin/qwen4_serve --serve-uds ../build/full/qwen4_core.q4e ../build/tokenizer.bin 6 /tmp/engine.sock
+../bin/qwen4_serve --serve-uds $HOME/qwen4/qwen4_core.q4e ../build/tokenizer.bin 6 /tmp/engine.sock
+# (add --allow-swap only when the experts+2 GiB RAM guard would otherwise refuse)
 
 # 3. Start the gateway with the exact BPE encoder (separate terminal)
 QWEN4_TOKENIZER=$HOME/qwen4/tokenizer.json bun run start
@@ -47,6 +48,12 @@ QWEN4_TOKENIZER=$HOME/qwen4/tokenizer.json bun run start
 # OpenAI: http://127.0.0.1:8000/v1
 # Health: http://127.0.0.1:8000/healthz
 ```
+
+Or run **only** the gateway and let the HUD drive the engine: open
+`http://127.0.0.1:8000/hud` and use the **Engine Control** card (START / STOP /
+RESTART), or `POST /control/engine/start`. The gateway spawns `bin/qwen4_serve`
+with `QWEN4_CORE`/`QWEN4_TOKENIZER_BIN` and streams its startup log (including
+`arena: ctx=…`) into the card. Set `QWEN4_CONTROL=0` to disable this.
 
 Point an OpenAI-compatible agent at `http://127.0.0.1:8000/v1` with model id
 `qwen4-35b-a3b` (or whatever the engine reports in `meta.model_id`). If
@@ -63,6 +70,8 @@ Point an OpenAI-compatible agent at `http://127.0.0.1:8000/v1` with model id
 | `src/tokenizer.ts` | Exact byte-level BPE prompt encoder (validated vs HF) |
 | `src/qwen4-parser.ts` | Streaming FSM: reasoning / content / `<tool_call>` |
 | `src/telemetry.ts` | TTFT, tok/s, phase, KV stats, rolling sparkline |
+| `src/debug-log.ts` | Opt-in raw HTTP capture for the HUD request log (auth redacted) |
+| `src/engine-supervisor.ts` | Spawns/stops the engine and tails its log for the HUD |
 | `src/hw-metrics.ts` | `nvidia-smi` CSV + `/proc/stat` + `/proc/meminfo` |
 | `src/hud.html` | Single-file monochrome HUD + canvas sparkline |
 | `tests/spec.test.ts` | T1–T10 |
@@ -90,6 +99,15 @@ Point an OpenAI-compatible agent at `http://127.0.0.1:8000/v1` with model id
 | `QWEN4_THINK_OPEN` | `<think>` | Pipe-separated open markers to strip |
 | `QWEN4_THINK_CLOSE` | `</think>` | Reasoning close marker |
 | `QWEN4_ALLOW_CONTROL_TOKENS` | unset | `1` disables the injection guard (trusted debugging only) |
+| `QWEN4_ENFORCE_MODEL` | `0` | `1` rejects a `model` id that does not match `meta.model_id` (404); `0` accepts any id (single-model local servers, e.g. Zed's display name) |
+| `QWEN4_DEBUG` | unset | `1` captures raw HTTP exchanges for the HUD request log |
+| `QWEN4_DEBUG_MAX_BYTES` | `131072` | Per-body cap for the debug log (raise for long agent prompts) |
+| `QWEN4_CONTROL` | `1` | `0` disables HUD start/stop/restart of the engine |
+| `QWEN4_ENGINE_BIN` | `bin/qwen4_serve` | Engine binary the HUD spawns |
+| `QWEN4_CORE` | `$HOME/qwen4/qwen4_core.q4e` | `.q4e` core passed to the spawned engine |
+| `QWEN4_TOKENIZER_BIN` | `build/tokenizer.bin` | Engine detokenizer sidecar (not `QWEN4_TOKENIZER`) |
+| `QWEN4_THREADS` | `6` | Engine CPU threads |
+| `QWEN4_ALLOW_SWAP` | `1` | `0` omits `--allow-swap` from the spawn |
 
 `createGateway()` also accepts overrides (`thinkOpen`, `thinkClose`,
 `defaultThinking`, `maxCtx`, `modelId`, `guardToolResults`,
@@ -100,11 +118,26 @@ embedding.
 
 | Route | Notes |
 | --- | --- |
+| `GET /v1` | API index (models/chat/hud links); never a bare 404 |
 | `POST /v1/chat/completions` | OpenAI-compatible, streaming and non-streaming |
 | `GET /v1/models` | Model id, context window, quantization, engine version |
-| `GET /healthz` | Engine link state + uptime |
-| `GET /hud` | Monochrome HUD |
+| `GET /v1/models/:id` | Single model, or `404 model_not_found` |
+| `GET /healthz` | Engine link state + uptime (includes `debug`) |
+| `GET /hud` | Monochrome HUD, including the API request log when debug is on |
+| `GET /debug/requests` | Recent raw HTTP exchanges (`?since=<seq>`), redacted auth |
+| `POST /debug/enable` | Toggle capture at runtime (`{"enabled":true}`) |
+| `POST /debug/clear` | Drop captured exchanges |
+| `GET /control/engine` | Engine supervisor state: state, pid, ctx, ready, log tail |
+| `POST /control/engine/start` | Spawn `qwen4_serve --serve-uds` and wait for it |
+| `POST /control/engine/stop` | SIGTERM the engine (SIGKILL after 8 s) |
+| `POST /control/engine/restart` | stop + start |
 | `WS /ws/telemetry` | Merged engine/session/host frames, ~10 Hz |
+
+Debug capture is opt-in. Start with `QWEN4_DEBUG=1`, or use the HUD's
+**ENABLE DEBUG** button (which calls `POST /debug/enable`). Each entry shows the
+method, status, duration, request headers (auth masked), the raw request body,
+and a JSON or SSE-preview response. This is the fastest way to see exactly what
+an agent such as Zed sent when it reports a generic "unexpected error".
 
 Streaming emits standard `chat.completion.chunk` objects:
 
@@ -145,7 +178,12 @@ frame followed by `[DONE]`, because the status line is already committed.
   in the prompt and at the start of the stream.
 - Tool names are validated against `[A-Za-z0-9_.:/-]` and preserved byte for
   byte, so MCP namespaces (`filesystem:read`, `mcp/server.tool`) route correctly.
-- User/system text (and, by default, tool results) containing `<|im_start|>`,
+- Every assistant turn, including history, is rendered with the checkpoint's
+  think block (`<think>{reasoning}</think>`, or `<think></think>` when reasoning
+  is off) and the generation prompt ends with `<think>` (or `<think></think>`).
+  This is required for KV prefix reuse: a generated reply must be an exact
+  prefix of the next request's prompt. `tests/spec.test.ts` asserts that
+  `turn1 + reply` is a prefix of `turn2`.
   `<|im_end|>`, `<tool_call>`, `<tool_response>` or think markers is rejected
   with `400 control_token_injection`. Set `QWEN4_ALLOW_CONTROL_TOKENS=1` when
   developing the harness itself and pasting its source into a prompt.
@@ -227,9 +265,9 @@ unrelated source file is mid-edit).
   `cos=1.000000000` and `max_delta=0`. The synthetic `build/full` core is
   zero-weight, so the gate refuses it (cold logits all zero); `PREFIX_CORE`
   auto-prefers the real core.
-- The tree-wide rebuild is currently blocked by unrelated in-progress
-  `src/gguf_model.v` changes (`GgufProf`); the gate above used the existing
-  `bin/qwen4_serve`. Once that work lands, plain `make test-prefix` rebuilds.
+- The tree-wide rebuild previously blocked by `src/gguf_model.v` now compiles
+  cleanly, so plain `make test-prefix` rebuilds `bin/qwen4_serve` without
+  `PREFIX_NO_REBUILD=1`.
 - Snapshots add at most ~126 MiB (2 lazy slots) beyond the arena guard. The
   2 GiB headroom covers it.
 - Only `<|im_end|>`/`<|endoftext|>` are stop tokens. User-supplied stop strings

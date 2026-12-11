@@ -56,6 +56,7 @@ pub:
 enum FrameKind {
 	meta
 	token
+	progress
 	done
 	err
 }
@@ -73,6 +74,8 @@ struct Frame {
 	tokens          int
 	prompt_tokens   int
 	elapsed_ms      int
+	progress_done   int
+	progress_total  int
 }
 
 @[heap]
@@ -198,6 +201,18 @@ pub fn (mut s Server) send_token(req_id string, id u32, is_prefill_done bool, kv
 		is_prefill_done: is_prefill_done
 		kv_used:         kv_used
 		kv_hit_pct:      kv_hit_pct
+	}
+	if s.out_ch.try_push(frame) != .success {
+		s.overflow.store(true)
+	}
+}
+
+pub fn (mut s Server) send_progress(req_id string, done int, total int) {
+	frame := Frame{
+		kind:           .progress
+		req_id:         req_id
+		progress_done:  done
+		progress_total: total
 	}
 	if s.out_ch.try_push(frame) != .success {
 		s.overflow.store(true)
@@ -386,6 +401,9 @@ fn (mut s Server) write_frame(f Frame) {
 					}
 				}
 			}
+		}
+		.progress {
+			'{"op":"progress","req_id":"${json_escape(f.req_id)}","done":${f.progress_done},"total":${f.progress_total}}\n'
 		}
 		.done {
 			'{"op":"done","req_id":"${json_escape(f.req_id)}","reason":"${json_escape(f.reason)}","tokens":${f.tokens},"prompt_tokens":${f.prompt_tokens},"elapsed_ms":${f.elapsed_ms}}\n'

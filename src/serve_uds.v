@@ -17,6 +17,31 @@ fn uds_elapsed_ms(t0 u64) int {
 	return int((C.qw4_now_us() - t0) / 1000)
 }
 
+// Prefill in pf_b batches, emitting a `progress` frame after each so the HUD can
+// show a live prefill rate. `base` is where the cache resumed (tokens before it
+// were skipped); `total` is the number of tokens actually being prefilled.
+fn (mut m Model) prefill_with_progress(mut server uds.Server, req_id string, ids []u32,
+	start_pos int, base int, total int, sample bool, temp f32) !u32 {
+	m.pf_stat_hc_us = 0
+	m.pf_stat_attn_us = 0
+	m.pf_stat_moe_us = 0
+	m.pf_stat_ple_us = 0
+	m.pf_stat_head_us = 0
+	mut i := 0
+	mut next := u32(0)
+	for i < ids.len {
+		n := if ids.len - i < pf_b { ids.len - i } else { pf_b }
+		is_final := sample && (i + n >= ids.len)
+		next = m.prefill_sub(ids, i, n, start_pos + i, is_final, temp)!
+		i += n
+		if total > 0 {
+			server.send_progress(req_id, start_pos + i - base, total)
+		}
+	}
+	m.pos = start_pos + ids.len
+	return next
+}
+
 fn (mut m Model) run_uds_request(mut server uds.Server, req uds.GenerateRequest) ! {
 	if req.prompt_ids.len == 0 {
 		server.send_error(req.req_id, 'unsupported',
@@ -29,18 +54,24 @@ fn (mut m Model) run_uds_request(mut server uds.Server, req uds.GenerateRequest)
 	// state and skips the cached prefix entirely.
 	plan := m.prepare_prefix(req.prompt_ids)!
 	hit_pct := int(f64(plan.hit) * 100.0 / f64(req.prompt_ids.len))
+	println('prefix: prompt=${req.prompt_ids.len} cached=${m.prefix.cached.len} start=${plan.start} hit=${plan.hit}(${hit_pct}%) restored=${plan.restored} reset=${plan.reset} snap_at=${req.snapshot_at}')
 
 	mut next := u32(0)
 	mut system_taken := false
+	prompt_total := req.prompt_ids.len - plan.start
 	if req.snapshot_at > plan.start && req.snapshot_at < req.prompt_ids.len {
-		m.prefill_prefix(req.prompt_ids[plan.start..req.snapshot_at])!
+		_ = m.prefill_with_progress(mut server, req.req_id,
+			req.prompt_ids[plan.start..req.snapshot_at], m.pos, plan.start, prompt_total, false,
+			f32(0))!
 		if !m.prefix.index.has(req.snapshot_at, true) {
 			m.take_prefix_snapshot(req.snapshot_at, true)!
 		}
 		system_taken = true
-		next = m.prefill_chunk(req.prompt_ids[req.snapshot_at..], f32(0))!
+		next = m.prefill_with_progress(mut server, req.req_id, req.prompt_ids[req.snapshot_at..],
+			m.pos, plan.start, prompt_total, true, f32(0))!
 	} else {
-		next = m.prefill_chunk(req.prompt_ids[plan.start..], f32(0))!
+		next = m.prefill_with_progress(mut server, req.req_id, req.prompt_ids[plan.start..], m.pos,
+			plan.start, prompt_total, true, f32(0))!
 	}
 	if req.snapshot_at > 0 && req.snapshot_at == req.prompt_ids.len && !system_taken {
 		if !m.prefix.index.has(req.snapshot_at, true) {
@@ -115,6 +146,11 @@ fn run_uds_session(core string, tokenizer_path string, threads int, socket_path 
 		println('arena init failed: ${err}')
 		exit(1)
 	}
+	kv_label := if arena.plan.kv_q4 { 'Q4_0' } else { 'Q8_0' }
+	println('arena: ctx=${arena.plan.ctx} kv=${kv_label} fixed=${arena.plan.fixed_mib:.1f} MiB')
+	if arena.plan.ctx < 16384 {
+		println('WARNING: ctx=${arena.plan.ctx} is small; agent prompts (Zed system+tools) often exceed it. Free VRAM and restart for 16k/32k.')
+	}
 	load_artifact(mut drv, arena, core) or {
 		println('artifact load failed: ${err}')
 		exit(1)
@@ -160,7 +196,7 @@ fn run_uds_session(core string, tokenizer_path string, threads int, socket_path 
 		meta:           uds.Meta{
 			model_id:       'qwen4-35b-a3b'
 			quant:          quant_name
-			max_ctx:        max_ctx
+			max_ctx:        arena.plan.ctx
 			engine_version: 'uds-0.1.0'
 			think_open:     '<think>'
 			think_close:    '</think>'
