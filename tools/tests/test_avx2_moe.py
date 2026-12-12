@@ -357,3 +357,29 @@ def test_gguf_moe_threaded_equals_serial(exe, tmp_path):
         assert r.returncode == 0, (r.stdout + r.stderr)
         outs.append(np.fromfile(op, np.float32))
     assert np.array_equal(outs[0], outs[1]), "threaded != serial"
+
+
+@pytest.mark.parametrize("gt,ut,dt", [
+    (21, 21, 21), (22, 22, 22), (18, 18, 18),
+    (17, 17, 17), (16, 16, 16), (29, 29, 29), (16, 18, 21),
+])
+def test_gguf_chunk_gguf(exe, tmp_path, gt, ut, dt):
+    """Grouped GGUF chunk MoE (Phase 6a): the batch kernel is bit-identical to
+    looping the per-token kernel, and 1T == 6T bit-identical, for all six IQ
+    types (expert ids restricted to 16 so the bucket groups ~16 tokens/expert)."""
+    rng = np.random.default_rng(gt * 131 + ut * 7 + dt)
+    nex, N, nbi, nbf = 16, 32, 8, 2
+    gp = tmp_path / "g.bin"; gp.write_bytes(_finite_iq(rng, gt, nex * 512 * nbi))
+    up = tmp_path / "u.bin"; up.write_bytes(_finite_iq(rng, ut, nex * 512 * nbi))
+    dp = tmp_path / "d.bin"; dp.write_bytes(_finite_iq(rng, dt, nex * 2048 * nbf))
+    outs = []
+    for th in (1, 6):
+        op = tmp_path / f"o{th}.bin"
+        r = subprocess.run([str(exe), "--chunkgguf", str(gp), str(gt), str(up), str(ut),
+                            str(dp), str(dt), str(nex), str(N), str(op),
+                            "--threads", str(th)],
+                           capture_output=True, text=True, timeout=900)
+        assert r.returncode == 0, (r.stdout + r.stderr)
+        assert "CHUNKGGUF PASS" in r.stdout, r.stdout
+        outs.append(np.fromfile(op, np.float32))
+    assert np.array_equal(outs[0], outs[1]), "chunk 1T != 6T"

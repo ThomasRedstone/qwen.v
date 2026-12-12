@@ -211,6 +211,7 @@ int avx2_moe_iq_block_bytes(int type) { return iq_block_bytes(type); }
  * own ggml_type. Serial reference implementation over the pool's scratch (no
  * heap); the per-tensor stride is derived from the type's block size. */
 static void run_slice(avx2_moe_pool_t *p, int tid, uint64_t gen);
+static void run_slice_chunk_gguf(avx2_moe_pool_t *p, int tid, uint64_t gen);
 static int wait_ge(atomic_uint_fast64_t *a, uint64_t target, atomic_int *fatal);
 
 int avx2_moe_layer_gguf_n(avx2_moe_pool_t *pool, const MoeDispatchPacket *pkt, int n_active,
@@ -963,6 +964,87 @@ static void run_slice_chunk(avx2_moe_pool_t *p, int tid, uint64_t gen) {
 	    (void)nb_in256;
 	}
 
+/* GGUF split-projection batched MoE (job_kind 4). Mirrors run_slice_chunk, but
+ * the three projections are separate IQ* tensors with per-type strides, and the
+ * dots go through avx2_moe_dot_iq. Same CSR bucket + per-(token,rank) partials +
+ * rank-order reduction, so chunk == looping the per-token kernel bit-for-bit and
+ * 1T == 6T. */
+static void run_slice_chunk_gguf(avx2_moe_pool_t *p, int tid, uint64_t gen) {
+    (void)gen;
+    const int nth = p->n_threads;
+    const int n = p->ck_n;
+    const int nb_in256 = QWEN4_D_MODEL / 256, nb_ff256 = QWEN4_D_FF / 256;
+    const int TK = (int)QWEN4_TOP_K;
+    const int bbg = iq_block_bytes(p->job.iq_gt);
+    const int bbu = iq_block_bytes(p->job.iq_ut);
+    const int bbd = iq_block_bytes(p->job.iq_dt);
+    const size_t gstride = (size_t)QWEN4_D_FF * nb_in256 * bbg;
+    const size_t ustride = (size_t)QWEN4_D_FF * nb_in256 * bbu;
+    const size_t dstride = (size_t)QWEN4_D_MODEL * nb_ff256 * bbd;
+    const uint8_t *gb_all = (const uint8_t *)p->job.iq_gate;
+    const uint8_t *ub_all = (const uint8_t *)p->job.iq_up;
+    const uint8_t *db_all = (const uint8_t *)p->job.iq_down;
+
+    for (int e = 0; e < (int)QWEN4_N_EXPERTS; e++) {
+        const int cnt = p->ck_count[e];
+        if (cnt == 0) continue; /* uniform across threads: safe to skip barriers */
+        const int base = p->ck_start[e];
+        const uint8_t *geb = gb_all + (size_t)e * gstride;
+        const uint8_t *ueb = ub_all + (size_t)e * ustride;
+        const uint8_t *deb = db_all + (size_t)e * dstride;
+        int a, b;
+
+        /* phase 1: gate + up + SiLU over the expert's token bucket */
+        tile_range(cnt * (QWEN4_D_FF / 4), nth, tid, &a, &b);
+        for (int t = a; t < b; t++) {
+            const int lt = t / (QWEN4_D_FF / 4);
+            const int row = (t % (QWEN4_D_FF / 4)) * 4;
+            const int slot = p->ck_tok[base + lt] * TK + p->ck_rank[base + lt];
+            const int tok = p->ck_tok[base + lt];
+            float *dst = &p->ck_mid[slot][row];
+            for (int j = 0; j < 4; j++) {
+                const float g = avx2_moe_dot_iq(p->job.iq_gt,
+                    geb + (size_t)(row + j) * nb_in256 * bbg, p->ck_xk[tok], nb_in256);
+                const float u = avx2_moe_dot_iq(p->job.iq_ut,
+                    ueb + (size_t)(row + j) * nb_in256 * bbu, p->ck_xk[tok], nb_in256);
+                dst[j] = silu_f32(g) * u;
+            }
+        }
+        pool_barrier(p);
+
+        for (int lt = tid; lt < cnt; lt += nth) {
+            const int slot = p->ck_tok[base + lt] * TK + p->ck_rank[base + lt];
+            avx2_moe_quantize_q8_k(p->ck_mid[slot], QWEN4_D_FF, p->ck_midk[slot]);
+        }
+        pool_barrier(p);
+
+        /* phase 2: raw down into partial[(token,rank)] */
+        tile_range(cnt * (QWEN4_D_MODEL / 4), nth, tid, &a, &b);
+        for (int t = a; t < b; t++) {
+            const int lt = t / (QWEN4_D_MODEL / 4);
+            const int row = (t % (QWEN4_D_MODEL / 4)) * 4;
+            const int slot = p->ck_tok[base + lt] * TK + p->ck_rank[base + lt];
+            float *dst = p->ck_partial + (size_t)slot * QWEN4_D_MODEL + row;
+            for (int j = 0; j < 4; j++)
+                dst[j] = avx2_moe_dot_iq(p->job.iq_dt,
+                    deb + (size_t)(row + j) * nb_ff256 * bbd, p->ck_midk[slot], nb_ff256);
+        }
+        pool_barrier(p);
+    }
+
+    /* final reduction: rank order, exactly the per-token path's fma chain */
+    for (size_t i = (size_t)tid; i < (size_t)n * QWEN4_D_MODEL; i += (size_t)nth) {
+        const int tok = (int)(i / QWEN4_D_MODEL);
+        const int r = (int)(i % QWEN4_D_MODEL);
+        float acc = 0.0f;
+        for (int rank = 0; rank < TK; rank++) {
+            const float w = p->ck_pkts[tok].weight[rank];
+            acc = fmaf(w, p->ck_partial[((size_t)tok * TK + rank) * QWEN4_D_MODEL + r], acc);
+        }
+        p->ck_y[(size_t)tok * QWEN4_D_MODEL + r] = acc;
+    }
+}
+
 static void run_slice(avx2_moe_pool_t *p, int tid, uint64_t gen) {
     (void)gen;
     if (p->job_kind == 1) {
@@ -980,6 +1062,11 @@ static void run_slice(avx2_moe_pool_t *p, int tid, uint64_t gen) {
     }
     if (p->job_kind == 3) {
         run_slice_iq(p, tid, gen);
+        return;
+    }
+    if (p->job_kind == 4) {
+        atomic_fetch_add_explicit(&p->p1_total, 1, memory_order_acq_rel);
+        run_slice_chunk_gguf(p, tid, gen);
         return;
     }
     if (p->job.quant == QWEN4_QUANT_Q3_K)
@@ -1166,6 +1253,69 @@ int avx2_moe_chunk(avx2_moe_pool_t *p, qwen4_quant_t quant,
     atomic_store_explicit(&p->gen, gen, memory_order_release);
 
     run_slice(p, 0, gen); /* whole pool cooperates inside run_slice_chunk */
+
+    if (atomic_load_explicit(&p->fatal, memory_order_relaxed)) {
+        atomic_store_explicit(&p->poisoned, 1, memory_order_relaxed);
+        return QWEN4_MOE_E_TIMEOUT;
+    }
+    if (wait_ge(&p->p2_total, gen * (uint64_t)(p->n_threads - 1), &p->fatal) != 0) {
+        atomic_store_explicit(&p->poisoned, 1, memory_order_relaxed);
+        return QWEN4_MOE_E_TIMEOUT;
+    }
+    return QWEN4_MOE_OK;
+}
+
+int avx2_moe_chunk_gguf(avx2_moe_pool_t *p, const MoeDispatchPacket *pkts, int n_tok,
+                        const void *gate, int gate_t,
+                        const void *up, int up_t,
+                        const void *down, int down_t, float *y_out) {
+    if (!p || !pkts || !gate || !up || !down || !y_out) return QWEN4_MOE_E_ARG;
+    if (n_tok <= 0 || n_tok > QWEN4_MOE_CHUNK_MAX) return QWEN4_MOE_E_ARG;
+    if (iq_block_bytes(gate_t) <= 0 || iq_block_bytes(up_t) <= 0 || iq_block_bytes(down_t) <= 0)
+        return QWEN4_MOE_E_ARG;
+    if (atomic_load_explicit(&p->poisoned, memory_order_relaxed)) return QWEN4_MOE_E_TIMEOUT;
+
+    p->job_kind = 4;
+    p->job.iq_gate = gate; p->job.iq_gt = gate_t;
+    p->job.iq_up = up;     p->job.iq_ut = up_t;
+    p->job.iq_down = down; p->job.iq_dt = down_t;
+    p->ck_pkts = pkts;
+    p->ck_y = y_out;
+    p->ck_n = n_tok;
+    memset(y_out, 0, (size_t)n_tok * QWEN4_D_MODEL * sizeof(float));
+
+    /* Bucket the n_tok*TOP_K (token,rank) pairs by expert (CSR). */
+    int cur[QWEN4_N_EXPERTS];
+    memset(p->ck_count, 0, sizeof(p->ck_count));
+    for (int t = 0; t < n_tok; t++)
+        for (int e = 0; e < (int)QWEN4_TOP_K; e++) p->ck_count[pkts[t].expert_id[e]]++;
+    int acc = 0;
+    for (int e = 0; e < (int)QWEN4_N_EXPERTS; e++) {
+        p->ck_start[e] = acc;
+        cur[e] = acc;
+        acc += p->ck_count[e];
+    }
+    p->ck_start[QWEN4_N_EXPERTS] = acc;
+    for (int t = 0; t < n_tok; t++)
+        for (int e = 0; e < (int)QWEN4_TOP_K; e++) {
+            const int id = pkts[t].expert_id[e];
+            const int pos = cur[id]++;
+            p->ck_tok[pos] = t;
+            p->ck_rank[pos] = e;
+            p->ck_tw[pos] = pkts[t].weight[e];
+        }
+
+    /* Per-token Q8_K activations (same construction the per-token IQ path uses). */
+    for (int t = 0; t < n_tok; t++) {
+        for (int i = 0; i < (int)QWEN4_D_MODEL; i++)
+            p->xf[i] = pkts[t].d8[i >> 5] * (float)pkts[t].x_q8[i];
+        avx2_moe_quantize_q8_k(p->xf, QWEN4_D_MODEL, p->ck_xk[t]);
+    }
+
+    atomic_store_explicit(&p->fatal, 0, memory_order_relaxed);
+    const uint64_t gen = atomic_load_explicit(&p->gen, memory_order_relaxed) + 1;
+    atomic_store_explicit(&p->gen, gen, memory_order_release);
+    run_slice(p, 0, gen);
 
     if (atomic_load_explicit(&p->fatal, memory_order_relaxed)) {
         atomic_store_explicit(&p->poisoned, 1, memory_order_relaxed);

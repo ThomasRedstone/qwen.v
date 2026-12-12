@@ -196,6 +196,18 @@ int avx2_moe_layer_gguf_n(avx2_moe_pool_t *pool, const MoeDispatchPacket *pkt, i
                           const void *up, int up_t,
                           const void *down, int down_t, float *y);
 
+/* Batched GGUF split-projection MoE (Phase 6a). Same semantics as
+ * avx2_moe_chunk, but the three projections are separate tensors with their own
+ * ggml_type (all six IQ* formats). Buckets the n_tok*TOP_K (token,rank) pairs by
+ * expert so each expert's weight blocks are decoded once and dotted against the
+ * whole bucket; per-(token,rank) partials are reduced in rank order so the result
+ * is bit-identical to looping avx2_moe_layer_gguf and 1T == 6T.
+ * y_out is [n_tok][D_MODEL] and is zeroed by the call. n_tok <= QWEN4_MOE_CHUNK_MAX. */
+int avx2_moe_chunk_gguf(avx2_moe_pool_t *pool, const MoeDispatchPacket *pkts, int n_tok,
+                        const void *gate, int gate_t,
+                        const void *up, int up_t,
+                        const void *down, int down_t, float *y_out);
+
 /* Q8_K quantiser used by the Q3_K path (n a multiple of 256). */
 void avx2_moe_quantize_q8_k(const float *x, int n, block_q8_K *out);
 
