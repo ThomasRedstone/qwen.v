@@ -1,0 +1,817 @@
+/*
+ * Research tech tree for Qwen4-35B-A3B on a 4 GB GTX 1050 Ti + i7-8750H.
+ *
+ * Snapshot: feature/gguf-iq3-xxs @ 115603a, 2026-12-12.
+ * Decode deltas use the clean, non-double-counted additive model:
+ *   base 75.8 ms + per-node deltas, with C1 worth only -1.5 ms when D1 is
+ *   also on the path (linear K-quants replace the IQ3_S gate/up stream).
+ * Prefill/TTFT and trap rows are measured or calibrated research figures,
+ * not new benchmarks. See techtree/README.md for provenance.
+ */
+(function (global) {
+  const DATA = {
+    meta: {
+      title: "Qwen4-35B-A3B // GP107 Research Tech Tree",
+      subtitle: "4 GB GTX 1050 Ti + i7-8750H · GGUF IQ3_XXS path",
+      snapshot: "2026-12-12",
+      branch: "feature/gguf-iq3-xxs",
+      head: "40392ce",
+      model: "Qwen4-35B-A3B IQ3_XXS (GGUF, GSQ RCO)",
+      baseline: {
+        decodeMs: 75.8,
+        decodeTps: 13.2,
+        prefillTps: 13.2,
+        ttft2kS: 155,
+        vramMiB: 3650,
+        rssGiB: 2.7,
+        ppl: 2.276
+      },
+      canonicalNote:
+        "Decode uses the clean additive model: 75.8 ms base + per-node deltas, plus a +1.5 ms C1 interaction when D1 is also selected. Prefill/TTFT and trap rows are measured or calibrated research figures, not new benchmarks."
+    },
+
+    branches: [
+      {
+        id: "A",
+        name: "Prefill & UX",
+        desc: "TTFT, prefix reuse, chunked prefill, speculative decode"
+      },
+      {
+        id: "B",
+        name: "GPU Core",
+        desc: "SoA repack, launch overhead, K-quant decode"
+      },
+      {
+        id: "C",
+        name: "CPU MoE & Cache",
+        desc: "AVX2 expert batching, adaptive LRU, pinning"
+      },
+      {
+        id: "D",
+        name: "Quant & Arch",
+        desc: "Imatrix linear RCO, 40-layer endgame"
+      }
+    ],
+
+    progress: {
+      updated: "2026-12-12",
+      head: "40392ce",
+      headline:
+        "Measurement round complete: the Phase 5b-2 gap is structural coverage, not hit-rate decay.",
+      summary:
+        "Decode-only pin counters now exist on both engines. Held-out routing survives nearly as well on GGUF as on .q4e; the gap is that GGUF can pin only 17/40 layers, so its VRAM hits cover ~14% of all routed calls. Keep both engines. The artifact directory is now centralized in QWEN4_HOME (40392ce), with the local .env gitignored.",
+      milestones: [
+        {
+          id: "P1",
+          title: "Hit-rate instrumentation + held-out report",
+          status: "done",
+          evidence: "06d9fee · docs/PIN_HITRATE.md",
+          detail:
+            "Added pin_hits/pin_total/ncpu_hist to .q4e and GgufProf counters to GGUF. Counters reset after prefill, so reported hit rates are decode-only."
+        },
+        {
+          id: "P2",
+          title: "Stale-artifact root cause + degenerate-stream guard",
+          status: "done",
+          evidence: "hitrate.py canonical CORE",
+          detail:
+            "build/full/qwen4_core.q4e was a stale Dec-9 copy that decoded '!' every step, collapsing every prompt to one route. The harness now resolves QWEN4_HOME (canonical $QWEN4_HOME/qwen4_core.q4e) and aborts on a single-token decode."
+        },
+        {
+          id: "P3",
+          title: "Canonical CORE_BIN default",
+          status: "done",
+          evidence: "40392ce · Makefile",
+          detail:
+            "CORE_BIN now uses $(QWEN4_HOME); make -n determinism expands to $QWEN4_HOME/qwen4_core.q4e. The bit-identical determinism rerun on non-degenerate tokens remains a separate gate."
+        },
+        {
+          id: "P4",
+          title: "Balanced router-frequency trace",
+          status: "ready",
+          evidence: "tools/data/iq3_router_freq.txt is code-skewed",
+          detail:
+            "GGUF code hit 58.0% vs prose 13.7% at 4k. Re-run --gguf-trace-router on a fresh 1:1:1 prose/code/math corpus (~1,500 tokens) and commit the balanced table. Target: prose rises without crashing code."
+        },
+        {
+          id: "P5",
+          title: "Partial-IQ3_S pinning",
+          status: "candidate",
+          evidence: "Only 17/40 layers are full-IQ3_S",
+          detail:
+            "Highest-ROI next step on existing disk: single-projection GPU kernels for the 14 partial-IQ3_S layers (mostly down-only). No new quant formats. Earlier <2 ms ROI at 4k; at 32k the pin math changes and coverage grows."
+        },
+        {
+          id: "P6",
+          title: "Linear RCO R2/R3 build",
+          status: "blocked",
+          evidence: "60.16 GB BF16 / 33 shards; 22 GB free; kernels missing",
+          detail:
+            "Cannot build here: _shards/ is empty, no BF16 source, .q4e supports only Q4_0/Q3_K experts, and GGUF Q6_K is AoS. Not the cheapest next win."
+        },
+        {
+          id: "P7",
+          title: "Closing regression tests",
+          status: "done",
+          evidence: "tools/tests/test_gguf.py",
+          detail:
+            "test_gguf_eval_nll and test_serve_emits_first_token already exist (91aca46) and were covered by the 160/160 gate0 run."
+        },
+        {
+          id: "P8",
+          title: "QWEN4_HOME configuration layer",
+          status: "done",
+          evidence: "40392ce · .env.example · tools/qwen4_home.py",
+          detail:
+            "Single artifact-directory variable. Local .env is gitignored; the resolver falls back to ~/qwen4; Makefile, chat.py, bench_router_skew.py, export_tokenizer.py, and docs now use QWEN4_HOME. No tracked absolute home-path literals remain; 12 gitignored build/eval + build/ref harness scripts still carry literals."
+        }
+      ],
+      measurements: {
+        q4e: [
+          { ctx: "4096", prose: 38.9, code: 22.1, math: 31.3, trace: 41.6 },
+          { ctx: "32768", prose: 38.1, code: 21.9, math: 31.5, trace: 41.0 }
+        ],
+        gguf: [
+          { ctx: "4096", proseHit: 13.7, proseCov: 5.8, codeHit: 58.0, codeCov: 24.6, mathHit: 28.9, mathCov: 12.3, traceHit: 43.2, traceCov: 18.4 },
+          { ctx: "32768", proseHit: 10.3, proseCov: 4.4, codeHit: 48.6, codeCov: 20.6, mathHit: 20.9, mathCov: 8.9, traceHit: 32.9, traceCov: 14.0 }
+        ],
+        marginal: [
+          { engine: ".q4e", pin: 17.03, nopin: 25.71, saved: 8.68, hit: "38.9%", per10: "2.23 ms / 10% hit" },
+          { engine: "GGUF", pin: 52.08, nopin: 101.99, saved: 49.91, hit: "13.7% (5.8% cov)", per10: "36.4 / 10% pinnable ≈ 86 / 10% coverage" }
+        ]
+      },
+      conclusions: [
+        "Hit-rate decay is real but small and roughly equal (.q4e -26%, GGUF -22%); it is not the Phase 5b-2 gap.",
+        "Coverage is the dominant term: .q4e pins all 40 layers (~31% of routed calls); GGUF pins 17 full-IQ3_S layers (~14% coverage).",
+        "Per-byte CPU cost compounds it: GGUF IQ3_S AVX2 decode is slower than .q4e Q3_K, so every miss costs more.",
+        "The thread-pool barrier is not eating the gain: a hit still saves ~2.2 ms per 10% on .q4e.",
+        "Keep both engines: .q4e is the fast path; GGUF is the quality/RSS path."
+      ],
+      next: "P4 balanced trace first, then P5 partial-IQ3_S pinning. P6 stays blocked."
+    },
+
+    nodes: [
+      {
+        id: "T0",
+        name: "Phase 5b-2 Baseline",
+        short: ["Phase 5b-2", "Baseline"],
+        branch: "ROOT",
+        tier: 0,
+        kind: "root",
+        prereqs: [],
+        decodeDelta: 0,
+        impactShort: "baseline",
+        prefill: "13.2 tok/s · 155 s @ 2k",
+        ttft: "155 s",
+        vramMiB: 0,
+        rssGiB: 0,
+        pplDelta: 0,
+        effort: 0,
+        rating: "UNLOCKED",
+        verdict: "Stable measured baseline; 06d9fee instrumentation and 160/160 gate0.",
+        mechanism:
+          "GGUF IQ3_XXS with 912 pinned IQ3_S experts across 17 layers. Decode is 33.8 ms GPU + 42.0 ms CPU; 3,650 MiB VRAM; 2.7 GiB anon RSS; PPL 2.276. Verified 2026-12-12: 06d9fee hit-rate instrumentation; held-out hit 33.5% inside the 17 pinnable layers, but only ~14.3% coverage of all routed calls. Canonical CORE_BIN and balanced trace remain wrap-up items.",
+        source: "06d9fee · ddbfe96 / 88eb997"
+      },
+
+      {
+        id: "A1",
+        name: "Skip lm_head on Prompt Tokens",
+        short: ["Skip lm_head", "on Prompt"],
+        branch: "A",
+        tier: 1,
+        kind: "normal",
+        prereqs: ["T0"],
+        decodeDelta: 0,
+        impactShort: "prefill +1.4 tok/s",
+        prefill: "14.6 tok/s · 140 s @ 2k",
+        ttft: "140 s",
+        vramMiB: 0,
+        rssGiB: 0,
+        pplDelta: 0,
+        effort: 0.2,
+        rating: "S-Tier",
+        verdict: "One-line boolean; highest effort-to-value ratio in the tree.",
+        mechanism:
+          "Skip the 7.4 ms Q6_K lm_head on prompt tokens 0..P-2. Only the final prompt position needs logits before decode starts.",
+        source: "1-line boolean; research note"
+      },
+      {
+        id: "A2",
+        name: "Prefix Cache Integration",
+        short: ["Prefix Cache", "(prefix_cache.v)"],
+        branch: "A",
+        tier: 1,
+        kind: "normal",
+        prereqs: ["T0"],
+        decodeDelta: 0,
+        impactShort: "TTFT ~0.1 s",
+        prefill: "~0.1 s TTFT on cached prefix",
+        ttft: "~0.1 s (cached)",
+        vramMiB: 0,
+        rssGiB: 0.2,
+        pplDelta: 0,
+        effort: 1.5,
+        rating: "S-Tier",
+        verdict: "Turns repeated system prompts and multi-turn history into an instant restore.",
+        mechanism:
+          "Wire GDN + QSA + PLE state snapshots into the existing src/prefix_cache.v. A 1k-token cached prefix restores in ~0.05 s instead of replaying ~76 s of prefill.",
+        source: "src/prefix_cache.v (exists); GGUF wiring pending"
+      },
+      {
+        id: "A3",
+        name: "Batched GPU dp4a GEMM",
+        short: ["Batched GPU", "dp4a GEMM"],
+        branch: "A",
+        tier: 2,
+        kind: "normal",
+        prereqs: ["A1"],
+        decodeDelta: 0,
+        impactShort: "prefill GPU",
+        prefill: "GPU 27.6 → 5.0 ms/tok",
+        ttft: "solo ~20 tok/s",
+        vramMiB: 16,
+        rssGiB: 0,
+        pplDelta: 0,
+        effort: 5,
+        rating: "A-Tier",
+        verdict: "Unlocks chunked prefill and MTP verification, even if decode alone is unchanged.",
+        mechanism:
+          "Batched GPU dp4a GEMM with B_tile=4. Reuse the Q8_1 dp4a unpack across four tokens; 16 MiB scratch at B=64. Supports Q8_0/Q6_K/Q5_K/Q4_K/IQ4_XS.",
+        source: "csrc/prefill_sm61.cu; docs/GGUF_PHASE5.md"
+      },
+      {
+        id: "A4",
+        name: "Expert-Grouped AVX2 Batching",
+        short: ["Expert-Grouped", "AVX2 Batching"],
+        branch: "A",
+        tier: 2,
+        kind: "normal",
+        prereqs: ["A1"],
+        decodeDelta: 0,
+        impactShort: "prefill CPU",
+        prefill: "CPU 45.3 → 17 ms/tok",
+        ttft: "solo ~22 tok/s",
+        vramMiB: 0,
+        rssGiB: 0.1,
+        pplDelta: 0,
+        effort: 4,
+        rating: "A-Tier",
+        verdict: "Amortizes vpgather 3.5-5x by grouping tokens with the same expert.",
+        mechanism:
+          "Expert-grouped AVX2 batching for B=64..128. Group tokens by expert ID so each expert's weights are gathered once per chunk.",
+        source: "AVX2 expert path; docs/GGUF_PHASE5.md"
+      },
+      {
+        id: "A5",
+        name: "Full Chunked Prefill",
+        short: ["Chunked Prefill", "(B=64..128)"],
+        branch: "A",
+        tier: 3,
+        kind: "normal",
+        prereqs: ["A3", "A4"],
+        decodeDelta: 0,
+        impactShort: "45-52 tok/s",
+        prefill: "45-52 tok/s · 39-46 s @ 2k",
+        ttft: "39-46 s",
+        vramMiB: 16,
+        rssGiB: 0,
+        pplDelta: 0,
+        effort: 2,
+        rating: "S-Tier",
+        verdict: "The single largest uncached TTFT win: 3.4-4.0x over baseline.",
+        mechanism:
+          "Combine A3 + A4 with a sequential GDN step (~1.5 ms/tok) over B=64..128 token chunks. Fits Arena-v2 scratch.",
+        source: "Arena-v2 chunked prefill"
+      },
+      {
+        id: "A6",
+        name: "Native MTP Speculative (blk.40 nextn)",
+        short: ["Native MTP", "Speculative"],
+        branch: "A",
+        tier: 3,
+        kind: "trap",
+        prereqs: ["A3", "A4"],
+        decodeDelta: 0,
+        impactShort: "dead end",
+        prefill: "B=2..3 verify; needs >75% accept",
+        ttft: "—",
+        vramMiB: 45,
+        rssGiB: 0,
+        pplDelta: 0,
+        effort: 7,
+        rating: "TRAP (4 GB)",
+        verdict: "A 24 GB-card optimization that becomes a CPU-memory trap on 4 GB.",
+        mechanism:
+          "Verifying B=2 touches 14.2 experts/layer (1.78x CPU weight bytes); B=3 touches 19.7 (2.46x). Add 9.2 ms per draft step for blk.40 + lm_head. Break-even needs roughly >75% acceptance; prose (~55%) is a net slowdown.",
+        source: "blk.40.nextn.* parsed but skipped; docs/GGUF_PHASE0.md"
+      },
+
+      {
+        id: "B1",
+        name: "GPU-Side Sampling + Op Fusion",
+        short: ["GPU Sampling", "+ Op Fusion"],
+        branch: "B",
+        tier: 1,
+        kind: "normal",
+        prereqs: ["T0"],
+        decodeDelta: -2.2,
+        impactShort: "-2.2 ms",
+        prefill: "—",
+        ttft: "—",
+        vramMiB: 0,
+        rssGiB: 0,
+        pplDelta: 0,
+        effort: 1.5,
+        rating: "A-Tier",
+        verdict: "Removes a ~1 MB logits DtoH copy and ~160 small launches per token.",
+        mechanism:
+          "GPU-side argmax/top-k plus fusion of the HyperConnection and GDN glue kernels. Mirrors the upstream #33707 / #33868 direction.",
+        source: "upstream #33707 / #33868 patterns"
+      },
+      {
+        id: "B2",
+        name: "CUDA Graphs for Decode",
+        short: ["CUDA Graphs", "for Decode"],
+        branch: "B",
+        tier: 2,
+        kind: "normal",
+        prereqs: ["B1"],
+        decodeDelta: -1.8,
+        impactShort: "-1.8 ms",
+        prefill: "—",
+        ttft: "—",
+        vramMiB: 4,
+        rssGiB: 0,
+        pplDelta: 0,
+        effort: 3,
+        rating: "B-Tier",
+        verdict: "Cuts the remaining non-overlapped host launch latency.",
+        mechanism:
+          "Replay static per-layer GPU segments instead of launching ~280 kernels per token. Only the non-overlapped portion remains after B1.",
+        source: "CUDA Graphs"
+      },
+      {
+        id: "B3",
+        name: "Boot-Time GPU AoS → SoA Repack",
+        short: ["Boot GPU AoS", "to SoA Repack"],
+        branch: "B",
+        tier: 2,
+        kind: "normal",
+        prereqs: ["T0"],
+        decodeDelta: -5.5,
+        impactShort: "-5.5 ms",
+        prefill: "—",
+        ttft: "—",
+        vramMiB: 0,
+        rssGiB: 0,
+        pplDelta: 0,
+        effort: 5,
+        rating: "A-Tier",
+        verdict: "Zero disk change; lifts K-quant GEMV bandwidth toward 75-85 GB/s.",
+        mechanism:
+          "Repack Q6_K/Q5_K/Q4_K/Q8_0 AoS → SoA in memory during gguf_model_open. The GGUF file stays untouched.",
+        source: "gguf_model_open repack path",
+        excludes: ["D1"]
+      },
+      {
+        id: "B4",
+        name: "Shared-Mem LUT K-Quant Decode",
+        short: ["Shared-Mem LUT", "K-Quant Decode"],
+        branch: "B",
+        tier: 3,
+        kind: "normal",
+        prereqs: ["B3"],
+        decodeDelta: -3,
+        impactShort: "-3.0 ms",
+        prefill: "—",
+        ttft: "—",
+        vramMiB: 0,
+        rssGiB: 0,
+        pplDelta: 0,
+        effort: 4,
+        rating: "B-Tier",
+        verdict: "Useful, but diminishing returns after the SoA repack.",
+        mechanism:
+          "Precomputed shared-memory tables for Q5_K/Q6_K dequantization relieve the GP107 decode-ALU stall.",
+        source: "GP107 sm_61 decode",
+        excludes: ["D1"]
+      },
+
+      {
+        id: "C1",
+        name: "AVX2 Prefetch + Gate/Up Fusion",
+        short: ["AVX2 Prefetch", "+ Gate/Up Fuse"],
+        branch: "C",
+        tier: 1,
+        kind: "normal",
+        prereqs: ["T0"],
+        decodeDelta: -3,
+        impactShort: "-3.0 ms",
+        prefill: "—",
+        ttft: "—",
+        vramMiB: 0,
+        rssGiB: 0,
+        pplDelta: 0,
+        effort: 2,
+        rating: "A-Tier",
+        verdict: "Low-risk CPU micro-opt; worth only ~-1.5 ms once D1 replaces IQ3_S.",
+        mechanism:
+          "Single x_q8_k scan across gate+up, _mm_prefetch on the next IQ3_S block, plus hugepage/MADV_WILLNEED tuning. Expected ~2-4 ms CPU saving.",
+        source: "AVX2 expert path"
+      },
+      {
+        id: "C2",
+        name: "Dynamic Async Topic-Adaptive Cache",
+        short: ["Dynamic Async", "Adaptive Cache"],
+        branch: "C",
+        tier: 2,
+        kind: "normal",
+        prereqs: ["T0"],
+        decodeDelta: -3.5,
+        impactShort: "-3.5 ms*",
+        prefill: "—",
+        ttft: "—",
+        vramMiB: 0,
+        rssGiB: 0,
+        pplDelta: 0,
+        effort: 4,
+        rating: "B-Tier*",
+        verdict: "Mechanism measured; delta still projected. The gap is structural coverage, not hit-rate decay.",
+        mechanism:
+          "Held-out measurement (06d9fee): .q4e 30.8% mean hit across all 40 layers (~31% coverage); GGUF 33.5% in the 17 pinnable IQ3_S layers but only ~14.3% total coverage. The static trace is code-skewed: GGUF code 58.0% vs prose 13.7% at 4k. Adaptive LRU remains the design; rebalancing the static trace is the cheaper first step.",
+        source: "docs/PIN_HITRATE.md · 06d9fee"
+      },
+      {
+        id: "C3",
+        name: "Multi-Type Pin (IQ2_S + IQ3_XXS)",
+        short: ["Multi-Type Pin", "(IQ2_S+IQ3)"],
+        branch: "C",
+        tier: 2,
+        kind: "trap",
+        prereqs: ["C2"],
+        decodeDelta: -2.2,
+        impactShort: "dead end",
+        prefill: "—",
+        ttft: "—",
+        vramMiB: 0,
+        rssGiB: 0,
+        pplDelta: 0,
+        effort: 6,
+        rating: "D-Tier (Trap)",
+        verdict: "Cannot create pin bytes when VRAM is already 3,650 / 4,096 MiB.",
+        mechanism:
+          "Adds IQ2_S and IQ3_XXS GPU kernels to redistribute the same 1,176 MiB ceiling across 40 layers instead of 17. Two new kernels for <2.5 ms (~+0.4 tok/s).",
+        source: "IQ2_S + IQ3_XXS kernels",
+        excludes: ["D1"]
+      },
+
+      {
+        id: "D1",
+        name: "Imatrix Linear RCO (.q4e v2)",
+        short: ["Imatrix Linear", "RCO (.q4e v2)"],
+        branch: "D",
+        tier: 2,
+        kind: "fork",
+        prereqs: ["T0"],
+        decodeDelta: -33.6,
+        impactShort: "-33.6 ms",
+        prefill: "no direct TTFT gain",
+        ttft: "—",
+        vramMiB: 0,
+        rssGiB: 10.1,
+        pplDelta: 0.07,
+        effort: 8,
+        rating: "S-Tier*",
+        verdict:
+          "Architectural fork: replaces vpgather IQ* with linear K-quants. Mutually exclusive with B3/B4/C3.",
+        mechanism:
+          "Imatrix linear RCO: 20 Q4_K + 56 Q3_K + 44 Q2_K experts plus a Q6_K SoA head. Eliminates vpgather and enables 40-layer pinning. ~23.7 tok/s quiet, ~2.35 est. PPL, 12.8 GiB RSS. Needs BF16 + imatrix.",
+        source: "imatrix linear RCO .q4e v2",
+        excludes: ["B3", "B4", "C3"]
+      },
+      {
+        id: "D2",
+        name: "40-Layer Adaptive Linear Endgame",
+        short: ["40L Adaptive", "Linear Endgame"],
+        branch: "D",
+        tier: 3,
+        kind: "endgame",
+        prereqs: ["D1", "B1", "C2"],
+        decodeDelta: -2.7,
+        impactShort: "-2.7 ms",
+        prefill: "—",
+        ttft: "—",
+        vramMiB: 0,
+        rssGiB: 0,
+        pplDelta: 0,
+        effort: 2.5,
+        rating: "Endgame",
+        verdict: "Approaches the GP107 GDDR5 + DDR4 physical floor (~33 ms/tok).",
+        mechanism:
+          "Full 40-layer topic-adaptive LRU plus the fused GPU core. The synergy comes from covering all 40 layers with the adaptive cache instead of only the 17 GGUF IQ3_S layers.",
+        source: "40-layer endgame"
+      }
+    ],
+
+    presets: [
+      {
+        id: "baseline",
+        name: "Current Baseline",
+        nodes: ["T0"],
+        expected: { ms: 75.8, tps: 13.2, days: 0 },
+        summary: "Stable shipped branch; no optimization nodes taken."
+      },
+      {
+        id: "quick",
+        name: "Quick-Win Polish",
+        nodes: ["T0", "A1", "A2", "B1", "C1"],
+        expected: { ms: 70.6, tps: 14.2, days: 5.2 },
+        summary:
+          "Zero architectural risk. Cached multi-turn TTFT ~0.1 s; RSS and PPL essentially unchanged."
+      },
+      {
+        id: "gguf",
+        name: "Max Zero-Copy GGUF",
+        nodes: ["T0", "A1", "A2", "A3", "A4", "A5", "B1", "B2", "B3", "B4", "C1", "C2"],
+        expected: { ms: 56.8, tps: 17.6, days: 32.2 },
+        summary:
+          "Keeps IQ3_XXS and ~3.0 GiB RSS. Uncached 2k prefill reaches 45-52 tok/s (39-46 s)."
+      },
+      {
+        id: "endgame",
+        name: "Linear RCO Endgame",
+        nodes: ["T0", "A1", "A2", "B1", "B2", "C1", "C2", "D1", "D2"],
+        expected: { ms: 30.5, tps: 32.8, days: 22.7 },
+        summary:
+          "Replaces vpgather IQ* with imatrix linear K-quants. ~12.8-13.0 GiB RSS, ~2.35 PPL, ~1.9x the GGUF path."
+      }
+    ],
+
+    rescues: {
+      intro:
+        "A6 remains a dead end. The rescues below are separate experiments, not path nodes. The common question is whether MTP can reduce exposed CPU expert traffic or overlap it with GPU work without breaking acceptance or PPL.",
+      model: {
+        baselineMs: 75.8,
+        baselineEAct: 8.0,
+        cpuBaseMs: 38.0,
+        cpuMacMs: 7.3,
+        gpuBaseMs: 23.0,
+        gpuPerTokenMs: 3.8,
+        gpuHeadMs: 7.4,
+        gpuHeadStepMs: 0.9,
+        draftMs: 9.2,
+        b2: { b: 2, eAct: 14.2, weightX: 1.78 },
+        b3: { b: 3, eAct: 19.7, weightX: 2.46 },
+        budgets: [8, 10, 12, 14, 16, 20]
+      },
+      ideas: [
+        {
+          id: "R0",
+          name: "Router-predictor-only MTP",
+          status: "candidate",
+          source: "Inference from the 9.2 ms draft split",
+          mechanism:
+            "Use the MTP layer as a cheap next-token router predictor, not a token drafter. Skip lm_head and the acceptance test; prefetch or coalesce the predicted expert set for the next decode step.",
+          targets: "The 9.2 ms draft step: ~7.4 ms is lm_head, ~1.8 ms is the single MTP transformer layer.",
+          upside:
+            "No acceptance or PPL change. Attacks the draft overhead directly and may overlap expert reads with GPU dense work.",
+          risk:
+            "The CPU MoE path is already near the DDR4 ceiling (~16.2 of 17.6-19.1 GB/s). Prefetch cannot create bandwidth; it only helps if reads are latency-bound or can overlap without stealing bandwidth.",
+          gate:
+            "Measure CPU stall time during the draft/GPU phases. If the CPU is already bandwidth-saturated, stop here.",
+          verdict:
+            "Best first experiment. Treat the MTP head as a prefetch trigger, not a speculative decoder."
+        },
+        {
+          id: "R1",
+          name: "Expert budgeting at verification",
+          status: "lossy",
+          source: "MoE-Spec-style (as supplied)",
+          mechanism:
+            "Cap the number of distinct experts loaded per layer during B=2..3 verification, dropping the rare long tail that causes the 1.78x / 2.46x weight-read multiplier.",
+          targets: "The CPU expert-read term, which is the dominant MTP cost on this host.",
+          upside:
+            "The break-even table below shows how much the required acceptance falls as the budget tightens.",
+          risk:
+            "This changes the target distribution. Speculative exactness and the +0.000 PPL claim no longer hold; acceptance can collapse as the cap tightens.",
+          gate:
+            "Implement a per-layer expert budget, then measure accepted tokens and PPL against the unmodified IQ3_XXS baseline on code/JSON and prose.",
+          verdict:
+            "Most direct attack on the bandwidth problem, but it is lossy. Keep it as a separate experiment."
+        },
+        {
+          id: "R2",
+          name: "Verification prefetch / coalescing",
+          status: "conditional",
+          source: "SpecMoE / SP-MoE / Specter-style (as supplied)",
+          mechanism:
+            "Use the draft step to predict routing and coalesce or prefetch expert transfers across verification.",
+          targets: "Exposed expert-read latency during verification.",
+          upside:
+            "The supplied note reports up to 2.17x / 1.42x over on-demand offloading for Mixtral-8x7B and Llama-4-Scout; those are different hardware and batch regimes.",
+          risk:
+            "On this host the CPU path is bandwidth-bound and the 4 GB card cannot hold the experts. Prefetch only pays if copies overlap with compute without consuming the same bandwidth.",
+          gate:
+            "Measure whether expert reads can overlap with GPU dense/head work without slowing the CPU MoE phase.",
+          verdict:
+            "Conditional. Promising only if the reads are latency-bound, not bandwidth-bound."
+        },
+        {
+          id: "R3",
+          name: "Cost-aware draft length",
+          status: "conditional",
+          source: "Predicted-expert-cost draft length (as supplied)",
+          mechanism:
+            "Choose K from the predicted expert cost instead of a fixed K. Use K=0 when the predicted expert union is expensive.",
+          targets: "Wasted draft work for tokens that are rejected or load many experts.",
+          upside:
+            "Limits the downside and can keep MTP from being slower than baseline.",
+          risk:
+            "Mostly a guardrail, not an upside. You still pay the first draft step, and the cost predictor itself needs validation.",
+          gate:
+            "Compare predicted vs actual expert union and accepted tokens before trusting the controller.",
+          verdict:
+            "Useful only after R0 or R1 demonstrates a real upside to protect."
+        },
+        {
+          id: "R4",
+          name: "Larger batch verification",
+          status: "out",
+          source: "Batch-amortization argument (as supplied)",
+          mechanism:
+            "Verify several requests together so expert loads are shared across a moderate batch.",
+          targets: "Amortizing expert reads across requests.",
+          upside:
+            "Verification is nearly free when a moderate batch already activates all experts.",
+          risk:
+            "This is a single-user local rig with no batch to amortize, and a 4 GB card limits concurrency.",
+          gate:
+            "Would require a multi-request serving workload with enough VRAM for the batch.",
+          verdict: "Out of scope for this host."
+        }
+      ],
+      experimentPlan: [
+        "Keep A6 logged as attempted; none of these rescues is a path node.",
+        "R0 first: measure the CPU idle/stall window during the MTP/GPU phases. If CPU is already at the DDR4 ceiling, prefetch cannot create bandwidth.",
+        "R1 second: add a per-layer expert budget and measure accepted tokens plus PPL on code/JSON and prose.",
+        "Use the break-even acceptance in the sensitivity table as the go/no-go threshold; do not assume the current acceptance survives capping.",
+        "Only then try R2/R3. R4 is out of scope for a single-user 4 GB rig."
+      ]
+    },
+
+    modelSwap: {
+      title: "Swift Qwen4-35B-A3B",
+      license: "Apache 2.0",
+      headline: "26-54% fewer thinking tokens; +0.1 to +7.1pp on most benchmarks at xhigh",
+      intro:
+        "Swift is a post-trained checkpoint, not an optimization node on the base IQ3_XXS path. It is not a per-token decode optimization; its deltas cannot be added to the 75.8 ms baseline. Treat it as a parallel artifact.",
+      benchmarkNote:
+        "Reported BF16, reasoning effort xhigh, 5 seeds. Token columns are fewer-vs-base percentages. Terminal-Bench 2.1 and DeepSWE v1.1 use local token budgets (200k / 262k), not Qwen's 1M context, so those rows are not directly comparable to the base model's published 1M-context numbers.",
+      benchmarkFoot:
+        "The speed claim is end-to-end task time from fewer thinking tokens, not a higher decode tok/s. At equal decode speed, 26% fewer tokens is about 1.35x task speedup; 54% fewer is about 2.17x. The release's 2.5x headline is a separate task-level claim and should be measured on the target workload.",
+      benchmarks: [
+        { name: "Terminal-Bench 2.1*", base: 70.11, swift: 77.12, delta: 7.0, meanTok: 48.2, medianTok: 54.2 },
+        { name: "DeepSWE v1.1*", base: 52.21, swift: 53.39, delta: 1.2, meanTok: 25.5, medianTok: 28.3 },
+        { name: "LiveCodeBench (32k)", base: 65.03, swift: 72.16, delta: 7.1, meanTok: 40.5, medianTok: 35.1 },
+        { name: "AIME 2026", base: 94.0, swift: 95.33, delta: 1.3, meanTok: 30.6, medianTok: 21.5 },
+        { name: "IFBench (strict)", base: 43.8, swift: 44.6, delta: 0.8, meanTok: 38.5, medianTok: 29.2 },
+        { name: "GPQA-Diamond", base: 87.07, swift: 87.17, delta: 0.1, meanTok: 26.0, medianTok: 31.3 },
+        { name: "C-Eval", base: 91.77, swift: 92.2, delta: 0.4, meanTok: 27.9, medianTok: 21.4 },
+        { name: "MMLU-Pro", base: 84.91, swift: 84.48, delta: -0.4, meanTok: 32.9, medianTok: 21.1 }
+      ],
+      quantNote:
+        "The post benchmarks BF16, Q8_0, and Q4_K_M. Q4_K_M is 33.6 GiB, larger than this host's 30 GB DDR4; BF16 and Q8_0 are far larger. The local target is the GSQ-RCO IQ3_S quant, which the post does not benchmark.",
+      quants: [
+        { name: "BF16 (vLLM)", size: "105.1 GiB", gpqa: 87.17, meanTok: 5702, medianTok: 980 },
+        { name: "GGUF Q8_0", size: "55.9 GiB", gpqa: 85.96, meanTok: 5650, medianTok: 1026 },
+        { name: "GGUF Q4_K_M", size: "33.6 GiB", gpqa: 83.94, meanTok: 5903, medianTok: 1043 }
+      ],
+      ideas: [
+        {
+          id: "E0",
+          name: "Swift IQ3_S model swap",
+          status: "candidate",
+          source: "UkisAI Swift Qwen4-35B-A3B GSQ-RCO (Apache 2.0)",
+          mechanism:
+            "Replace the base IQ3_XXS artifact with Swift GSQ-RCO IQ3_S and keep the same engine path, then measure.",
+          targets: "Accuracy headroom plus 26-54% fewer thinking tokens at xhigh.",
+          upside:
+            "At equal decode tok/s, fewer thinking tokens imply about 1.35-2.17x task-time speedup. The release's 2.5x headline is task-level, not decode tok/s.",
+          risk:
+            "Different checkpoint and quant. Tokenizer, Engram/ngram compatibility, VRAM pin behavior, and local PPL/bench are unmeasured. IQ3_S may be larger or slower per token than IQ3_XXS.",
+          gate:
+            "Run --gguf-check --validate, then local PPL/bench and decode tok/s on the same host before adopting.",
+          verdict:
+            "Best first model-swap experiment. Do not add its deltas to the base path."
+        },
+        {
+          id: "E1",
+          name: "Spend accuracy on a lower quant",
+          status: "conditional",
+          source: "Swift quant check (BF16 / Q8_0 / Q4_K_M)",
+          mechanism:
+            "Use Swift's accuracy headroom to accept a smaller quant for speed or memory.",
+          targets: "Quant size and per-token cost.",
+          upside:
+            "The post shows Q4_K_M at 83.94% GPQA-D vs 87.17% BF16: 3.1pp below the base xhigh 87.07% on that one benchmark.",
+          risk:
+            "Q4_K_M is 33.6 GiB, too large for 30 GB RAM; Q8_0 and BF16 are larger. The local IQ3_S quant is unmeasured, and the +7pp agentic gains may not survive it.",
+          gate:
+            "Measure IQ3_S PPL/bench against base IQ3_XXS; do not infer the local result from Q4_K_M.",
+          verdict:
+            "Conditional. The quant in the post is not the quant this host can run."
+        },
+        {
+          id: "E2",
+          name: "Spend accuracy on lower effort",
+          status: "trap",
+          source: "Swift model card / GPQA-D effort table",
+          mechanism:
+            "Drop reasoning effort to save tokens and gain speed.",
+          targets: "Thinking-token count.",
+          upside: "None demonstrated below xhigh.",
+          risk:
+            "The release explicitly does not recommend other efforts. Swift low is 82.22% vs base low 84.24% on GPQA-D, so it gives up the Swift advantage.",
+          gate: "Do not ship unless a local workload A/B contradicts the release.",
+          verdict: "Trap on this release. Use xhigh."
+        },
+        {
+          id: "E3",
+          name: "End-to-end token reduction",
+          status: "candidate",
+          source: "Reported 26-54% fewer thinking tokens",
+          mechanism:
+            "Use the model's shorter reasoning traces; task time falls even if decode tok/s is unchanged.",
+          targets: "Task latency, not per-token decode.",
+          upside:
+            "At equal decode tok/s: 26% fewer tokens is about 1.35x task speedup; 54% fewer is about 2.17x. The 2.5x headline is a separate task-level claim.",
+          risk:
+            "The dashboard's 13.2 tok/s decode metric does not improve automatically; the win is wall-clock on multi-token reasoning tasks.",
+          gate: "Measure wall-clock task time, not only decode tok/s.",
+          verdict: "The real speed mechanism. Keep it separate from decode metrics."
+        },
+        {
+          id: "E4",
+          name: "Portfolio: Swift + base",
+          status: "fork",
+          source: "Risk-managed adoption",
+          mechanism:
+            "Use Swift IQ3_S for agentic/code tasks and keep base IQ3_XXS for prose, low-RSS, or fallback.",
+          targets: "Workload-specific accuracy and latency.",
+          upside:
+            "Captures the +7pp agentic gains without making Swift the only artifact.",
+          risk:
+            "Two artifacts and two eval tracks; more disk/RAM and operations. The gateway/HUD must expose artifact selection.",
+          gate: "Artifact-aware routing and a local A/B harness.",
+          verdict: "Pragmatic fork if local Swift IQ3_S passes the quality gate."
+        }
+      ],
+      gates: [
+        "Verify tokenizer, Engram, and ngram-table compatibility before loading Swift.",
+        "Run --gguf-check --validate on the Swift GGUF; confirm tensor names/shapes and blk.40 handling.",
+        "Measure local PPL/bench on the IQ3_S quant, not BF16 or Q4_K_M.",
+        "Measure decode tok/s and wall-clock task time on the same 4 GB host.",
+        "Re-profile the static expert pin set; do not reuse the base 912-expert trace.",
+        "Keep base IQ3_XXS as a fallback; the swap is a fork, not an additive node."
+      ]
+    },
+
+    traps: [
+      {
+        id: "A6",
+        title: "Native MTP (blk.40 nextn)",
+        subtitle: "Speculative verify on a CPU-offloaded MoE",
+        verdict: "Break-even needs >~75% acceptance; prose (~55%) is a net slowdown.",
+        detail:
+          "At B=2 the router touches 14.2 experts/layer (1.78x CPU weight bytes); B=3 touches 19.7 (2.46x). Add 9.2 ms per draft step for blk.40 + lm_head. On this 4 GB rig the head is parsed and skipped today, so the VRAM cost is only the dense layer (~35-50 MiB) — the cost is CPU memory traffic, not VRAM.",
+        metrics: [
+          { b: 2, k: 1, eAct: 14.2, weightX: 1.78, cpu: 82.2, gpu: 38.9, draft: 9.2, step: 130.3, tps65: 12.7, tps75: 13.4, tps85: 14.2 },
+          { b: 3, k: 2, eAct: 19.7, weightX: 2.46, cpu: 115.3, gpu: 43.6, draft: 18.4, step: 177.3, tps65: 11.7, tps75: 13.0, tps85: 14.5 },
+          { b: 4, k: 3, eAct: 24.6, weightX: 3.08, cpu: 146.1, gpu: 48.3, draft: 27.6, step: 222.0, tps65: 10.6, tps75: 12.3, tps85: 14.4 }
+        ],
+        recommendation:
+          "Park on 4 GB. Revisit only if the model becomes GPU-resident or acceptance is measured high on the target workload."
+      },
+      {
+        id: "C3",
+        title: "Multi-Type Pin (IQ2_S + IQ3_XXS)",
+        subtitle: "Reshuffling a saturated VRAM ceiling",
+        verdict: "D-Tier: two new kernels for <2.5 ms (~+0.4 tok/s).",
+        detail:
+          "VRAM is already 3,650 / 4,096 MiB. Adding IQ2_S does not create pin bytes; it redistributes the same 1,176 MiB slab across 40 layers instead of 17. The only win is better layer coverage from an unchanged ceiling.",
+        bullets: [
+          "3,650 / 4,096 MiB already allocated at baseline.",
+          "Same 1,176 MiB pin budget, spread over 40 layers.",
+          "Estimated saving: ~2.0-2.5 ms (+0.4 tok/s).",
+          "Cost: 6 dev-days plus two new IQ GPU kernels.",
+          "No PPL or RSS benefit."
+        ],
+        recommendation: "Spend the six dev-days on C2 or D1 instead."
+      }
+    ]
+  };
+
+  if (typeof module !== "undefined" && module.exports) module.exports = DATA;
+  global.TECHTREE = DATA;
+})(typeof globalThis !== "undefined" ? globalThis : this);

@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>QWEN4 // TECH TREE</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<div class="widget">
+  <header class="top">
+    <div>
+      <h1>QWEN4 <span>// TECH TREE</span></h1>
+      <p class="subtitle" id="subtitle"></p>
+    </div>
+    <div class="snapshot">
+      <span class="badge" id="branchBadge"></span>
+      <span class="badge" id="dateBadge"></span>
+    </div>
+  </header>
+
+  <section class="hud" aria-label="Path metrics">
+    <div class="hud-head">
+      <h2>Qwen4-35B-A3B Tech Tree</h2>
+      <p>GTX 1050 Ti (4 GB) + i7-8750H</p>
+    </div>
+    <div class="hud-grid">
+      <div class="hud-metric">
+        <span class="hud-label">Decode Speed</span>
+        <div class="hud-val-row">
+          <span class="hud-value" id="hudDecodeTps">—</span>
+          <span class="hud-sub" id="hudDecodeMs">—</span>
+        </div>
+        <span class="hud-badge" id="hudMtpBadge" hidden></span>
+      </div>
+      <div class="hud-metric">
+        <span class="hud-label">2k Prefill TTFT</span>
+        <div class="hud-val-row">
+          <span class="hud-value" id="hudTtft">—</span>
+          <span class="hud-sub" id="hudPrefillTps">—</span>
+        </div>
+        <span class="hud-badge is-good" id="hudCacheBadge" hidden>Cached: ~0.1 s</span>
+      </div>
+      <div class="hud-metric">
+        <span class="hud-label">Peak VRAM</span>
+        <div class="hud-val-row">
+          <span class="hud-value" id="hudVram">—</span>
+          <span class="hud-sub">/ 4096 MiB</span>
+        </div>
+        <span class="hud-badge is-warn" id="hudVramBadge" hidden>Near 4 GB Cap</span>
+      </div>
+      <div class="hud-metric">
+        <span class="hud-label">Host Anon RSS</span>
+        <div class="hud-val-row">
+          <span class="hud-value" id="hudRss">—</span>
+          <span class="hud-sub">/ 30 GB DDR4</span>
+        </div>
+      </div>
+      <div class="hud-metric">
+        <span class="hud-label">Perplexity (PPL)</span>
+        <div class="hud-val-row">
+          <span class="hud-value" id="hudPpl">—</span>
+          <span class="hud-sub" id="hudPplDelta">—</span>
+        </div>
+      </div>
+      <div class="hud-metric">
+        <span class="hud-label">Total Effort</span>
+        <div class="hud-val-row">
+          <span class="hud-value" id="hudEffort">—</span>
+          <span class="hud-sub" id="hudUnlockedCount">—</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="controls" aria-label="Build controls">
+    <div class="controls-row">
+      <div class="preset-group" id="presets" role="group" aria-label="Build presets"></div>
+      <div class="controls-actions">
+        <button type="button" class="control-btn" id="progressJump">PROGRESS</button>
+        <button type="button" class="control-btn" id="swapJump">MODEL SWAP</button>
+        <button type="button" class="control-btn" id="resetPath">RESET TREE</button>
+        <button type="button" class="control-btn" id="copyLink">COPY LINK</button>
+      </div>
+    </div>
+    <div class="mode-row">
+      <span class="mode-label">Workload Mode (MTP A6)</span>
+      <div class="segmented" id="modeGroup" role="tablist" aria-label="MTP workload mode">
+        <button type="button" class="seg-btn" data-mode="coding" role="tab">Coding / JSON (80% MTP)</button>
+        <button type="button" class="seg-btn" data-mode="prose" role="tab">Prose / Analysis (55% MTP)</button>
+      </div>
+      <span class="mode-note" id="modeNote">Log A6 as a probe to model this scenario.</span>
+    </div>
+    <div class="pathbar" id="pathBar" aria-label="Path taken"></div>
+  </section>
+
+  <section class="diagram-card" aria-label="Technology graph">
+    <svg id="techSvg" class="tech-svg" viewBox="0 0 680 600" role="img" aria-label="Interactive Qwen4-35B-A3B optimization technology tree">
+      <defs>
+        <marker id="caretIdle" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+          <path d="M 3 1.2 L 7.5 5 L 3 8.8 z" fill="#4b4b4b" />
+        </marker>
+        <marker id="caretTaken" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+          <path d="M 3 1.2 L 7.5 5 L 3 8.8 z" fill="#9ecbff" />
+        </marker>
+        <marker id="caretTrap" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+          <path d="M 3 1.2 L 7.5 5 L 3 8.8 z" fill="#a04444" />
+        </marker>
+        <marker id="caretHi" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+          <path d="M 3 1.2 L 7.5 5 L 3 8.8 z" fill="#f2f2f2" />
+        </marker>
+      </defs>
+      <g id="svgLanes"></g>
+      <g id="svgTiers"></g>
+      <g id="svgEdges"></g>
+      <g id="svgNodes"></g>
+    </svg>
+  </section>
+
+  <section class="inspector" id="inspector" aria-live="polite"></section>
+
+  <section class="panel progress-panel" id="progressPanel" aria-labelledby="progressTitle">
+    <div class="panel-head">
+      <h2 id="progressTitle">MEASUREMENT PROGRESS</h2>
+      <span class="muted" id="progressMeta"></span>
+    </div>
+    <p class="rescue-intro" id="progressHeadline"></p>
+    <p class="rescue-note" id="progressSummary"></p>
+    <div class="progress-milestones" id="progressMilestones"></div>
+    <div class="progress-measurements" id="progressMeasurements"></div>
+    <div class="progress-conclusion" id="progressConclusion"></div>
+  </section>
+
+  <section class="panel dead-panel" aria-labelledby="deadTitle">
+    <div class="panel-head">
+      <h2 id="deadTitle">DEAD ENDS &amp; TRAPS</h2>
+      <span class="muted">measured / calibrated research figures</span>
+    </div>
+    <div class="traps" id="traps"></div>
+  </section>
+
+  <section class="panel rescue-panel" id="rescueLab" aria-labelledby="rescueTitle">
+    <div class="panel-head">
+      <h2 id="rescueTitle">MTP RESCUE LAB</h2>
+      <span class="muted">separate experiments · not path nodes</span>
+    </div>
+    <p class="rescue-intro" id="rescueIntro"></p>
+    <div class="rescue-ideas" id="rescueIdeas"></div>
+    <div class="rescue-sensitivity" id="rescueSensitivity"></div>
+    <div class="rescue-plan" id="rescuePlan"></div>
+  </section>
+
+  <section class="panel swap-panel" id="modelSwap" aria-labelledby="swapTitle">
+    <div class="panel-head">
+      <h2 id="swapTitle">BRANCH E · MODEL SWAP</h2>
+      <span class="muted">parallel artifact · not additive to the IQ3_XXS path</span>
+    </div>
+    <p class="rescue-intro" id="swapIntro"></p>
+    <div class="swap-grid">
+      <div id="swapBench"></div>
+      <div id="swapQuant"></div>
+    </div>
+    <div class="rescue-ideas" id="swapIdeas"></div>
+    <div class="rescue-plan" id="swapGates"></div>
+  </section>
+
+  <section class="panel notes-panel" aria-labelledby="notesTitle">
+    <h2 id="notesTitle">MODEL NOTES</h2>
+    <div class="notes-grid">
+      <div>
+        <h4>WHAT IS REAL</h4>
+        <p>The T0 baseline is the shipped <code>feature/gguf-iq3-xxs</code> branch: 75.8 ms/token (13.2 tok/s), 155 s for a 2k-token prefill, 3,650 MiB VRAM, 2.7 GiB anon RSS, and 2.276 teacher-forced PPL on the real IQ3_XXS shard.</p>
+        <p>The 2026-12-12 measurement round (<code>06d9fee</code>) added decode-only pin counters to both engines and measured held-out hit rates; see Measurement Progress above. All other decode figures are projections from the clean additive model. Prefill/TTFT entries and the MTP table are measured or calibrated research figures. They are not new benchmarks produced by this dashboard.</p>
+      </div>
+      <div>
+        <h4>HOW PATHS ADD UP</h4>
+        <p>Decode: 75.8 ms + each taken node's delta. C1 is worth -3.0 ms alone but only -1.5 ms when D1 is also taken, because D1 replaces the IQ3_S gate/up stream with linear K-quants. D1 excludes B3, B4, and C3; selecting it removes those conflicts.</p>
+        <p>D1 is a fork, not a dead end: it trades ~10.1 GiB of host RSS and ~0.07 PPL for a large decode win. A6 and C3 are the two dead ends on this 4 GB rig.</p>
+      </div>
+      <div>
+        <h4>PROVENANCE</h4>
+        <p>Snapshot <span id="provDate"></span> on branch <span id="provBranch"></span> at <span id="provHead"></span>. Data lives in <code>techtree/data.js</code>; the dashboard is dependency-free. Artifact paths resolve through <code>QWEN4_HOME</code>; the local <code>.env</code> is gitignored and <code>.env.example</code> documents it.</p>
+        <p>Repo references: <a href="../BLUEPRINT.md">BLUEPRINT.md</a>, <a href="../docs/GGUF_PHASE0.md">GGUF_PHASE0</a>, <a href="../docs/GGUF_PHASE5.md">GGUF_PHASE5</a>, <a href="../docs/GGUF_USAGE.md">GGUF_USAGE</a>.</p>
+      </div>
+    </div>
+  </section>
+</div>
+
+<footer>
+  <span>QWEN4 // GP107 RESEARCH TECH TREE</span>
+  <span id="footerMeta"></span>
+</footer>
+
+<script src="data.js" defer></script>
+<script src="app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,216 @@
+# Tech Tree Dashboard
+
+A dependency-free dashboard for the Qwen4-35B-A3B optimization research tree on the
+GTX 1050 Ti 4 GB + i7-8750H host. It shows:
+
+- **HUD metrics** for the selected path: decode, 2k prefill TTFT, VRAM, host RSS,
+  PPL, and total effort.
+- **Lane-based SVG tech tree** with prerequisite and conflict edges, hover
+  upstream/downstream highlighting, and taken/ready/locked/trap states.
+- **Path taken** strip and a node inspector with prerequisites, deltas, and source.
+- **Dead ends**, including the measured MTP verify table and the VRAM-ceiling trap.
+- **Workload mode** for the A6 MTP probe: coding/JSON vs prose. It is a scenario
+  readout only and never changes the path metrics.
+- **Branch E · model swap** for Swift Qwen4-35B-A3B: accuracy/token benchmarks,
+  quant caveats, and the local adoption gates. It is a parallel artifact, not an
+  additive node.
+
+## Run
+
+Open `index.html` directly:
+
+```sh
+xdg-open techtree/index.html
+```
+
+Or serve it, which is useful if the browser is strict about local files:
+
+```sh
+python3 -m http.server 8080
+# http://127.0.0.1:8080/techtree/
+```
+
+No build step, no npm install, no third-party scripts or fonts. `data.js` is a classic
+script so the dashboard works from `file://`.
+
+## Files
+
+| File | Purpose |
+| --- | --- |
+| `index.html` | Page shell and section structure |
+| `data.js` | Tech-tree nodes, presets, traps, provenance |
+| `app.js` | State, path math, lane SVG, HUD/inspector renderers |
+| `style.css` | HUD/SVG dashboard styling, responsive layout |
+| `validate.mjs` | Dataset and preset-math validation |
+
+## Status semantics
+
+| Status | Meaning |
+| --- | --- |
+| `UNLOCKED` | The shipped T0 baseline |
+| `READY` | All prerequisites are taken; click to add it to the path |
+| `LOCKED` | At least one prerequisite is missing |
+| `TAKEN` | On the current path |
+| `CONFLICT` | Mutually exclusive with a taken node |
+| `DEAD END` | Documented trap; inspect it and optionally log a probe |
+| `FORK` | Architectural branch with a tradeoff, not a dead end |
+| `PROBED` | A dead end was explored; it never changes the metrics |
+
+Clicking a READY or TAKEN node toggles it; clicking a LOCKED or DEAD END node selects
+it without changing the path. The inspector action button performs the same operation.
+Removing a prerequisite cascades to its dependents. The URL hash stores the selected
+path, probes, selection, and MTP scenario, so **Copy Link** shares the state.
+
+## Canonical decode model
+
+The dashboard uses the clean, non-double-counted additive model:
+
+```text
+decode_ms = 75.8
+          + sum(decodeDelta of taken nodes)
+          + 1.5   # only when D1 and C1 are both taken
+```
+
+`C1` alone is `-3.0 ms`; on top of `D1` it is only `-1.5 ms` because the linear K-quant
+`D1` path replaces the IQ3_S gate/up stream. `D1` is mutually exclusive with `B3`,
+`B4`, and `C3`; selecting `D1` removes those conflicts.
+
+Preset checks (validated by `validate.mjs`):
+
+| Path | Decode | Effort |
+| --- | ---: | ---: |
+| Baseline `T0` | 75.8 ms / 13.2 tok/s | 0.0 d |
+| Quick-Win Polish | 70.6 ms / 14.2 tok/s | 5.2 d |
+| Max Zero-Copy GGUF | 56.8 ms / 17.6 tok/s | 32.2 d |
+| Linear RCO Endgame | 30.5 ms / 32.8 tok/s | 22.7 d |
+
+Prefill/TTFT entries are per-node research figures, not a combined model. `A2` reports
+a cached-prefix TTFT of about 0.1 s; `A5` reports 45-52 tok/s / 39-46 s for a 2k
+uncached prefill. The HUD's host-RSS denominator is the 30 GB DDR4 installed in the
+host, not a measured cap.
+
+## MTP workload mode
+
+`A6` is not a path node. Logging it as a probe enables the Coding/JSON and
+Prose/Analysis scenario buttons. They update the A6 card and the HUD probe badge, but
+the decode/prefill/VRAM/RSS/PPL figures stay on the canonical path model. The measured
+B=2..4 table is always visible in the dead-end card.
+
+## Measurement progress
+
+The 2026-12-12 round added decode-only pin counters to both engines (`06d9fee`) and
+centralized the artifact directory in `QWEN4_HOME` (`40392ce`). The dashboard's
+**Measurement Progress** panel tracks:
+
+- **Done:** hit-rate instrumentation + held-out report; stale-artifact root cause +
+degenerate-stream guard; canonical `CORE_BIN`; `QWEN4_HOME` config layer; the two
+closing regression tests already exist in `tools/tests/test_gguf.py` (`91aca46`).
+- **Ready:** balanced router-frequency trace.
+- **Candidate:** partial-`IQ3_S` pinning for the 14 non-full layers.
+- **Blocked:** the R2/R3 linear RCO build (no BF16 shards, 22 GB free, missing
+kernels).
+
+Held-out hit rates (decode-only):
+
+| engine | ctx | prose | code | math | trace |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `.q4e` (all 40 layers) | 4096 | 38.9% | 22.1% | 31.3% | 41.6% |
+| `.q4e` | 32768 | 38.1% | 21.9% | 31.5% | 41.0% |
+| GGUF hit / coverage | 4096 | 13.7 / 5.8% | 58.0 / 24.6% | 28.9 / 12.3% | 43.2 / 18.4% |
+| GGUF hit / coverage | 32768 | 10.3 / 4.4% | 48.6 / 20.6% | 20.9 / 8.9% | 32.9 / 14.0% |
+
+The gap is **structural coverage**, not hit-rate decay: `.q4e` pins all 40 layers
+(~31% of routed calls), while GGUF pins 17 full-`IQ3_S` layers (~14% coverage).
+A hit still saves real time (`.q4e` ≈ 2.23 ms per 10% hit). Keep both engines.
+
+The `*` on `C2` (`B-Tier*`, `-3.5 ms*`) marks the measured mechanism; its per-token
+delta remains a projection. `T0` is marked with the `06d9fee` verification note.
+
+### Configuration layer
+
+`QWEN4_HOME` is now the single artifact-directory variable. `.env` is local and
+gitignored; `.env.example` documents it. `tools/qwen4_home.py` resolves
+`QWEN4_HOME`, then `.env`, then falls back to `~/qwen4`. The Makefile, `chat.py`,
+`bench_router_skew.py`, `export_tokenizer.py`, and docs use it. No tracked absolute
+home-path literals remain; 12 local, gitignored `build/eval` + `build/ref`
+measurement scripts still carry literals.
+
+## Dead ends
+
+`A6` (native MTP via `blk.40.nextn`) is a trap on this host because verification
+re-reads experts from CPU memory: B=2 touches 14.2 experts/layer (1.78x weight bytes),
+B=3 touches 19.7 (2.46x), and each draft step costs about 9.2 ms. Break-even needs
+roughly >75% acceptance; prose is slower.
+
+`C3` (multi-type IQ2_S + IQ3_XXS pinning) cannot add pin bytes at 3,650 / 4,096 MiB.
+It only redistributes the same 1,176 MiB slab for about 2 ms (~+0.4 tok/s) at the cost
+of two new kernels and six dev-days.
+
+## MTP rescue lab
+
+A6 stays a dead end. The rescue lab tracks separate experiments, not path nodes:
+
+| ID | Experiment | Status | Read |
+| --- | --- | --- | --- |
+| `R0` | Router-predictor-only MTP | Candidate | Best first try: skip lm_head, use the MTP layer as a prefetch trigger (~1.8 ms vs 9.2 ms draft) |
+| `R1` | Expert budgeting at verification | Candidate · lossy | Directly attacks the 1.78x / 2.46x CPU reads, but changes the target distribution; PPL and acceptance must be re-measured |
+| `R2` | Verification prefetch / coalescing | Conditional | Reported gains are from other hardware/batch regimes; this host is near the DDR4 ceiling |
+| `R3` | Cost-aware draft length | Conditional | A guardrail, not an upside; useful only after R0/R1 shows a real gain |
+| `R4` | Larger batch verification | Out of scope | Single-user 4 GB rig; no batch to amortize |
+
+The break-even table is a calibration, not a prediction. It uses the same CPU/GPU
+cost split as the MTP trap analysis and asks: **if the expert cap still yields this
+acceptance, does the MTP step beat 75.8 ms/token?** It deliberately does not assume
+that acceptance survives capping. Capping experts changes the target distribution, so
+the `+0.000` PPL claim no longer applies. The experiment plan in the dashboard is the
+go/no-go sequence.
+
+## Branch E · model swap
+
+Swift Qwen4-35B-A3B is a post-trained checkpoint, not an optimization node on the base
+IQ3_XXS path. The release reports 26-54% fewer thinking tokens at xhigh and +0.1 to
++7.1pp on most benchmarks. Three distinctions matter:
+
+- **The speed gain is task-level.** At equal decode tok/s, 26-54% fewer thinking tokens
+  implies roughly 1.35-2.17x task speedup. It is not a higher per-token decode rate.
+- **Lower effort is a trap.** The release recommends xhigh; Swift low is 82.22% vs base
+  low 84.24% on GPQA-D, so dropping effort gives up the Swift advantage.
+- **Lower quant is conditional.** Q4_K_M is 33.6 GiB, larger than the 30 GB host;
+  Q8_0 and BF16 are larger still. The local GSQ-RCO IQ3_S quant is not benchmarked in
+  the release, so its quality/perf must be measured locally.
+
+The swap is a fork: verify tokenizer/Engram/ngram compatibility, run
+`--gguf-check --validate`, measure local PPL/bench and decode tok/s on IQ3_S,
+re-profile the static expert pin set, and keep base IQ3_XXS as a fallback.
+
+## Validate
+
+```sh
+node techtree/validate.mjs
+```
+
+The validator checks duplicate ids, unknown branches, missing prerequisites, cycles,
+unreachability from `T0`, trap/preset separation, D1 conflicts, and that every preset's
+expected ms/tok/s/dev-days matches the additive model.
+
+## Provenance and caveats
+
+Snapshot: `feature/gguf-iq3-xxs` at `40392ce`, 2026-12-12. The measurement round is
+documented in `docs/PIN_HITRATE.md`; this dashboard only documents it.
+
+The T0 baseline is measured: 75.8 ms/token (13.2 tok/s), 155 s for a 2k prefill,
+3,650 MiB VRAM, 2.7 GiB anon RSS, and 2.276 teacher-forced PPL on the real IQ3_XXS
+shard. Decode deltas for other nodes are projections from the research notes. The MTP
+table is a calibrated research result; it is not a new benchmark from this dashboard.
+See `BLUEPRINT.md`, `docs/GGUF_PHASE0.md`, `docs/GGUF_PHASE5.md`, and
+`docs/GGUF_USAGE.md` for the underlying engine work.
+
+The rescue-lab ideas labeled “as supplied” are treated as hypotheses from the research
+note, not reproduced results. In particular, the reported SpecMoE/SP-MoE/Specter
+throughput gains are not assumed to transfer to this host.
+
+The earlier draft used a different, more conservative linear model for the D1 path
+(B1/B2/C1 at -1.5 ms each and D2 at -1.1 ms), which produced about 33.1 ms / 30.2
+tok/s instead of the canonical 30.5 ms / 32.8 tok/s. This dataset deliberately uses
+the canonical model and records the difference here so the two views do not silently
+drift.
