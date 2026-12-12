@@ -1,9 +1,11 @@
 # Phase 6 — batched GGUF prefill
 
-Status: **6a implemented and measured → NO-GO.** The grouped-MoE kernel works and is
-bit-identical, but the layer-major chunk driver is ~7–10 % *slower* than the serial
-path on real `IQ3_XXS`, so chunked prefill stays **opt-in** (`--gguf-prefill-chunk`,
-default `1` = today's path) and **6b is not greenlit**. See §12 for the numbers.
+Status: **6a implemented and measured → NO-GO.** The grouped-MoE kernel works,
+is bit-identical, and is 5.4 % *faster* in isolation, but the layer-major chunk
+driver yields no reproducible end-to-end prefill gain (the A/B sign flips with host
+load) and is clearly worse when expert pinning is on. Chunked prefill therefore
+stays **opt-in** (`--gguf-prefill-chunk`, default `1` = today's path) and **6b is
+not greenlit**. See §12 for the numbers.
 
 ## 1. Problem
 
@@ -213,19 +215,67 @@ by ~4–8 MiB because of the chunk scratch).
 - Synthetic model with no pinned MoE: chunk 16 is ~**2× faster** (110 vs 55 tok/s)
 — the grouped kernel does amortize when nothing is given up.
 
-### Why it loses
+### Attribution (measured)
 
-1. **The chunk path gives up GPU-pinned experts.** `B = 1` decode runs pinned
-`IQ3_S` hits on `compute_stream` concurrently behind CPU misses; grouped prefill
-routes all 8 experts to the CPU pool by design. In fair isolation (pin off both)
-the chunk path is still ~10 % slower, so this is not the whole story — but it is
-what makes the *default* A/B (10.09 → 7.91) look worse than the isolated one.
-2. **Per-token sync + D2H inside the layer-major loop.** Router + shared expert
-still run per token with a stream sync and two host copies per token per layer,
-so the chunk driver adds overhead without removing the serialization.
-3. **Amortization saturates at M ≈ 8**, exactly as §3 predicted. `B = 256` gives
-`B·8/256 = 8` tokens/expert, where `IQ3_S` decode is already compute-bound on
-AVX2; larger B buys nothing.
+The host was under external load during these runs (loadavg 5–8), and decode
+`moe_cpu` swings 2.3× between *identical* runs, so end-to-end A/B alone cannot
+resolve a ~10 % difference. Two further measurements pin the cause down.
+
+1. **The grouped kernel itself is slightly *faster*.** Same synthetic `IQ3_S`
+   weights, same process, `top-8 of 256` experts, `B = 256` (M ≈ 8
+   tokens/expert), 6 threads — `--chunkgguf` now prints its own timing:
+
+   ```
+   CHUNKGGUF TIME per_token=2.269 ms/tok chunk=2.147 ms/tok ratio=0.946
+   ```
+
+   So batching is worth **−5.4 %** on the CPU MoE, not a loss. The amortization
+   does happen; it is small precisely because M ≈ 8 is where `IQ3_S` decode
+   saturates, exactly as the §3 caveat predicted.
+
+2. **The end-to-end delta is layer-major driver overhead, and it is within noise.**
+   `--gguf-profile` now profiles the prefill chunks too and prints
+   `PREFILL STAGES ms/token`. Pin OFF, 512-token prompt:
+
+   | stage | chunk 1 | chunk 256 |
+   |---|---|---|
+   | hc | 12.85 | 11.38 |
+   | gdn | 17.93 | 15.05 |
+   | qsa | 6.40 | 5.44 |
+   | ple | 0.71 | 1.18 |
+   | moe_gpu (router+shared+syncs+D2H) | 6.49 | 6.63 |
+   | moe_cpu | 147.50 | 130.57 |
+   | head | 0.02 | 0.01 |
+
+   The GPU-side stages have the same shape in both paths (±10 %, i.e. noise), so
+   the layer-major loop adds **no measurable GPU/sync overhead**: it performs the
+   same per-token router + shared-expert work, one sync of each stream, and two
+   host copies per token per layer as the serial path.
+
+   Repeated unprofiled A/B, same prompt, same session:
+
+   | pair | loadavg | chunk 1 | chunk 256 | winner |
+   |---|---|---|---|---|
+   | A | ~5.2 | 8.81 | 7.94 | chunk 1 (−10 %) |
+   | B | ~7.6 | 5.62 | 6.96 | chunk 256 (+24 %) |
+   | earlier session | quiet-ish | 9.58 | 8.94 | chunk 1 (−7 %) |
+
+   ⇒ **no reproducible gain**: the sign flips with host load, so the honest
+   statement is "within noise, no win", not "10 % slower".
+
+3. **With pinning ON the chunk path is reproducibly worse** (10.09 → 7.91 tok/s in
+   every run), because it routes all 8 experts to the CPU pool and bypasses the
+   pin slab entirely.
+
+### Why it does not pay
+
+1. **Amortization saturates at M ≈ 8.** The grouped kernel's −5.4 % *is* the whole
+   prize at `B = 256`; larger B buys nothing (§3 caveat confirmed).
+2. **The chunk path forfeits GPU-pinned experts**, which are the prefill win we
+   already have: pinned hits run concurrently behind CPU misses.
+3. **The layer-major loop cannot shorten the critical path.** GDN's recurrence,
+   the router/shared expert, and PLE all stay per token, so the driver adds
+   bookkeeping without removing serialization.
 
 ### Gates (green)
 

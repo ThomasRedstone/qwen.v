@@ -1817,12 +1817,25 @@ pub mut:
 	moe_gpu u64
 	moe_cpu u64
 	head    u64
+	// argmax + logits D2H + stream sync (outside the `head` gemv bucket)
+	head_sync u64
 	// Pinned-expert hit accounting (--gguf-profile), decode steps only.
 	track_on     bool
 	moe_hits     u64
 	moe_pinnable u64 // routed calls on full-IQ3_S (pinnable) layers
 	moe_total    u64 // routed calls on all 40 layers
 	ncpu_hist    [9]u64
+}
+
+fn (mut p GgufProf) reset() {
+	p.ple = 0
+	p.hc = 0
+	p.gdn = 0
+	p.qsa = 0
+	p.moe_gpu = 0
+	p.moe_cpu = 0
+	p.head = 0
+	p.head_sync = 0
 }
 
 struct GgufLayer {
@@ -2807,14 +2820,22 @@ fn (mut rt GgufRuntime) forward_token(tok u32, temp f32, need_logits bool) !u32 
 	}
 
 	if temp <= f32(0) {
+		ts := C.qw4_now_us()
 		kt.qwen4_argmax_f32(&drv, 1, 1, 1, 256, 1, 1, 0, stream, rt.hc.logits, rt.argmax,
 			rt.vsize)!
 		drv.memcpy_dtoh_async(rt.h_argmax, rt.argmax, 4, stream)!
 		drv.stream_sync(stream)!
+		if rt.prof.prof_on {
+			rt.prof.head_sync += C.qw4_now_us() - ts
+		}
 		return u32(unsafe { *&i32(rt.h_argmax) })
 	}
+	ts := C.qw4_now_us()
 	drv.memcpy_dtoh_async(rt.h_logits, rt.hc.logits, u64(rt.vsize) * 4, stream)!
 	drv.stream_sync(stream)!
+	if rt.prof.prof_on {
+		rt.prof.head_sync += C.qw4_now_us() - ts
+	}
 	return rt.sample(temp)
 }
 
@@ -2908,6 +2929,7 @@ fn (mut rt GgufRuntime) forward_prefill_chunk(toks []u32, need_last_logits bool)
 		for t in 0 .. b {
 			rt.pos = pos0 + t
 			hptr := rt.chunk_h + u64(t) * hcsz * 4
+			tp := C.qw4_now_us()
 			if l == 1 {
 				rt.ple.submit(toks[t], rt.pos)!
 				if rt.ple.has_engram {
@@ -2915,7 +2937,17 @@ fn (mut rt GgufRuntime) forward_prefill_chunk(toks []u32, need_last_logits bool)
 						stream)!
 				}
 			}
+			if rt.prof.prof_on {
+				drv.stream_sync(stream)!
+				rt.prof.ple += C.qw4_now_us() - tp
+			}
+			th := C.qw4_now_us()
 			gguf_hc_pre(&drv, &kt, &rt.hc, &ly.an, &ly.adi, &ly.au, hptr, stream)!
+			if rt.prof.prof_on {
+				drv.stream_sync(stream)!
+				rt.prof.hc += C.qw4_now_us() - th
+			}
+			ta := C.qw4_now_us()
 			if ly.is_gdn {
 				state := rt.gdn_state + u64(ly.kind_idx) * state_stride
 				ring := rt.gdn_ring + u64(ly.kind_idx) * ring_stride
@@ -2930,10 +2962,29 @@ fn (mut rt GgufRuntime) forward_prefill_chunk(toks []u32, need_last_logits bool)
 					&ly.iq, &ly.ik, &ly.iqn, &ly.ikn, rt.hc.mixed, rt.y_attn, rt.pos, rt.theta,
 					kvk, kvv, idxc, idxrl, stream)!
 			}
+			if rt.prof.prof_on {
+				drv.stream_sync(stream)!
+				if ly.is_gdn {
+					rt.prof.gdn += C.qw4_now_us() - ta
+				} else {
+					rt.prof.qsa += C.qw4_now_us() - ta
+				}
+			}
+			th2 := C.qw4_now_us()
 			gguf_hc_post(&drv, &kt, &rt.hc, hptr, rt.y_attn, stream)!
+			if rt.prof.prof_on {
+				drv.stream_sync(stream)!
+				rt.prof.hc += C.qw4_now_us() - th2
+			}
+			th3 := C.qw4_now_us()
 			gguf_hc_pre(&drv, &kt, &rt.hc, &ly.hn, &ly.hdi, &ly.hu, hptr, stream)!
+			if rt.prof.prof_on {
+				drv.stream_sync(stream)!
+				rt.prof.hc += C.qw4_now_us() - th3
+			}
 			mixed := rt.hc.mixed
 			mev := &rt.moe
+			tm := C.qw4_now_us()
 			gguf_moe_router_shared(&drv, &kt, mev, &ly.ginp, &ly.gins, &ly.gsh, &ly.ush, &ly.dsh,
 				mixed, stream, dma)!
 			drv.stream_sync(stream)!
@@ -2944,12 +2995,20 @@ fn (mut rt GgufRuntime) forward_prefill_chunk(toks []u32, need_last_logits bool)
 			}
 			drv.memcpy_dtoh(voidptr(u64(rt.chunk_shared) + u64(t) * u64(d_model) * 4), mev.sdown,
 				u64(d_model) * 4)!
+			if rt.prof.prof_on {
+				rt.prof.moe_gpu += C.qw4_now_us() - tm
+			}
 		}
+		tc := C.qw4_now_us()
 		rc := C.avx2_moe_chunk_gguf(rt.moe.pool, rt.chunk_pkts, i32(b), ly.gp, i32(ly.gt.id()),
 			ly.up, i32(ly.ut.id()), ly.dp, i32(ly.dt.id()), rt.chunk_routed)
+		if rt.prof.prof_on {
+			rt.prof.moe_cpu += C.qw4_now_us() - tc
+		}
 		if rc != 0 {
 			return error('avx2_moe_chunk_gguf rc=${rc}')
 		}
+		th4 := C.qw4_now_us()
 		for t in 0 .. b {
 			rt.pos = pos0 + t
 			hptr := rt.chunk_h + u64(t) * hcsz * 4
@@ -2964,25 +3023,37 @@ fn (mut rt GgufRuntime) forward_prefill_chunk(toks []u32, need_last_logits bool)
 			drv.memcpy_htod(rt.moe.d_y, rt.moe.h_y, u64(d_model) * 4)!
 			gguf_hc_post(&drv, &kt, &rt.hc, hptr, rt.moe.d_y, stream)!
 		}
+		if rt.prof.prof_on {
+			drv.stream_sync(stream)!
+			rt.prof.hc += C.qw4_now_us() - th4
+		}
 	}
 	rt.pos = pos0 + b
 	if !need_last_logits {
 		return u32(0)
 	}
 	last_h := rt.chunk_h + u64(b - 1) * hcsz * 4
+	thead := C.qw4_now_us()
 	gguf_hc_final(&drv, &kt, &rt.hc, &rt.ohc_norm, &rt.ohc_down, &rt.ohc_up, last_h, stream)!
 	gguf_head(&drv, &kt, &rt.hc, &rt.out_w, stream)!
 	drv.stream_sync(stream)!
+	if rt.prof.prof_on {
+		rt.prof.head += C.qw4_now_us() - thead
+	}
+	ts := C.qw4_now_us()
 	kt.qwen4_argmax_f32(&drv, 1, 1, 1, 256, 1, 1, 0, stream, rt.hc.logits, rt.argmax,
 		rt.vsize)!
 	drv.memcpy_dtoh_async(rt.h_argmax, rt.argmax, 4, stream)!
 	drv.stream_sync(stream)!
+	if rt.prof.prof_on {
+		rt.prof.head_sync += C.qw4_now_us() - ts
+	}
 	return u32(unsafe { *&i32(rt.h_argmax) })
 }
 
 fn (mut rt GgufRuntime) profile_report(n int) {
 	nf := if n > 0 { f64(n) } else { 1.0 }
-	println('  hc=${f64(rt.prof.hc) / 1e3 / nf:.2f} gdn=${f64(rt.prof.gdn) / 1e3 / nf:.2f} qsa=${f64(rt.prof.qsa) / 1e3 / nf:.2f} ple=${f64(rt.prof.ple) / 1e3 / nf:.2f} moe_cpu=${f64(rt.prof.moe_cpu) / 1e3 / nf:.2f} moe_gpu=${f64(rt.prof.moe_gpu) / 1e3 / nf:.2f} head=${f64(rt.prof.head) / 1e3 / nf:.2f} ms/token')
+	println('  hc=${f64(rt.prof.hc) / 1e3 / nf:.2f} gdn=${f64(rt.prof.gdn) / 1e3 / nf:.2f} qsa=${f64(rt.prof.qsa) / 1e3 / nf:.2f} ple=${f64(rt.prof.ple) / 1e3 / nf:.2f} moe_cpu=${f64(rt.prof.moe_cpu) / 1e3 / nf:.2f} moe_gpu=${f64(rt.prof.moe_gpu) / 1e3 / nf:.2f} head=${f64(rt.prof.head) / 1e3 / nf:.2f} sync=${f64(rt.prof.head_sync) / 1e3 / nf:.2f} ms/token')
 	if rt.prof.moe_total > 0 {
 		hitp := if rt.prof.moe_pinnable > 0 {
 			f64(rt.prof.moe_hits) / f64(rt.prof.moe_pinnable) * 100.0
@@ -3146,8 +3217,17 @@ fn run_gguf_profile(path string, ids []int, n int, engram string, ctx int, pin_m
 	kt.resolve(&drv)!
 	mut rt := gguf_runtime_open(mut drv, kt, path, engram, 6, ctx, pin_mb, pin_order)!
 	mut last := u32(0)
-	last = gguf_prefill_range(mut rt, ids, chunk_b)!
 	rt.prof.prof_on = true
+	tp0 := C.qw4_now_us()
+	last = gguf_prefill_range(mut rt, ids, chunk_b)!
+	if ids.len > 0 {
+		dtp := f64(C.qw4_now_us() - tp0) / 1e6
+		tps := f64(ids.len) / if dtp > 0 { dtp } else { 1.0 }
+		println('PREFILL tokens=${ids.len} chunk=${chunk_b} dt=${dtp:.3f} tok_per_s=${tps:.2f}')
+		println('PREFILL STAGES ms/token:')
+		rt.profile_report(ids.len)
+		rt.prof.reset()
+	}
 	rt.prof.track_on = true
 	mut t0 := C.qw4_now_us()
 	for _ in 0 .. n {

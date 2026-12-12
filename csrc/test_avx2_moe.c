@@ -595,6 +595,31 @@ static int chunk_gguf(const char *gp, int gt, const char *up_, int ut,
             != (size_t)N * QWEN4_D_MODEL) ok = 0;
     if (f) fclose(f);
     printf("CHUNKGGUF %s (N=%d nex=%d threads=%d)\n", ok ? "PASS" : "FAIL", N, nex, nthreads);
+
+    /* Phase 6a go/no-go: per-token loop vs grouped chunk on identical data in the
+     * same process, so host-load drift cancels out. */
+    {
+        const int REP = 8;
+        double tl = 0.0, tc = 0.0;
+        for (int r = 0; r < 2; r++) {
+            for (int t = 0; t < N; t++)
+                avx2_moe_layer_gguf(pool, &pkts[t], g, gt, u, ut, d, dt, yref[t]);
+            avx2_moe_chunk_gguf(pool, pkts, N, g, gt, u, ut, d, dt, &ychunk[0][0]);
+        }
+        for (int r = 0; r < REP; r++) {
+            double t0 = now_sec();
+            for (int t = 0; t < N; t++)
+                avx2_moe_layer_gguf(pool, &pkts[t], g, gt, u, ut, d, dt, yref[t]);
+            tl += now_sec() - t0;
+            t0 = now_sec();
+            avx2_moe_chunk_gguf(pool, pkts, N, g, gt, u, ut, d, dt, &ychunk[0][0]);
+            tc += now_sec() - t0;
+        }
+        const double pt = tl / REP / N * 1e3, ck = tc / REP / N * 1e3;
+        printf("CHUNKGGUF TIME per_token=%.3f ms/tok chunk=%.3f ms/tok ratio=%.3f\n",
+               pt, ck, ck / pt);
+    }
+
     avx2_moe_pool_destroy(pool);
     free(g); free(u); free(d);
     return ok ? 0 : 1;
