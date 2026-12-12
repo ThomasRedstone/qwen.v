@@ -33,6 +33,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "build" / "pydeps"))
+sys.path.insert(0, str(REPO / "tools"))
+from qwen4_home import qwen4_path  # noqa: E402
 
 # config.json eos_token_id and the tokenizer's <|im_end|>.
 EOS_IDS = (248044, 248046)
@@ -338,8 +340,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine", default=str(REPO / "bin" / "qwen4_gp107"))
-    ap.add_argument("--core", default=str(REPO / "build" / "full" / "qwen4_core.q4e"))
-    ap.add_argument("--tokenizer", required=True)
+    ap.add_argument("--core", default=None)
+    ap.add_argument("--tokenizer", default=None)
     ap.add_argument("--prompt", default=None, help="one prompt; default: stdin lines")
     ap.add_argument("--n", type=int, default=64)
     ap.add_argument("--theta", type=float, default=None)
@@ -362,6 +364,12 @@ def main() -> int:
     ap.add_argument("--ctx", type=int, default=4096,
                     help="with --gguf: context capacity")
     a = ap.parse_args()
+
+    # Default the artifact paths to $QWEN4_HOME (see .env / .env.example).
+    if not a.tokenizer:
+        a.tokenizer = qwen4_path("tokenizer.json")
+    if not a.core:
+        a.core = qwen4_path("qwen4_core.q4e")
 
     # Simplify engine selection: a `.gguf` --core implies the GGUF engine, and
     # the Engram defaults to a sibling `qwen4_engram.bin`.

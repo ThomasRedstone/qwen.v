@@ -5,7 +5,7 @@ Target: `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF` (`IQ3_XXS`, RCO mixed types), l
 
 ## 1. Disk budget
 - `/home` (`/dev/nvme0n1p9`, 691 G): **9.7 GB free** (646 G used, 99%).
-- Existing `/home/john/qwen4` footprint: **26 GB** (`.q4e` core 15.45 GB + engram 11.52 GB).
+- Existing `$QWEN4_HOME` footprint: **26 GB** (`.q4e` core 15.45 GB + engram 11.52 GB).
 - Artifacts needed to actually run this GGUF:
   | file | size |
   |---|---|

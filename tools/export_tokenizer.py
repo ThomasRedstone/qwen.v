@@ -21,7 +21,7 @@ For ordinary BPE tokens the payload is the tokenizer's byte-level Unicode
 string (e.g. "Ġhello"), not raw UTF-8. The V decoder maps each code point back
 to a byte. Added tokens are stored literally.
 
-    python3 tools/export_tokenizer.py /home/john/qwen4/tokenizer.json build/tokenizer.bin
+    python3 tools/export_tokenizer.py "$QWEN4_HOME/tokenizer.json" build/tokenizer.bin
 """
 from __future__ import annotations
 

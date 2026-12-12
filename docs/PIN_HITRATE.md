@@ -28,7 +28,7 @@ saves real time, so the thread-pool barrier is **not** eating the gain.
 `hitrate.py` pointed at `build/full/qwen4_core.q4e` (Dec 9 07:19), a **sparse
 synthetic zero-weight fixture** (`make synthetic-full`; manifest `"source":
 "synthetic", "sparse": true`), not the canonical
-`/home/john/qwen4/qwen4_core.q4e` (Dec 9 16:23; different md5). The synthetic zeros
+`$QWEN4_HOME/qwen4_core.q4e` (Dec 9 16:23; different md5). The synthetic zeros
 decode `TOK 0` (the token `'!'`) at every step for every prompt, so all prompts
 collapsed to the same route and produced an identical, meaningless **13.4%**. The
 harness now uses the canonical artifact and aborts on a degenerate (single-token)
@@ -126,8 +126,8 @@ python3 build/eval/hitrate.py table    # combined table
 python3 build/eval/ab_moe.py           # interleaved pinned/unpinned moe_cpu A/B
 
 # single-run forms
-QWEN4_KV_CTX=4096 QWEN4_PIN_EXPERTS=0 ./bin/qwen4_gp107 --profile-stages /home/john/qwen4/qwen4_core.q4e <ids> 16 0
-./bin/qwen4_gp107 --gguf-profile /home/john/qwen4/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf <ids> 16 /home/john/qwen4/qwen4_engram.bin 4096 [--gguf-pin-mb 0]
+QWEN4_KV_CTX=4096 QWEN4_PIN_EXPERTS=0 ./bin/qwen4_gp107 --profile-stages "$QWEN4_HOME/qwen4_core.q4e" <ids> 16 0
+./bin/qwen4_gp107 --gguf-profile "$QWEN4_HOME/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf" <ids> 16 "$QWEN4_HOME/qwen4_engram.bin" 4096 [--gguf-pin-mb 0]
 ```
 
 Note: `make determinism` now defaults to the canonical

@@ -10,6 +10,21 @@ The binary `bin/qwen4_gp107` drives two engines from one dispatch table:
 Both use the same Engram file for the Layer-1 PLE, the same `tokenizer.json`,
 and the same greedy sampler, so outputs are directly comparable.
 
+## Configuration (`.env`)
+
+Set `QWEN4_HOME` to the directory holding the artifacts, either in a local
+`.env` (gitignored; copy `.env.example`) or in the environment:
+
+```sh
+cp .env.example .env        # then edit QWEN4_HOME, or:
+export QWEN4_HOME=/path/to/qwen4
+```
+
+`make` loads `.env` automatically (`-include .env`) and exports `QWEN4_HOME` to
+its recipes; `tools/chat.py` and `tools/bench_router_skew.py` resolve it via
+`tools/qwen4_home.py` (falling back to `~/qwen4`). The examples below use
+`$QWEN4_HOME`.
+
 ## Build
 
 ```sh
@@ -30,8 +45,8 @@ pip install --target build/pydeps tokenizers
 
 ```sh
 python3 tools/chat.py \
-  --tokenizer /home/john/qwen4/tokenizer.json \
-  --core /home/john/qwen4/qwen4_core.q4e \
+  --tokenizer "$QWEN4_HOME/tokenizer.json" \
+  --core "$QWEN4_HOME/qwen4_core.q4e" \
   --prompt "What is the capital of France?" --n 128
 ```
 
@@ -39,9 +54,9 @@ GGUF (add `--gguf --engram`, point `--core` at the `.gguf`):
 
 ```sh
 python3 tools/chat.py \
-  --tokenizer /home/john/qwen4/tokenizer.json \
-  --core /home/john/qwen4/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
-  --gguf --engram /home/john/qwen4/qwen4_engram.bin --ctx 4096 \
+  --tokenizer "$QWEN4_HOME/tokenizer.json" \
+  --core "$QWEN4_HOME/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf" \
+  --gguf --engram "$QWEN4_HOME/qwen4_engram.bin" --ctx 4096 \
   --prompt "What is the capital of France?" --n 128
 ```
 
@@ -53,9 +68,9 @@ turns; `--no-think` / `--show-think` control the reasoning block.
 All commands are `bin/qwen4_gp107 <verb> …`.
 
 ```sh
-GGUF=/home/john/qwen4/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
-ENGRAM=/home/john/qwen4/qwen4_engram.bin
-CORE=/home/john/qwen4/qwen4_core.q4e
+GGUF="$QWEN4_HOME/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+ENGRAM="$QWEN4_HOME/qwen4_engram.bin"
+CORE="$QWEN4_HOME/qwen4_core.q4e"
 ```
 
 Greedy generation (`--gguf-gen <model> <ids> <n> [engram| -] [ctx]`):
@@ -98,7 +113,7 @@ engine purely by which file it is pointed at:
 
 ```sh
 # .q4e
-./bin/qwen4_serve --serve-uds /home/john/qwen4/qwen4_core.q4e build/tokenizer.bin 6 /tmp/engine.sock
+./bin/qwen4_serve --serve-uds "$QWEN4_HOME/qwen4_core.q4e" build/tokenizer.bin 6 /tmp/engine.sock
 # GGUF (Engram from QWEN4_ENGRAM or a sibling qwen4_engram.bin; ctx from QWEN4_CTX)
 QWEN4_CTX=4096 ./bin/qwen4_serve --serve-uds "$GGUF" build/tokenizer.bin 6 /tmp/engine.sock
 ```
