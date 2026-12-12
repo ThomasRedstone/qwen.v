@@ -338,8 +338,16 @@ pub fn gguf_gemv(drv &CudaDriver, kt &KernelTable, t &GpuTensor, x_f32 u64,
 				nin, nout, y)!
 		}
 		.q8_0 {
-			kt.qwen4_gemv_gguf_q8_0(drv, gx, 1, 1, b, 1, 1, 0, stream, t.d_ptr, x_q8,
-				d8, nin, nout, y)!
+			// Small n_out with a long K (hc_*_down_inject [8192,260]): 4 rows per
+			// 128-thread CTA, one row per warp -> 65 CTAs instead of 9.
+			if t.n_out <= 512 && t.n_in >= 4096 {
+				gxw := u32((t.n_out + 3) / 4)
+				kt.qwen4_gemv_gguf_q8_0_wide(drv, gxw, 1, 1, 128, 1, 1, 0, stream, t.d_ptr,
+					x_q8, d8, nin, nout, y)!
+			} else {
+				kt.qwen4_gemv_gguf_q8_0(drv, gx, 1, 1, b, 1, 1, 0, stream, t.d_ptr, x_q8,
+					d8, nin, nout, y)!
+			}
 		}
 		.q4_k {
 			kt.qwen4_gemv_gguf_q4_k(drv, gx, 1, 1, b, 1, 1, 0, stream, t.d_ptr, x_q8,

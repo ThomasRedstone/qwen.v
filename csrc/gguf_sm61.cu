@@ -81,6 +81,35 @@ __device__ __forceinline__ float row_scale(float d, int scv, float xd, int dot,
 
 // ------------------------------------------------------------------ Q8_0
 
+// Small-n_out / long-K variant, for hc_*_down_inject [8192, 260] (and any
+// n_out <= 512 with n_in >= 4096). One row per warp and 4 rows per 128-thread
+// CTA, so 260 rows become 65 CTAs instead of ceil(260/32)=9: the second wave no
+// longer leaves half of the 6 SMs idle. Each warp walks all n_in/32 Q8_0 blocks
+// (8 per lane at n_in = 8192) with dp4a and reduces with a full-warp shuffle.
+extern "C" __global__ void __launch_bounds__(128, 12)
+qwen4_gemv_gguf_q8_0_wide(const uint8_t *__restrict__ w, const int8_t *__restrict__ q8,
+                          const float *__restrict__ d8, int n_in, int n_out,
+                          float *__restrict__ y) {
+    const int nb = n_in >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (row >= n_out) return;
+    const uint8_t *p0 = w + (size_t)row * (size_t)nb * 34;
+    float acc = 0.0f;
+    for (int b = lane; b < nb; b += 32) {
+        const uint8_t *p = p0 + (size_t)b * 34;
+        const int8_t *qb = q8 + ((size_t)b << 5);
+        int s = 0;
+        _Pragma("unroll")
+        for (int i = 0; i < 8; ++i)
+            s = __dp4a((int)ld4_u16(p + 2 + i * 4),
+                       *reinterpret_cast<const int *>(qb + i * 4), s);
+        acc += (float)s * h2f_u16((uint16_t)p[0] | ((uint16_t)p[1] << 8)) * __ldg(d8 + b);
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) y[row] = acc;
+}
+
 extern "C" __global__ void __launch_bounds__(256, 4)
 qwen4_gemv_gguf_q8_0(const uint8_t *__restrict__ w, const int8_t *__restrict__ q8,
                      const float *__restrict__ d8, int n_in, int n_out,

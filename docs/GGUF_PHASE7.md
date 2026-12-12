@@ -1,8 +1,7 @@
-# Phase 7 — `B=1` decode latency audit (scoping)
+# Phase 7 — `B=1` decode latency audit
 
-Status: **audit at HEAD; 7a/7b in progress (uncommitted).** Candidate B (small-`n_out`
-Q8_0 wide kernel) is in the working tree; candidate A (HC glue fusion) is not yet.
-Nothing is committed, gated, or measured.
+Status: **7a landed and gated** (small-`n_out` Q8_0 wide GEMV, §5). 7b (HC glue
+fusion) next; C (`moe_cpu`) held until the host is quiet.
 
 Phase 6 is closed at `ad79bed` (`docs/GGUF_PHASE6.md` §12: grouped CPU MoE is 5.4 %
 faster in isolation, but the chunked driver is reproducibly ~22% worse with pinning
@@ -64,8 +63,15 @@ Per token: `40 layers × (hc_pre_attn + hc_post + hc_pre_ffn + hc_post)`.
 
 Measured HC GEMV cost (from `--gguf-bench`): `hc_down_inject` 4.57 + `hc_up` 2.60 +
 `output_hc_{down,up}` 0.10 = **7.27 ms**. Phase 4b's HC total was **14.40 ms**, so
-the non-GEMV glue is **~7.1 ms/token ≈ 49 % of the HC budget**, i.e. **~11 µs per
-launch** — launch/sync bound, not data bound (each glue kernel touches 4–32 KB).
+the non-GEMV glue is **~7.1 ms/token ≈ 49 % of the HC budget** at that moment.
+
+**Calibration (load-corrected):** Phase 5a-2 measured a quiet `hc = 9.40 ms`, i.e.
+`9.40 − 7.27 = **2.13 ms** of glue at **~3.3 µs/launch**, not 11 µs. The ~5 ms gap
+to today's `7.1 ms` is launch latency inflated by `loadavg 5.8` (the same run had
+`moe_cpu` at 179 ms vs ~45 ms quiet). So the quiet, load-proof glue budget is
+**~2.1 ms/token across 646 launches**, and it grows under contention — which is
+exactly why fusing launches (item A) is *both* a quiet win and a load-resilience
+win.
 
 ### 2.3 `moe_cpu`: ~45 ms/token quiet — still the single largest item
 
@@ -81,24 +87,50 @@ So a live `--gguf-profile` says `moe_cpu=106–242 ms/token` and wall decode is
 3.6–8.2 tok/s for *identical* code. Quiet baseline (~13.84 GB/s on Q3_K, ~8 GB/s on
 IQ3_S) remains the number to optimise; any C1 change must be A/B'd on a quiet host.
 
-## 3. Ranked candidates (A/B in progress, C not started)
+## 3. Ranked candidates (B landed in 7a; A next)
 
 | # | change | expected | confidence |
 |---|---|---|---|
-| **A** | **HC glue fusion** (`src/gguf_model.v` + 3–4 fused kernels in `csrc/gguf_sm61.cu`): `rmsnorm+quant` → 1, `silu+quant` → 1, `sigmoid+hc_reduce` → 1, and fusing `hc_post(ffn)` with the next layer's `hc_pre(attn)` → 1. 646 → ~440 launches. | **2–3 ms** (`hc` 14.4 → ~11.5–12.5) | high — launch-bound, no math change |
-| **B** | **`[8192,260]` small-`n_out` dispatch**: 1 row per warp (or split-K) for `hc_*_down_inject`; it sits at **39.6 GB/s**, the worst dense signature, and costs 4.57 ms | **~1.5 ms** (→ ~60 GB/s) | medium — Phase 5a deferred this; it now clears the >0.5 ms / <65 GB/s bar |
+| **B** | **`[8192,260]` small-`n_out` dispatch**: 1 row per warp, 4 rows per 128-thread CTA (`__launch_bounds__(128,12)` → 12 CTAs/SM ≥ 65 CTAs = one wave) | **~1.8 ms** (→ ~70 GB/s) | high — **landed in 7a, see §5** |
+| **A** | **HC glue fusion** (`src/gguf_model.v` + 3–4 fused kernels in `csrc/gguf_sm61.cu`): `rmsnorm+quant` → 1, `silu+quant` → 1, `sigmoid+hc_reduce` → 1, and `hc_post(ffn)` + next layer's `hc_pre(attn)` → 1. 646 → ~440 launches. | **~2.1 ms quiet**, more under load | high — launch-bound, no math change |
 | **C** | **CPU `IQ*` decode**: `_mm_prefetch` of the next block + single-pass `gate`/`up` activation handling in `csrc/avx2_moe.c` | **2–4.5 ms** (5–10 % of 45) | medium — needs quiet-host A/B; 6 format decoders to touch |
 | — | GPU-side argmax/sampling | ≤0.4 ms | **dropped** (§2.1) |
 | — | `ssm_beta_alpha` split-K | ~0.1 ms (0.20 ms total) | dropped |
 
-Order: **A → B → C**. A and B are in progress in the working tree (B's wide kernel is
-present; A is not yet); C is not started. A is the largest safe GPU-side win with no
-numerical change;
-B is a small dispatch tweak already justified by the bench; C is the biggest pool
-but needs a quiet host and touches all six `IQ*` decoders.
+Order: **B → A → C**. B is pure dispatch geometry and load-proof (done); A is the
+largest quiet GPU-side win and also buys load resilience; C is the biggest pool but
+needs a quiet host and touches all six `IQ*` decoders.
 
 ## 4. Gates for any of the above
 
 `tools/tests/test_gguf.py`, `make gate0` (≥170), `make driver` (G1.1), `./build/gpu_parity all`,
 `.q4e` `make determinism`, plus `cuobjdump -res-usage` (0 spills) for new kernels, and
 bit-identical greedy tokens vs the current build.
+
+## 5. Phase 7a result — item B landed
+
+`csrc/gguf_sm61.cu::qwen4_gemv_gguf_q8_0_wide`, dispatched from
+`src/gguf_model.v::gguf_gemv` when `gtype == .q8_0 && n_out <= 512 && n_in >= 4096`.
+On the real model that is exactly `hc_*_down_inject [8192,260]`; `hc_up` (256→8192)
+and the shared expert (2048→512 / 512→2048) keep the original kernel.
+
+| | before | after |
+|---|---|---|
+| `[8192,260]` GB/s | 39.6 | **70.2** |
+| `[8192,260]` ms/token (80 tensors) | 4.568 | **2.580** |
+| dense total ms/token | 38.50 | **37.14** |
+| dense aggregate GB/s | 49.6 | **51.5** |
+| `hc` stage (profiled, load 5.8) | 11.33–13.55 | **8.21** |
+
+Kernel geometry: one row per warp, 4 warps per 128-thread CTA, `grid.x = ceil(n_out/4)`
+= 65 CTAs (vs 9); `__launch_bounds__(128,12)` → `REG:38 STACK:0 LOCAL:0` (0 spills),
+12 CTAs/SM = 72 slots ≥ 65 → single wave. Each warp walks all `n_in/32 = 256` Q8_0
+blocks (8 per lane) with `dp4a` and reduces with a full-warp shuffle (no atomics).
+
+Parity: `gpu_parity ggufk` now runs **both** kernels on a new `Q8_0 [260,8192]` case
+with a 2-byte unaligned weight start — `cos = 1.0000000`, `max|d| = 2.861e-06` for
+both, 14/14 ggufk cases pass. Real `IQ3_XXS` greedy tokens are unchanged
+(`2640, 421, 279, 1324` on the 512-token prompt).
+
+Gates: **170 passed**, `make driver` G1.1 clean, `gpu_parity all` PASS,
+`make determinism` bit-identical.

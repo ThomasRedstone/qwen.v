@@ -1112,6 +1112,17 @@ static int ggufk(const char *path) {
                  pad ? " unaligned" : "");
         report(label, yg.data(), ref.data(), n_out, thresh);
 
+        // Small-n_out Q8_0 shape also exercises the one-row-per-warp wide kernel.
+        if (type == 8 && n_in >= 4096 && n_out <= 512) {
+            qwen4_gemv_gguf_q8_0_wide<<<(n_out + 3) / 4, 128>>>(dw, dq8, dd8, n_in, n_out, dy);
+            CK(cudaDeviceSynchronize());
+            CK(cudaMemcpy(yg.data(), dy, (size_t)n_out * 4, cudaMemcpyDeviceToHost));
+            char label2[160];
+            snprintf(label2, sizeof(label2), "%s [%d,%d]%s wide", name, n_out, n_in,
+                     pad ? " unaligned" : "");
+            report(label2, yg.data(), ref.data(), n_out, thresh);
+        }
+
         cudaFree(dW); cudaFree(dx); cudaFree(dy);
         if (dq8) cudaFree(dq8);
         if (dd8) cudaFree(dd8);

@@ -38,6 +38,7 @@ CASES = [
     (QT.Q8_0, 2048, 512, 2),
     (QT.Q8_0, 256, 512, 2),
     (QT.Q8_0, 2048, 260, 0),
+    (QT.Q8_0, 8192, 260, 2),  # hc_*_down_inject shape (wide kernel), unaligned
     (QT.Q4_K, 2048, 512, 0),
     (QT.Q5_K, 4096, 256, 0),
     (QT.Q6_K, 2048, 512, 2),

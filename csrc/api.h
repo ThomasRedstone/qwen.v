@@ -203,6 +203,11 @@ QW4_KERNEL void qwen4_gdn_step_batch(float *S, const float *q, const float *k,
 QW4_KERNEL void qwen4_gemv_gguf_q8_0(const uint8_t *w, const int8_t *q8,
                                      const float *d8, int n_in, int n_out,
                                      float *y);
+// Small-n_out / long-K shape (e.g. hc_*_down_inject [8192,260]): one row per
+// warp, 4 rows per 128-thread CTA, grid.x = ceil(n_out / 4).
+QW4_KERNEL void qwen4_gemv_gguf_q8_0_wide(const uint8_t *w, const int8_t *q8,
+                                         const float *d8, int n_in, int n_out,
+                                         float *y);
 QW4_KERNEL void qwen4_gemv_gguf_q4_k(const uint8_t *w, const int8_t *q8,
                                      const float *d8, const float *s8,
                                      int n_in, int n_out, float *y);
