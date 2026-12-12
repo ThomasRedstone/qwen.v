@@ -88,8 +88,8 @@ Preset checks (validated by `validate.mjs`):
 Prefill/TTFT entries are mostly per-node research figures, not a combined model.
 `A1` is measured: 12.76→13.80 tok/s on a 256-token prompt. `A2` is measured too:
 warm TTFT **0.133 s vs 45.49 s cold** on a 512-token shared prefix, hit=99%, VRAM
-unchanged. `A4`/`A5` chunked prefill are withdrawn: Phase 6a measured 7–10% slower
-than per-token, so there is no uncached-prefill win yet. The HUD's host-RSS
+unchanged. `A4`/`A5` chunked prefill are withdrawn: Phase 6a is a NO-GO (pin-ON
+~22% slower; pin-OFF within noise), so there is no uncached-prefill win yet. The HUD's host-RSS
 denominator is the 30 GB DDR4 installed in the host, not a measured cap.
 
 ## MTP workload mode
@@ -156,14 +156,18 @@ kernel across all six IQ types plus a mixed triple, and 1T == 6T. CPU suite 27/2
 | config | chunk 1 | chunk 128 | chunk 256 |
 | --- | ---: | ---: | ---: |
 | pin ON | 10.09 | 8.00 | 7.91 |
-| pin OFF | 9.58 (8.81) | — | 8.94 (7.94) |
+| pin OFF (A, load ~5.2) | 8.81 | — | 7.94 |
+| pin OFF (B, load ~7.6) | 5.62 | — | 6.96 |
+| pin OFF (earlier) | 9.58 | — | 8.94 |
 
 Greedy tokens are bit-identical and VRAM is 3,650/3,654/3,658 MiB, so the regression
-is throughput. Chunking is ~7–10% slower because IQ3_S AVX2 is compute-bound at M≈8,
-the chunk path calls CPU weights directly and forfeits concurrent GPU-pinned experts,
-and per-token sync + D2H remain in the layer-major loop. **NO-GO: keep the kernel,
-do not ship the driver; 6b is not greenlit.** The GPU dp4a batch GEMM (tech-tree A3)
-is still pending.
+is throughput. With pinning ON the chunk path is reproducibly ~22% slower; with
+pinning OFF the sign flips with host load, so the honest pin-OFF statement is
+“within noise, no reproducible gain”. The isolated grouped kernel is only 5.4%
+faster at B=256: amortization saturates at M≈8, the chunk path bypasses `pin_slab`
+and forfeits concurrent GPU-pinned hits, and GDN/router/shared/PLE stay per token.
+**NO-GO: keep the kernel, do not ship the driver; 6b is not greenlit.** The GPU
+dp4a batch GEMM (tech-tree A3) is still pending.
 
 Held-out hit rates (decode-only):
 
@@ -246,10 +250,12 @@ The conftest `src/` subdirectory fix was already in `115603a`, an ancestor of
 ## Dead ends
 
 `A4` (expert-grouped chunked MoE prefill, Phase 6a) is a measured NO-GO on real
-IQ3_XXS: chunk 128/256 is 7–10% slower than per-token (pin ON 10.09→8.00/7.91 tok/s;
-pin OFF 9.58→8.94). The grouped kernel is bit-identical, but IQ3_S is compute-bound
-at M≈8, the chunk path forfeits GPU-pinned-expert overlap, and per-token sync/D2H
-remain in the loop. `A5` is blocked as a result.
+IQ3_XXS: with pinning ON it is reproducibly ~22% slower (10.09→8.00→7.91 tok/s at
+chunk 1/128/256); with pinning OFF the sign flips with host load (8.81 vs 7.94,
+5.62 vs 6.96, 9.58 vs 8.94), so there is no reproducible gain. The grouped kernel
+is bit-identical but only 5.4% faster in isolation at B=256; amortization saturates
+at M≈8, the chunk path bypasses `pin_slab`, and GDN/router/shared/PLE stay per token.
+`A5` is blocked as a result.
 
 `A6` (native MTP via `blk.40.nextn`) is a trap on this host because verification
 re-reads experts from CPU memory: B=2 touches 14.2 experts/layer (1.78x weight bytes),

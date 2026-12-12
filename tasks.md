@@ -1,7 +1,10 @@
 # Tasks / Investigations
 
-> Recorded from the operator's investigation on 2026-12-12. Nothing in this
-> entry has been implemented; it is captured here for the next debugging pass.
+> Recorded from the operator's investigation on 2026-12-12 and updated as work
+> landed. Phase 1 (EINTR retry + snapshot-preserving error path) is implemented;
+> see **Phase 1 implemented** and **Status** below. The JSONL trace remains a
+> proposal. This file tracks the GSQ-RCO agentic-prefill investigation, not the
+> Phase 6 prefill experiment (`docs/GGUF_PHASE6.md`).
 
 ## GSQ-RCO agentic prefill: cache miss + EINTR shutdown
 

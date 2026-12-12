@@ -169,9 +169,18 @@ teacher-forced `--gguf-eval-nll` are implemented. Verified on the real 15.5 GB I
 shard: teacher-forced PPL 2.276 vs 2.519 for `.q4e` (−9.65%, −18.5% on prose) at 2.7 GiB
 host RSS, ~13 tok/s. Synthetic mixed-type parity holds at `cos >= 0.9999`.
 
-Remaining: `.q4e` FP32 parity (`G5.1`), cross-turn prefix reuse, release packaging.
+Remaining: `.q4e` FP32 parity (`G5.1`), release packaging.
+
+Cross-turn prefix reuse is implemented (A2 `7ba35b8`, A2.1 `8a6ed9c`): warm TTFT
+**0.133 s vs 45.49 s cold** on a 512-token prefix, with token-keyed snapshots,
+positional QSA KV + indexer K, and EINTR-safe IO. Phase 6a grouped/chunked prefill
+was measured and is a **NO-GO** (`ad79bed`): with pinning ON, chunking is
+reproducibly ~22% slower (10.09→7.91 tok/s); with pinning OFF it is within noise.
+6b is not greenlit.
 
 ## Docs
 
 `BLUEPRINT.md` · `CONTEXT_CONTRACT.md` · `docs/GGUF_USAGE.md` · `docs/GGUF_PHASE0.md` ·
-`docs/GGUF_PHASE1.md` · `docs/GGUF_PHASE4.md` · `harness/docs/PROTOCOL.md`
+`docs/GGUF_PHASE1.md` · `docs/GGUF_PHASE4.md` · `docs/GGUF_PHASE5.md` ·
+`docs/GGUF_PHASE6.md` · `docs/GGUF_PHASE7.md` · `docs/PIN_HITRATE.md` · `tasks.md` ·
+`techtree/` · `harness/docs/PROTOCOL.md`

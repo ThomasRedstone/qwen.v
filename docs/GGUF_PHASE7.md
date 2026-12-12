@@ -2,9 +2,10 @@
 
 Status: **audit only, no code**. Candidates ranked by measured ms/token.
 
-Phase 6 is closed (`docs/GGUF_PHASE6.md` §12: grouped CPU MoE is 5.4 % faster in
-isolation but the chunked prefill driver shows no reproducible end-to-end win, and
-loses badly when expert pinning is on). The remaining latency is in **decode**.
+Phase 6 is closed at `ad79bed` (`docs/GGUF_PHASE6.md` §12: grouped CPU MoE is 5.4 %
+faster in isolation, but the chunked driver is reproducibly ~22% worse with pinning
+ON (10.09→7.91 tok/s) and within noise with pinning OFF). 6b is not greenlit. The
+remaining latency is in **decode**.
 
 ## 1. Quiet decode budget (real `IQ3_XXS`, ctx 4096)
 

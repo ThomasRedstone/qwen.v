@@ -60,7 +60,7 @@
       headline:
         "A1 + A2 shipped; 6a-1 kernel is bit-identical, but Phase 6a chunked prefill is a measured NO-GO.",
       summary:
-        "A1 (2f54603) measured prefill 12.76→13.80 tok/s, bit-identical. A2 (7ba35b8) warm TTFT 0.133 s vs 45.49 s cold, hit=99%, VRAM unchanged. A2.1 (8a6ed9c) adds token-keyed snapshots, positional QSA KV + indexer K, longest-prefix eviction, EINTR retries, GGUF ctx auto-size, and HUD pipeline. Phase 6a-1 (20760eb) groups GGUF MoE by expert bit-identically (27/27). Phase 6a (ad79bed) wires layer-major chunk prefill but is a measured NO-GO: on real IQ3_XXS (512-token prompt, ctx 4096) chunk 128/256 is 7–10% slower (pin ON 10.09→8.00/7.91 tok/s; pin OFF 9.58→8.94 tok/s) because IQ3_S is compute-bound at M≈8, the chunk path forfeits concurrent GPU-pinned experts, and per-token sync/D2H remain in the loop. Greedy tokens are bit-identical; VRAM 3,650–3,658 MiB. Gates at ad79bed: gate0 170/170, test_gguf 22/22, G1.1, parity, determinism. 6b not greenlit; chunking stays opt-in (default 1).",
+        "A1 (2f54603) measured prefill 12.76→13.80 tok/s, bit-identical. A2 (7ba35b8) warm TTFT 0.133 s vs 45.49 s cold, hit=99%, VRAM unchanged. A2.1 (8a6ed9c) adds token-keyed snapshots, positional QSA KV + indexer K, longest-prefix eviction, EINTR retries, GGUF ctx auto-size, and HUD pipeline. Phase 6a-1 (20760eb) groups GGUF MoE by expert bit-identically (27/27). Phase 6a (ad79bed) wires layer-major chunk prefill but is a measured NO-GO: on real IQ3_XXS (512-token prompt, ctx 4096) pin-ON chunking is reproducibly ~22% slower (10.09→8.00→7.91 tok/s at chunk 1/128/256), while pin-OFF is within noise (8.81 vs 7.94, 5.62 vs 6.96, 9.58 vs 8.94 across load levels). The isolated grouped kernel is only 5.4% faster at B=256, and amortization saturates at M≈8. Greedy tokens are bit-identical; VRAM 3,650–3,658 MiB. Gates at ad79bed: gate0 170/170, test_gguf 22/22, G1.1, parity, determinism. 6b not greenlit; chunking stays opt-in (default 1).",
       milestones: [
         {
           id: "P1",
@@ -180,7 +180,7 @@
           status: "done",
           evidence: "20760eb · csrc/avx2_moe.c",
           detail:
-            "avx2_moe_chunk_gguf buckets (token,rank) by expert and decodes each IQ* block once. Bit-identical to looping the per-token kernel for all six IQ types plus a mixed triple; 1T == 6T. CPU suite 27/27. 6a-2 (ad79bed) wires it into chunked prefill, but the measured path is 7–10% slower, so the kernel stays an opt-in primitive rather than a shipped driver."
+            "avx2_moe_chunk_gguf buckets (token,rank) by expert and decodes each IQ* block once. Bit-identical to looping the per-token kernel for all six IQ types plus a mixed triple; 1T == 6T. CPU suite 27/27. 6a-2 (ad79bed) wires it into chunked prefill, but 6a is a measured NO-GO (pin-ON ~22% slower; pin-OFF within noise), so the kernel stays an opt-in primitive rather than a shipped driver."
         },
         {
           id: "P16",
@@ -196,7 +196,7 @@
           status: "done",
           evidence: "ad79bed · src/gguf_model.v · csrc/avx2_moe.c",
           detail:
-            "Layer-major chunk prefill wired behind --gguf-prefill-chunk (default 1). Real IQ3_XXS, 512-token prompt, ctx 4096, greedy tokens bit-identical, VRAM 3,650/3,654/3,658 MiB. pin ON: chunk 1 = 10.09 tok/s, chunk 128 = 8.00, chunk 256 = 7.91. pin OFF: chunk 1 = 9.58 (re-confirmed 8.81), chunk 256 = 8.94 (re-confirmed 7.94). Chunking is ~7–10% slower because IQ3_S AVX2 is already compute-bound at M≈8, the chunk path forfeits concurrent GPU-pinned experts (calls CPU weights directly), and per-token sync + D2H remain inside the layer-major loop. 6b not greenlit; default stays 1."
+            "Layer-major chunk prefill wired behind --gguf-prefill-chunk (default 1). Real IQ3_XXS, 512-token prompt, ctx 4096, greedy tokens bit-identical, VRAM 3,650/3,654/3,658 MiB. pin ON: chunk 1/128/256 = 10.09/8.00/7.91 tok/s, reproducibly worse. pin OFF: 8.81 vs 7.94 (−10%), 5.62 vs 6.96 (+24%), 9.58 vs 8.94 (−7%) across three load levels — the sign flips, so the honest read is 'within noise, no reproducible gain'. The isolated grouped kernel is only 5.4% faster at B=256; amortization saturates at M≈8. 6b not greenlit; default stays 1."
         }
       ],
       measurements: {
@@ -221,14 +221,14 @@
         "The balanced trace fixed the code skew: at 4k prose hit 13.7→36.4%, math 28.9→69.7%, code 58.0→56.2%.",
         "Per-byte CPU cost compounds the remaining gap: GGUF IQ3_S AVX2 decode is slower than .q4e Q3_K, so every miss costs more.",
         "The thread-pool barrier is not eating the gain: a hit still saves ~2.2 ms per 10% on .q4e.",
-        "Phase 6a is a measured NO-GO: chunked prefill is 7–10% slower on real IQ3_XXS (pin ON 10.09→8.00 tok/s at chunk 128; pin OFF 9.58→8.94 at chunk 256), so the prefill win is not in expert grouping as implemented.",
-        "The grouped kernel itself is correct (bit-identical, 27/27); the bottleneck is compute-bound IQ3_S plus forfeited GPU-pinned-expert overlap, not the bucketing.",
+        "Phase 6a is a measured NO-GO: with pinning ON, chunked prefill is reproducibly ~22% slower on real IQ3_XXS (10.09→8.00→7.91 tok/s at chunk 1/128/256); with pinning OFF the sign flips with host load, so there is no reproducible gain.",
+        "The grouped kernel itself is correct (bit-identical, 27/27) but only 5.4% faster in isolation at B=256; amortization saturates at M≈8, and the chunk path forfeits GPU-pinned-expert overlap, not the bucketing.",
         "Keep both engines: .q4e is the fast path; GGUF is the quality/RSS path."
       ],
       audit: [
-        "Phase 6a (ad79bed) is NO-GO: real IQ3_XXS chunk prefill is 7–10% slower than per-token. Greedy tokens are bit-identical; VRAM is unchanged (3,650–3,658 MiB).",
-        "Chunk table (512-token prompt, ctx 4096): pin ON 10.09 / 8.00 / 7.91 tok/s at chunk 1 / 128 / 256; pin OFF 9.58 / — / 8.94 (re-confirmed 8.81 / — / 7.94).",
-        "Three reasons: IQ3_S AVX2 decode is compute-bound at M≈8; the chunk path calls CPU weights directly and forfeits concurrent GPU-pinned experts; per-token sync + D2H remain in the layer-major loop.",
+        "Phase 6a (ad79bed) is NO-GO: pin-ON chunking is reproducibly ~22% slower; pin-OFF is within noise. Greedy tokens are bit-identical; VRAM is unchanged (3,650–3,658 MiB).",
+        "Chunk table (512-token prompt, ctx 4096): pin ON 10.09 / 8.00 / 7.91 tok/s at chunk 1 / 128 / 256. pin OFF A/B: 8.81 vs 7.94 (−10%), 5.62 vs 6.96 (+24%), 9.58 vs 8.94 (−7%) — sign flips with host load.",
+        "Reasons: the isolated grouped kernel is only 5.4% faster at B=256 and amortization saturates at M≈8; the chunk path routes all 8 experts to the CPU pool and bypasses pin_slab, forfeiting concurrent GPU-pinned hits; the layer-major loop keeps GDN/router/shared/PLE per token, adding bookkeeping without removing serialization.",
         "Gates at ad79bed: gate0 170/170, test_gguf 22/22, driver G1.1 libcuda-only, gpu_parity all PASS, determinism bit-identical on the canonical core.",
         "Phase 6a-1's avx2_moe_chunk_gguf is bit-identical (27/27) and worth keeping as an opt-in primitive, but no shipped path should use the 6a driver.",
         "Tech-tree A3 (Batched GPU dp4a GEMM) is still pending. The 8a6ed9c commit label 'A3' is prefix snapshots/HUD, not this GPU dp4a node.",
@@ -337,17 +337,17 @@
         kind: "trap",
         prereqs: ["A1"],
         decodeDelta: 0,
-        impactShort: "NO-GO · −7–10%",
-        prefill: "10.09→8.00 tok/s (chunk 128, pin ON)",
+        impactShort: "NO-GO · pin-ON −22%",
+        prefill: "10.09→7.91 tok/s (chunk 256, pin ON)",
         ttft: "—",
         vramMiB: 0,
         rssGiB: 0.1,
         pplDelta: 0,
         effort: 4,
         rating: "NO-GO (measured)",
-        verdict: "Measured NO-GO at ad79bed: chunked MoE prefill is 7–10% slower than per-token on real IQ3_XXS, so 6b is not greenlit.",
+        verdict: "Measured NO-GO at ad79bed: with pinning ON, chunking is reproducibly ~22% slower; with pinning OFF it is within noise. 6b is not greenlit.",
         mechanism:
-          "avx2_moe_chunk_gguf buckets (token,rank) by expert and is bit-identical (27/27), but the 6a driver loses 7–10%: pin ON 10.09 / 8.00 / 7.91 tok/s at chunk 1 / 128 / 256; pin OFF 9.58 / 8.94 tok/s at chunk 1 / 256. Causes: IQ3_S AVX2 decode is compute-bound at M≈8, the chunk path calls CPU weights directly and forfeits concurrent GPU-pinned experts, and per-token sync + D2H remain in the layer-major loop.",
+          "avx2_moe_chunk_gguf buckets (token,rank) by expert and is bit-identical (27/27), and it is 5.4% faster in isolation at B=256. But the 6a driver loses: pin ON 10.09 / 8.00 / 7.91 tok/s at chunk 1 / 128 / 256; pin OFF flips sign (8.81 vs 7.94, 5.62 vs 6.96, 9.58 vs 8.94). Causes: amortization saturates at M≈8, the chunk path bypasses pin_slab and forfeits concurrent GPU-pinned experts, and GDN/router/shared/PLE stay per token.",
         source: "ad79bed · csrc/avx2_moe.c · src/gguf_model.v"
       },
       {
@@ -369,7 +369,7 @@
         rating: "Blocked",
         verdict: "Blocked: 6a chunking is a measured NO-GO, so there is no working MoE batch path. Only viable if a pinned-expert bucket or A3 GPU batch GEMM changes the balance.",
         mechanism:
-          "The 45-52 tok/s / 39-46 s @ 2k projection is withdrawn. A5 needs both a GPU dense batch (A3) and a CPU MoE batch (A4); A4's 6a driver is 7–10% slower, and the chunk path bypasses GPU-pinned experts. 6a-1's avx2_moe_chunk_gguf remains a correct primitive to reuse.",
+          "The 45-52 tok/s / 39-46 s @ 2k projection is withdrawn. A5 needs both a GPU dense batch (A3) and a CPU MoE batch (A4); A4's 6a driver is reproducibly ~22% slower with pinning ON and within noise with pinning OFF, and it bypasses GPU-pinned experts. 6a-1's avx2_moe_chunk_gguf remains a correct primitive to reuse.",
         source: "ad79bed NO-GO · docs/GGUF_PHASE6.md"
       },
       {
@@ -901,15 +901,15 @@
         id: "A4",
         title: "Chunked MoE Prefill (Phase 6a)",
         subtitle: "Grouped expert batching on a CPU-offloaded MoE",
-        verdict: "Measured NO-GO: chunking is 7–10% slower; 6b is not greenlit.",
+        verdict: "Measured NO-GO: pin-ON chunking is reproducibly ~22% slower; pin-OFF is within noise. 6b is not greenlit.",
         detail:
           "Real IQ3_XXS, 512-token prompt, ctx 4096. Greedy tokens are bit-identical and VRAM is 3,650/3,654/3,658 MiB, so the regression is throughput, not correctness.",
         bullets: [
-          "pin ON: chunk 1 = 10.09 tok/s; chunk 128 = 8.00; chunk 256 = 7.91.",
-          "pin OFF: chunk 1 = 9.58 (re-confirmed 8.81); chunk 256 = 8.94 (re-confirmed 7.94).",
-          "Reason 1: IQ3_S AVX2 decode is already compute-bound at M≈8; grouping does not recover bandwidth.",
-          "Reason 2: the chunk path calls CPU weights directly and forfeits concurrent GPU-pinned experts.",
-          "Reason 3: per-token sync + D2H remain inside the layer-major loop.",
+          "pin ON: 10.09 / 8.00 / 7.91 tok/s at chunk 1 / 128 / 256 — reproducibly worse.",
+          "pin OFF A/B: 8.81 vs 7.94 (−10%), 5.62 vs 6.96 (+24%), 9.58 vs 8.94 (−7%) — sign flips with host load.",
+          "Reason 1: the isolated grouped kernel is only 5.4% faster at B=256; amortization saturates at M≈8.",
+          "Reason 2: the chunk path routes all 8 experts to the CPU pool and bypasses pin_slab, forfeiting concurrent GPU-pinned hits.",
+          "Reason 3: GDN/router/shared/PLE stay per token, so the layer-major loop adds bookkeeping without removing serialization.",
           "Keep avx2_moe_chunk_gguf (bit-identical, 27/27); do not ship the 6a driver."
         ],
         recommendation: "Revisit only if a pinned-expert bucket path or A3 GPU batch GEMM changes the compute/bandwidth balance."
