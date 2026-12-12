@@ -31,7 +31,7 @@ pip install --target build/pydeps tokenizers
 ```sh
 python3 tools/chat.py \
   --tokenizer /home/john/qwen4/tokenizer.json \
-  --core build/full/qwen4_core.q4e \
+  --core /home/john/qwen4/qwen4_core.q4e \
   --prompt "What is the capital of France?" --n 128
 ```
 
@@ -55,7 +55,7 @@ All commands are `bin/qwen4_gp107 <verb> …`.
 ```sh
 GGUF=/home/john/qwen4/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
 ENGRAM=/home/john/qwen4/qwen4_engram.bin
-CORE=build/full/qwen4_core.q4e
+CORE=/home/john/qwen4/qwen4_core.q4e
 ```
 
 Greedy generation (`--gguf-gen <model> <ids> <n> [engram| -] [ctx]`):
@@ -98,7 +98,7 @@ engine purely by which file it is pointed at:
 
 ```sh
 # .q4e
-./bin/qwen4_serve --serve-uds build/full/qwen4_core.q4e build/tokenizer.bin 6 /tmp/engine.sock
+./bin/qwen4_serve --serve-uds /home/john/qwen4/qwen4_core.q4e build/tokenizer.bin 6 /tmp/engine.sock
 # GGUF (Engram from QWEN4_ENGRAM or a sibling qwen4_engram.bin; ctx from QWEN4_CTX)
 QWEN4_CTX=4096 ./bin/qwen4_serve --serve-uds "$GGUF" build/tokenizer.bin 6 /tmp/engine.sock
 ```

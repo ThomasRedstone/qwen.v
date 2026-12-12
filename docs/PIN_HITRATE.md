@@ -25,12 +25,14 @@ saves real time, so the thread-pool barrier is **not** eating the gain.
 
 ## Blocker that invalidated the first `.q4e` run
 
-`hitrate.py` pointed at `build/full/qwen4_core.q4e` (Dec 9 07:19), a **stale
-copy**, not the canonical `/home/john/qwen4/qwen4_core.q4e` (Dec 9 16:23; different
-md5). The stale artifact decodes `TOK 0` (the token `'!'`) at every step for every
-prompt, so all prompts collapsed to the same route and produced an identical,
-meaningless **13.4%**. The harness now uses the canonical artifact and aborts on a
-degenerate (single-token) decode so this cannot silently recur.
+`hitrate.py` pointed at `build/full/qwen4_core.q4e` (Dec 9 07:19), a **sparse
+synthetic zero-weight fixture** (`make synthetic-full`; manifest `"source":
+"synthetic", "sparse": true`), not the canonical
+`/home/john/qwen4/qwen4_core.q4e` (Dec 9 16:23; different md5). The synthetic zeros
+decode `TOK 0` (the token `'!'`) at every step for every prompt, so all prompts
+collapsed to the same route and produced an identical, meaningless **13.4%**. The
+harness now uses the canonical artifact and aborts on a degenerate (single-token)
+decode so this cannot silently recur.
 
 Cross-check: wrapping each corpus in the chat template (`--no-think`) gives the
 same held-out rates (prose 36.1 / code 23.8 / math 33.8), confirming the numbers
