@@ -48,7 +48,7 @@
   ];
 
   const state = {
-    completed: new Set(["T0", "A1"]),
+    completed: new Set(["T0", "A1", "A2"]),
     attempted: new Set(),
     selectedId: "T0",
     hoveredId: null,
@@ -86,21 +86,12 @@
   function prefillFor(taken) {
     const a1 = taken.has("A1");
     const a2 = taken.has("A2");
-    const a5 = taken.has("A5");
-    if (a5) {
-      return {
-        tps: "45-52",
-        ttft: "39-46 s",
-        cached: a2,
-        foot: a2 ? "cached ~9 ms; 39-46 s uncached" : "39-46 s @ 2k"
-      };
-    }
     if (a1) {
       return {
         tps: "13.8",
         ttft: "~148 s",
         cached: a2,
-        foot: a2 ? "cached ~9 ms; 13.8 tok/s (256 tok)" : "measured 256-token prompt; ~148 s @ 2k (proj.)"
+        foot: a2 ? "warm 0.133 s (512 tok); 13.8 tok/s (256 tok) uncached" : "measured 256-token prompt; ~148 s @ 2k (proj.)"
       };
     }
     if (a2) {
@@ -108,7 +99,7 @@
         tps: "13.2",
         ttft: "155 s",
         cached: true,
-        foot: "cached ~9 ms; 155 s uncached"
+        foot: "warm 0.133 s (512 tok); 155 s uncached"
       };
     }
     return { tps: "13.2", ttft: "155 s", cached: false, foot: "155 s @ 2k" };
@@ -159,6 +150,7 @@
     if (state.completed.has(id)) return "taken";
     if (node.kind === "trap") return "trap";
     if (blockersFor(id).length) return "excluded";
+    if (node.inProgress) return "in-progress";
     return node.prereqs.every((p) => state.completed.has(p)) ? "available" : "locked";
   }
 
@@ -167,6 +159,7 @@
     if (st === "taken") return "TAKEN";
     if (st === "trap") return state.attempted.has(node.id) ? "PROBED" : "DEAD END";
     if (st === "excluded") return "CONFLICT";
+    if (st === "in-progress") return "IN PROGRESS";
     if (st === "locked") return "LOCKED";
     if (node.kind === "fork") return "FORK";
     if (node.kind === "endgame") return "ENDGAME";
@@ -571,6 +564,9 @@
       actionAct = "attempt";
     } else if (st === "taken") {
       actionLabel = "REMOVE FROM PATH";
+    } else if (st === "in-progress") {
+      actionLabel = "IN PROGRESS";
+      actionDisabled = true;
     } else if (st === "available") {
       actionLabel = "TAKE NODE";
     } else if (st === "excluded") {
@@ -592,6 +588,8 @@
       status = "Locked · missing " + missing.join(", ") + ". " + unlocksText + ".";
     } else if (st === "excluded") {
       status = "Conflict · mutually exclusive with " + blockers.join(", ") + ". " + unlocksText + ".";
+    } else if (st === "in-progress") {
+      status = "In progress · work is underway; not yet shippable and not selectable as taken.";
     } else if (isTrap) {
       status = "Dead end · probe only; path metrics are unchanged. " + requiresText + ". " + unlocksText + ".";
     } else {
@@ -870,11 +868,12 @@
     const progress = data.progress;
     if (!progress) return;
     $("#progressMeta").textContent =
-      "updated " + progress.updated + " · main " + progress.head + " · gate0 160/160";
+      "updated " + progress.updated + " · main " + progress.head +
+      (progress.gates ? " · " + progress.gates : "");
     $("#progressHeadline").textContent = progress.headline;
     $("#progressSummary").textContent = progress.summary;
 
-    const labels = { done: "DONE", ready: "READY", candidate: "CANDIDATE", blocked: "BLOCKED" };
+    const labels = { done: "DONE", ready: "READY", "in-progress": "IN PROGRESS", candidate: "CANDIDATE", blocked: "BLOCKED" };
     $("#progressMilestones").innerHTML = progress.milestones.map((milestone) =>
       `<article class="rescue-card status-${esc(milestone.status)}">` +
       `<div class="rescue-head">` +
@@ -944,6 +943,9 @@
       `<h3>What this means</h3><ul>` +
       progress.conclusions.map((line) => `<li>${esc(line)}</li>`).join("") +
       `</ul>` +
+      `<h3>Audit notes</h3><ul>` +
+      (progress.audit || []).map((line) => `<li>${esc(line)}</li>`).join("") +
+      `</ul>` +
       `<p class="progress-next">Next: ${esc(progress.next)}</p>`;
   }
 
@@ -974,6 +976,8 @@
       notice = id + " is locked. Requires " + byId[id].prereqs.filter((p) => !state.completed.has(p)).join(", ") + ".";
     } else if (st === "excluded") {
       notice = id + " conflicts with " + blockersFor(id).join(", ") + ".";
+    } else if (st === "in-progress") {
+      notice = id + " is in progress; not yet shippable.";
     } else if (st === "trap") {
       notice = "Dead end selected. Use the inspector action or the trap card to log a probe.";
     } else {
@@ -1006,6 +1010,11 @@
       state.completed.delete(id);
       pruneInvalid();
       notice = id + " removed; dependents were pruned.";
+      render();
+      return;
+    }
+    if (st === "in-progress") {
+      notice = id + " is in progress; not yet shippable.";
       render();
       return;
     }
@@ -1055,7 +1064,7 @@
   }
 
   function resetPath() {
-    state.completed = new Set(["T0", "A1"]);
+    state.completed = new Set(["T0", "A1", "A2"]);
     state.attempted.clear();
     state.selectedId = "T0";
     state.mode = "coding";

@@ -52,6 +52,7 @@ script so the dashboard works from `file://`.
 | `LOCKED` | At least one prerequisite is missing |
 | `TAKEN` | On the current path |
 | `CONFLICT` | Mutually exclusive with a taken node |
+| `IN PROGRESS` | Amber, dashed, unselectable; wired for WIP, currently unused (6a is a NO-GO) |
 | `DEAD END` | Documented trap; inspect it and optionally log a probe |
 | `FORK` | Architectural branch with a tradeoff, not a dead end |
 | `PROBED` | A dead end was explored; it never changes the metrics |
@@ -79,16 +80,17 @@ Preset checks (validated by `validate.mjs`):
 
 | Path | Decode | Effort |
 | --- | ---: | ---: |
-| Baseline + A1 | 75.8 ms / 13.2 tok/s | 0.2 d |
+| Baseline + A1 + A2 | 75.8 ms / 13.2 tok/s | 1.7 d |
 | Quick-Win Polish | 70.6 ms / 14.2 tok/s | 5.2 d |
-| Max Zero-Copy GGUF | 56.8 ms / 17.6 tok/s | 32.2 d |
+| Max Zero-Copy GGUF (decode-only) | 56.8 ms / 17.6 tok/s | 26.2 d |
 | Linear RCO Endgame | 30.5 ms / 32.8 tok/s | 22.7 d |
 
 Prefill/TTFT entries are mostly per-node research figures, not a combined model.
-`A1` is now measured: 12.76→13.80 tok/s on a 256-token prompt, with the lm_head
-skipped on prompt tokens. `A2` is still an audit: the snapshot restore estimate is
-~9 ms. `A5` remains 45-52 tok/s / 39-46 s for a 2k uncached prefill. The HUD's
-host-RSS denominator is the 30 GB DDR4 installed in the host, not a measured cap.
+`A1` is measured: 12.76→13.80 tok/s on a 256-token prompt. `A2` is measured too:
+warm TTFT **0.133 s vs 45.49 s cold** on a 512-token shared prefix, hit=99%, VRAM
+unchanged. `A4`/`A5` chunked prefill are withdrawn: Phase 6a measured 7–10% slower
+than per-token, so there is no uncached-prefill win yet. The HUD's host-RSS
+denominator is the 30 GB DDR4 installed in the host, not a measured cap.
 
 ## MTP workload mode
 
@@ -100,19 +102,22 @@ B=2..4 table is always visible in the dead-end card.
 ## Measurement progress
 
 The 2026-12-12 round added decode-only pin counters to both engines (`06d9fee`),
-centralized the artifact directory in `QWEN4_HOME` (`40392ce`), verified the result
-on `main` (`d65abdb`), and shipped A1 on `main` (`2f54603`). The dashboard's
-**Measurement Progress** panel tracks:
+centralized the artifact directory in `QWEN4_HOME` (`40392ce`), shipped A1
+(`2f54603`), A2 (`7ba35b8`), A2.1 prefix+EINTR (`8a6ed9c`), the Phase 6a-1
+grouped MoE kernel (`20760eb`), and Phase 6a chunked prefill (`ad79bed`, NO-GO)
+on `main`. The dashboard's **Measurement Progress** panel tracks:
 
 - **Done:** hit-rate instrumentation + held-out report; stale-artifact root cause +
 degenerate-stream guard; canonical `CORE_BIN` + determinism; `QWEN4_HOME` config
-layer and config verification; post-merge gates; balanced router-frequency trace
-(`b3dd507`); **A1 prompt-token head skip** (`2f54603`); the two closing regression
-tests already exist in `tools/tests/test_gguf.py` (`91aca46`).
-- **Ready:** A2 prefix-cache implementation; the feasibility audit is complete.
-- **Candidate:** partial-`IQ3_S` pinning for the 14 non-full layers.
+layer and config verification; balanced router-frequency trace (`b3dd507`); **A1**
+(`2f54603`); **A2 prefix cache** (`7ba35b8`); **A2.1 snapshots + EINTR**
+(`8a6ed9c`); **Phase 6a-1 grouped kernel** (`20760eb`); **Phase 6a chunked prefill**
+(`ad79bed`, measured NO-GO); stale `READY` assertion fix (`ad79bed`).
+- **In progress:** none. 6a is a measured dead end; amber `IN PROGRESS` remains
+  wired but unused.
+- **Candidate:** partial-`IQ3_S` pinning for the 14 non-full layers; A3 GPU dp4a GEMM.
 - **Blocked:** the R2/R3 linear RCO build (no BF16 shards, 22 GB free, missing
-kernels).
+  kernels); 6b until A3 or a pinned-expert path changes the balance.
 
 ### A1 shipped (`main 2f54603`)
 
@@ -123,13 +128,42 @@ kernels).
 - Real 256-token prompt: **24/24 tokens bit-identical**, prefill **12.76→13.80 tok/s**,
   `head=7.36 ms/token`. `test_gguf.py` 19/19, `gate0` 160/160.
 
-### A2 feasibility
+### A2/A2.1 shipped
 
-The GGUF snapshot is one contiguous copy per region: GDN recurrent 62.9 MB + GDN
-conv 2.9 MB + PLE conv 0.3 MB + indexer rolling 5 KB = **63.10 MiB/slot**. Two slots
-= **126.2 MiB host**, no new VRAM and no kernel changes. Restore is ~9 ms at ~7 GB/s;
-KV/indexer-K stay in place. Integration is `serve_uds.v` (the real win) and
-`cmd_gguf_serve`; reuse `prefix.Index`/`PrefixPlan`.
+**A2** (`7ba35b8`) reuses `PrefixCache`/`PrefixSnapshot` with dynamic region sizes.
+Real IQ3_XXS UDS smoke on a 512-token shared prefix: restore hit=99%, **warm TTFT
+0.133 s vs 45.49 s cold**, emitted text identical, VRAM unchanged at 3,650 MiB.
+20/20 `test_gguf.py`, gate0 161/161 at that commit.
+
+**A2.1/A3** (`8a6ed9c`) adds token-keyed snapshots with positional QSA KV + indexer K,
+longest-prefix eviction, lcp/diverge logging, structured prefix frames, and EINTR
+retries in `io_uring_enter`/`pread`. Internal errors now keep snapshots and clear only
+the live prefix. Residual tasks: name the interrupting signal, flush prefix/fatal
+lines, choose trace gating, retest `.q4e` vs GGUF. Because KV/indexer-K are now in the
+snapshot, per-slot size grows ~11.6 MiB per 1k cached tokens beyond the 63.10 MiB
+state-only base.
+
+### Phase 6a-1 / 6a
+
+`20760eb` adds `avx2_moe_chunk_gguf`: bucket `(token,rank)` pairs by expert so each
+IQ* gate/up/down block is decoded once. It is bit-identical to looping the per-token
+kernel across all six IQ types plus a mixed triple, and 1T == 6T. CPU suite 27/27.
+
+`ad79bed` wires the layer-major driver (`forward_prefill_chunk`,
+`--gguf-prefill-chunk B`, default `1`) and measures it on real IQ3_XXS
+(512-token prompt, ctx 4096):
+
+| config | chunk 1 | chunk 128 | chunk 256 |
+| --- | ---: | ---: | ---: |
+| pin ON | 10.09 | 8.00 | 7.91 |
+| pin OFF | 9.58 (8.81) | — | 8.94 (7.94) |
+
+Greedy tokens are bit-identical and VRAM is 3,650/3,654/3,658 MiB, so the regression
+is throughput. Chunking is ~7–10% slower because IQ3_S AVX2 is compute-bound at M≈8,
+the chunk path calls CPU weights directly and forfeits concurrent GPU-pinned experts,
+and per-token sync + D2H remain in the layer-major loop. **NO-GO: keep the kernel,
+do not ship the driver; 6b is not greenlit.** The GPU dp4a batch GEMM (tech-tree A3)
+is still pending.
 
 Held-out hit rates (decode-only):
 
@@ -173,6 +207,28 @@ Verification:
   engine boots `READY engram=true layers=40 gdn=30 qsa=10 pin=912` and a real
   end-to-end run is clean.
 
+### Latest audit (`main ad79bed`)
+
+| check | result |
+| --- | --- |
+| `make gate0` | **170 passed** |
+| `test_gguf.py` | **22/22** |
+| `make driver` | SELFTEST PASS; G1.1 libcuda-only |
+| `./build/gpu_parity all` | PARITY PASS |
+| `make determinism` | **bit-identical** on the canonical core |
+| Phase 6a | NO-GO; greedy tokens bit-identical |
+
+Other audit notes:
+
+- Tech-tree A3 (batched GPU dp4a GEMM) is still pending. The `8a6ed9c` commit label
+  “A3” is prefix snapshots/HUD, not this node.
+- 6b is not greenlit. Revisit chunking only if a pinned-expert bucket path or A3 GPU
+  batch GEMM changes the compute/bandwidth balance.
+- A2.1 residuals from `tasks.md`: name the interrupting signal, flush prefix/fatal
+  lines, choose trace gating, retest `.q4e` vs GGUF.
+- `docs/GGUF_PHASE6.md` now records the NO-GO; `tasks.md`’s header still says nothing
+  is implemented.
+
 ### Earlier post-merge gates (`main d65abdb`)
 
 | gate | result |
@@ -183,11 +239,17 @@ Verification:
 | `make determinism` | **G5.2 PASS (bit-identical)** on canonical core via `.env` |
 
 The conftest `src/` subdirectory fix was already in `115603a`, an ancestor of
-`40392ce`. The earlier merge was `main d65abdb`; A1 then landed on `main` as
-`2f54603`. `feature/gguf-iq3-xxs` tip is `f2ee9dd` (techtree) above `40392ce`. To
-merge without techtree, stop at `40392ce`.
+`40392ce`. The earlier merge was `main d65abdb`; A1 landed as `2f54603`, A2 as
+`7ba35b8`, A2.1/A3 as `8a6ed9c` (current `main`). `feature/gguf-iq3-xxs` tip is
+`f2ee9dd` (techtree) above `40392ce`. To merge without techtree, stop at `40392ce`.
 
 ## Dead ends
+
+`A4` (expert-grouped chunked MoE prefill, Phase 6a) is a measured NO-GO on real
+IQ3_XXS: chunk 128/256 is 7–10% slower than per-token (pin ON 10.09→8.00/7.91 tok/s;
+pin OFF 9.58→8.94). The grouped kernel is bit-identical, but IQ3_S is compute-bound
+at M≈8, the chunk path forfeits GPU-pinned-expert overlap, and per-token sync/D2H
+remain in the loop. `A5` is blocked as a result.
 
 `A6` (native MTP via `blk.40.nextn`) is a trap on this host because verification
 re-reads experts from CPU memory: B=2 touches 14.2 experts/layer (1.78x weight bytes),
@@ -247,7 +309,7 @@ expected ms/tok/s/dev-days matches the additive model.
 
 ## Provenance and caveats
 
-Snapshot: `main` at `2f54603`, 2026-12-12. The measurement round is documented in
+Snapshot: `main` at `ad79bed`, 2026-12-12. The measurement round is documented in
 `docs/PIN_HITRATE.md`; this dashboard only documents it.
 
 The T0 baseline is measured: 75.8 ms/token (13.2 tok/s), 155 s for a 2k prefill,

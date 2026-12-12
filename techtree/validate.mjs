@@ -217,7 +217,7 @@ if (!data.progress) {
     fail(`progress head ${data.progress.head} does not match meta head ${data.meta.head}`);
   }
 
-  const pStatuses = new Set(["done", "ready", "candidate", "blocked"]);
+  const pStatuses = new Set(["done", "ready", "in-progress", "candidate", "blocked"]);
   const pIds = new Set();
   for (const milestone of data.progress.milestones || []) {
     if (pIds.has(milestone.id)) fail(`duplicate progress id: ${milestone.id}`);
@@ -244,6 +244,12 @@ if (!data.progress) {
   if (!Array.isArray(m.marginal) || m.marginal.length < 2) fail("progress marginal measurements missing");
   if (!Array.isArray(data.progress.conclusions) || !data.progress.conclusions.length) {
     fail("progress conclusions missing");
+  }
+  if (!Array.isArray(data.progress.audit) || !data.progress.audit.length) {
+    fail("progress audit notes missing");
+  }
+  if (typeof data.progress.gates !== "string" || !data.progress.gates.length) {
+    fail("progress gate status missing");
   }
 }
 

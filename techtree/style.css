@@ -433,6 +433,12 @@ h1 span { color: var(--dim); letter-spacing: 0.08em; }
   stroke-dasharray: 3 3;
   fill-opacity: 0.55;
 }
+.tech-node.state-in-progress .node-box {
+  fill: var(--fork-bg);
+  stroke: var(--fork);
+  stroke-width: 1.6;
+  stroke-dasharray: 5 3;
+}
 .tech-node.is-probed .node-box {
   stroke: var(--trap);
   stroke-dasharray: 2 2;
@@ -462,6 +468,8 @@ h1 span { color: var(--dim); letter-spacing: 0.08em; }
 .tech-node.state-locked .node-rating { fill: var(--dim); }
 .tech-node.state-trap .node-id,
 .tech-node.state-trap .node-rating { fill: var(--trap); }
+.tech-node.state-in-progress .node-id,
+.tech-node.state-in-progress .node-rating { fill: var(--fork); }
 .tech-node.is-probed .node-rating { fill: var(--trap); }
 
 .inspector {
@@ -765,6 +773,10 @@ td:first-child, th:first-child { text-align: left; }
   border-color: #5c2a2a;
   background: var(--trap-bg);
 }
+.rescue-card.status-in-progress {
+  border-color: #5c4a1f;
+  background: var(--fork-bg);
+}
 .rescue-card.status-out {
   opacity: 0.62;
 }
@@ -802,6 +814,7 @@ td:first-child, th:first-child { text-align: left; }
 .status-done .rescue-status { color: var(--good); }
 .status-ready .rescue-status { color: var(--taken); }
 .status-blocked .rescue-status { color: var(--trap); }
+.status-in-progress .rescue-status { color: var(--fork); }
 .status-out .rescue-status { color: var(--faint); }
 .rescue-card p {
   margin: 0 0 5px;
