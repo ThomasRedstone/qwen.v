@@ -48,7 +48,7 @@
   ];
 
   const state = {
-    completed: new Set(["T0"]),
+    completed: new Set(["T0", "A1"]),
     attempted: new Set(),
     selectedId: "T0",
     hoveredId: null,
@@ -92,15 +92,15 @@
         tps: "45-52",
         ttft: "39-46 s",
         cached: a2,
-        foot: a2 ? "cached ~0.1 s; 39-46 s uncached" : "39-46 s @ 2k"
+        foot: a2 ? "cached ~9 ms; 39-46 s uncached" : "39-46 s @ 2k"
       };
     }
     if (a1) {
       return {
-        tps: "14.6",
-        ttft: "140 s",
+        tps: "13.8",
+        ttft: "~148 s",
         cached: a2,
-        foot: a2 ? "cached ~0.1 s; 140 s uncached" : "140 s @ 2k"
+        foot: a2 ? "cached ~9 ms; 13.8 tok/s (256 tok)" : "measured 256-token prompt; ~148 s @ 2k (proj.)"
       };
     }
     if (a2) {
@@ -108,7 +108,7 @@
         tps: "13.2",
         ttft: "155 s",
         cached: true,
-        foot: "cached ~0.1 s; 155 s uncached"
+        foot: "cached ~9 ms; 155 s uncached"
       };
     }
     return { tps: "13.2", ttft: "155 s", cached: false, foot: "155 s @ 2k" };
@@ -870,7 +870,7 @@
     const progress = data.progress;
     if (!progress) return;
     $("#progressMeta").textContent =
-      "updated " + progress.updated + " · " + progress.head + " · gate0 160/160 on 06d9fee";
+      "updated " + progress.updated + " · main " + progress.head + " · gate0 160/160";
     $("#progressHeadline").textContent = progress.headline;
     $("#progressSummary").textContent = progress.summary;
 
@@ -900,10 +900,11 @@
     const ggufRows = progress.measurements.gguf.map((row) =>
       `<tr>` +
       `<td>${esc(row.ctx)}</td>` +
+      `<td class="${row.order === "balanced" ? "alpha-good" : ""}">${esc(row.order)}</td>` +
       `<td>${row.proseHit.toFixed(1)} / ${row.proseCov.toFixed(1)}%</td>` +
       `<td>${row.codeHit.toFixed(1)} / ${row.codeCov.toFixed(1)}%</td>` +
       `<td>${row.mathHit.toFixed(1)} / ${row.mathCov.toFixed(1)}%</td>` +
-      `<td>${row.traceHit.toFixed(1)} / ${row.traceCov.toFixed(1)}%</td>` +
+      `<td>${row.meanCov.toFixed(1)}%</td>` +
       `</tr>`
     ).join("");
     const marginalRows = progress.measurements.marginal.map((row) =>
@@ -926,9 +927,9 @@
       `</div>` +
       `<div>` +
       `<h3>GGUF IQ3_XXS (17 pinnable layers)</h3>` +
-      `<p class="swap-note">hit% / coverage%: hit is over pinnable calls; coverage is over all 40 layers.</p>` +
+      `<p class="swap-note">hit% / coverage%; balanced rows are the b3dd507 trace. Mean coverage is over all 40 layers.</p>` +
       `<div class="table-wrap"><table>` +
-      `<thead><tr><th>ctx</th><th>prose</th><th>code</th><th>math</th><th>trace</th></tr></thead>` +
+      `<thead><tr><th>ctx</th><th>order</th><th>prose</th><th>code</th><th>math</th><th>mean cov</th></tr></thead>` +
       `<tbody>${ggufRows}</tbody></table></div>` +
       `</div>` +
       `<div class="progress-marginal">` +
@@ -936,6 +937,7 @@
       `<div class="table-wrap"><table>` +
       `<thead><tr><th>engine</th><th>pin ms</th><th>nopin ms</th><th>saved ms</th><th>hit</th><th>per 10%</th></tr></thead>` +
       `<tbody>${marginalRows}</tbody></table></div>` +
+      `<p class="swap-note">GGUF marginal row is the old-trace A/B; a balanced-trace A/B remains optional.</p>` +
       `</div>`;
 
     $("#progressConclusion").innerHTML =
@@ -1053,7 +1055,7 @@
   }
 
   function resetPath() {
-    state.completed = new Set(["T0"]);
+    state.completed = new Set(["T0", "A1"]);
     state.attempted.clear();
     state.selectedId = "T0";
     state.mode = "coding";

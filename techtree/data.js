@@ -14,14 +14,14 @@
       title: "Qwen4-35B-A3B // GP107 Research Tech Tree",
       subtitle: "4 GB GTX 1050 Ti + i7-8750H · GGUF IQ3_XXS path",
       snapshot: "2026-12-12",
-      branch: "feature/gguf-iq3-xxs",
-      head: "40392ce",
+      branch: "main",
+      head: "2f54603",
       model: "Qwen4-35B-A3B IQ3_XXS (GGUF, GSQ RCO)",
       baseline: {
         decodeMs: 75.8,
         decodeTps: 13.2,
-        prefillTps: 13.2,
-        ttft2kS: 155,
+        prefillTps: 13.8,
+        ttft2kS: "~148",
         vramMiB: 3650,
         rssGiB: 2.7,
         ppl: 2.276
@@ -55,11 +55,11 @@
 
     progress: {
       updated: "2026-12-12",
-      head: "40392ce",
+      head: "2f54603",
       headline:
-        "Measurement round complete: the Phase 5b-2 gap is structural coverage, not hit-rate decay.",
+        "A1 shipped; A2 is feasible; the Phase 5b-2 gap is structural coverage, not hit-rate decay.",
       summary:
-        "Decode-only pin counters now exist on both engines. Held-out routing survives nearly as well on GGUF as on .q4e; the gap is that GGUF can pin only 17/40 layers, so its VRAM hits cover ~14% of all routed calls. Keep both engines. The artifact directory is now centralized in QWEN4_HOME (40392ce), with the local .env gitignored.",
+        "A1 is committed (2f54603): prompt-token head skip is bit-identical and lifts measured prefill from 12.76 to 13.80 tok/s. The A2 feasibility audit is complete: 63.10 MiB/slot, 126.2 MiB host, ~9 ms restore, no VRAM or kernel changes. The balanced trace (b3dd507) lifts mean GGUF coverage 14.2→23.0% at 4k and 11.3→19.2% at 32k; keep both engines. main 2f54603 carries the A1 commit.",
       milestones: [
         {
           id: "P1",
@@ -79,19 +79,19 @@
         },
         {
           id: "P3",
-          title: "Canonical CORE_BIN default",
+          title: "Canonical CORE_BIN default + determinism",
           status: "done",
-          evidence: "40392ce · Makefile",
+          evidence: "40392ce · main d65abdb",
           detail:
-            "CORE_BIN now uses $(QWEN4_HOME); make -n determinism expands to $QWEN4_HOME/qwen4_core.q4e. The bit-identical determinism rerun on non-degenerate tokens remains a separate gate."
+            "CORE_BIN uses $(QWEN4_HOME); make -n determinism expands to $QWEN4_HOME/qwen4_core.q4e. The canonical determinism gate is now bit-identical (G5.2 PASS) on main d65abdb."
         },
         {
           id: "P4",
           title: "Balanced router-frequency trace",
-          status: "ready",
-          evidence: "tools/data/iq3_router_freq.txt is code-skewed",
+          status: "done",
+          evidence: "b3dd507 · tools/data/iq3_router_freq.txt",
           detail:
-            "GGUF code hit 58.0% vs prose 13.7% at 4k. Re-run --gguf-trace-router on a fresh 1:1:1 prose/code/math corpus (~1,500 tokens) and commit the balanced table. Target: prose rises without crashing code."
+            "Re-traced on a fresh 1:1:1 prose/code/math corpus (1,500 tokens, 3,899 entries, 204,000 selections). Held-out mean coverage rose 14.2→23.0% at 4k and 11.3→19.2% at 32k. At 4k prose hit 13.7→36.4%, math 28.9→69.7%, code 58.0→56.2%."
         },
         {
           id: "P5",
@@ -124,6 +124,46 @@
           evidence: "40392ce · .env.example · tools/qwen4_home.py",
           detail:
             "Single artifact-directory variable. Local .env is gitignored; the resolver falls back to ~/qwen4; Makefile, chat.py, bench_router_skew.py, export_tokenizer.py, and docs now use QWEN4_HOME. No tracked absolute home-path literals remain; 12 gitignored build/eval + build/ref harness scripts still carry literals."
+        },
+        {
+          id: "P9",
+          title: "Config verification + Engram default",
+          status: "done",
+          evidence: "40392ce · chat.py --gguf",
+          detail:
+            ".env and .env.example are unquoted; make -n determinism expands cleanly and qwen4_home.py returns the canonical core. chat.py --gguf without --engram resolves the sibling qwen4_engram.bin; the engine boots READY engram=true layers=40 gdn=30 qsa=10 pin=912 and a real end-to-end run is clean."
+        },
+        {
+          id: "P10",
+          title: "Post-merge gates on main",
+          status: "done",
+          evidence: "main d65abdb",
+          detail:
+            "make driver SELFTEST PASS / G1.1 libcuda-only; gpu_parity all PARITY PASS; gate0 160/160; determinism G5.2 bit-identical on the canonical core via .env. The conftest src-subdir fix was already in 115603a, an ancestor of 40392ce."
+        },
+        {
+          id: "P11",
+          title: "Branch / main merge state",
+          status: "done",
+          evidence: "f2ee9dd · main d65abdb",
+          detail:
+            "feature/gguf-iq3-xxs tip is f2ee9dd (techtree) above 40392ce; main included it at d65abdb. A1 then landed on main as 2f54603. To merge without techtree, stop at 40392ce."
+        },
+        {
+          id: "P12",
+          title: "A1 skip lm_head on prompt tokens",
+          status: "done",
+          evidence: "2f54603 · src/gguf_model.v · src/serve_uds.v",
+          detail:
+            "forward_token(tok, temp, need_logits=false) advances KV/GDN/PLE but skips gguf_hc_final + gguf_head. Wired into --gguf-gen, --gguf-profile, --gguf-serve, and the UDS GGUF arm; logits/NLL/router-trace keep it on. Real 256-token prompt: 24/24 tokens bit-identical, prefill 12.76→13.80 tok/s, head=7.36 ms/token. test_gguf 19/19, gate0 160/160."
+        },
+        {
+          id: "P13",
+          title: "A2 prefix cache feasibility audit",
+          status: "ready",
+          evidence: "read-only audit · src/prefix_cache.v",
+          detail:
+            "GGUF snapshot = 63.10 MiB/slot: GDN 62.9 MB + conv 2.9 MB + PLE 0.3 MB + indexer rolling 5 KB. Two slots = 126.2 MiB host; no VRAM or kernel changes. Restore ~9 ms at ~7 GB/s; KV/indexer-K stay in place. Integration: serve_uds.v (the real win) and cmd_gguf_serve; reuse prefix.Index/Plan."
         }
       ],
       measurements: {
@@ -132,22 +172,25 @@
           { ctx: "32768", prose: 38.1, code: 21.9, math: 31.5, trace: 41.0 }
         ],
         gguf: [
-          { ctx: "4096", proseHit: 13.7, proseCov: 5.8, codeHit: 58.0, codeCov: 24.6, mathHit: 28.9, mathCov: 12.3, traceHit: 43.2, traceCov: 18.4 },
-          { ctx: "32768", proseHit: 10.3, proseCov: 4.4, codeHit: 48.6, codeCov: 20.6, mathHit: 20.9, mathCov: 8.9, traceHit: 32.9, traceCov: 14.0 }
+          { ctx: "4096", order: "old", proseHit: 13.7, proseCov: 5.8, codeHit: 58.0, codeCov: 24.6, mathHit: 28.9, mathCov: 12.3, meanCov: 14.2 },
+          { ctx: "4096", order: "balanced", proseHit: 36.4, proseCov: 15.5, codeHit: 56.2, codeCov: 23.9, mathHit: 69.7, mathCov: 29.6, meanCov: 23.0 },
+          { ctx: "32768", order: "old", proseHit: 10.3, proseCov: 4.4, codeHit: 48.6, codeCov: 20.6, mathHit: 20.9, mathCov: 8.9, meanCov: 11.3 },
+          { ctx: "32768", order: "balanced", proseHit: 29.8, proseCov: 12.7, codeHit: 47.8, codeCov: 20.3, mathHit: 58.0, mathCov: 24.6, meanCov: 19.2 }
         ],
         marginal: [
           { engine: ".q4e", pin: 17.03, nopin: 25.71, saved: 8.68, hit: "38.9%", per10: "2.23 ms / 10% hit" },
-          { engine: "GGUF", pin: 52.08, nopin: 101.99, saved: 49.91, hit: "13.7% (5.8% cov)", per10: "36.4 / 10% pinnable ≈ 86 / 10% coverage" }
+          { engine: "GGUF", pin: 52.08, nopin: 101.99, saved: 49.91, hit: "13.7% old (5.8% cov)", per10: "36.4 / 10% pinnable ≈ 86 / 10% old coverage" }
         ]
       },
       conclusions: [
         "Hit-rate decay is real but small and roughly equal (.q4e -26%, GGUF -22%); it is not the Phase 5b-2 gap.",
-        "Coverage is the dominant term: .q4e pins all 40 layers (~31% of routed calls); GGUF pins 17 full-IQ3_S layers (~14% coverage).",
-        "Per-byte CPU cost compounds it: GGUF IQ3_S AVX2 decode is slower than .q4e Q3_K, so every miss costs more.",
+        "Coverage is the dominant term: .q4e pins all 40 layers (~31% of routed calls); GGUF pins 17 full-IQ3_S layers, and the balanced trace lifts mean coverage 14.2→23.0% at 4k and 11.3→19.2% at 32k.",
+        "The balanced trace fixed the code skew: at 4k prose hit 13.7→36.4%, math 28.9→69.7%, code 58.0→56.2%.",
+        "Per-byte CPU cost compounds the remaining gap: GGUF IQ3_S AVX2 decode is slower than .q4e Q3_K, so every miss costs more.",
         "The thread-pool barrier is not eating the gain: a hit still saves ~2.2 ms per 10% on .q4e.",
         "Keep both engines: .q4e is the fast path; GGUF is the quality/RSS path."
       ],
-      next: "P4 balanced trace first, then P5 partial-IQ3_S pinning. P6 stays blocked."
+      next: "A2 prefix cache implementation; P5 partial-IQ3_S pinning. P6 remains blocked."
     },
 
     nodes: [
@@ -170,7 +213,7 @@
         rating: "UNLOCKED",
         verdict: "Stable measured baseline; 06d9fee instrumentation and 160/160 gate0.",
         mechanism:
-          "GGUF IQ3_XXS with 912 pinned IQ3_S experts across 17 layers. Decode is 33.8 ms GPU + 42.0 ms CPU; 3,650 MiB VRAM; 2.7 GiB anon RSS; PPL 2.276. Verified 2026-12-12: 06d9fee hit-rate instrumentation; held-out hit 33.5% inside the 17 pinnable layers, but only ~14.3% coverage of all routed calls. Canonical CORE_BIN and balanced trace remain wrap-up items.",
+          "GGUF IQ3_XXS with 912 pinned IQ3_S experts across 17 layers. Decode is 33.8 ms GPU + 42.0 ms CPU; 3,650 MiB VRAM; 2.7 GiB anon RSS; PPL 2.276. Verified 2026-12-12: 06d9fee instrumentation; balanced trace b3dd507 lifts GGUF mean coverage 14.2→23.0% at 4k and 11.3→19.2% at 32k inside the 17 full-IQ3_S layers.",
         source: "06d9fee · ddbfe96 / 88eb997"
       },
 
@@ -183,18 +226,18 @@
         kind: "normal",
         prereqs: ["T0"],
         decodeDelta: 0,
-        impactShort: "prefill +1.4 tok/s",
-        prefill: "14.6 tok/s · 140 s @ 2k",
-        ttft: "140 s",
+        impactShort: "done · +8% prefill",
+        prefill: "12.76→13.80 tok/s (256 tok)",
+        ttft: "~148 s @ 2k (proj.)",
         vramMiB: 0,
         rssGiB: 0,
         pplDelta: 0,
         effort: 0.2,
         rating: "S-Tier",
-        verdict: "One-line boolean; highest effort-to-value ratio in the tree.",
+        verdict: "Implemented in 2f54603; measured +8.1% prefill with bit-identical tokens.",
         mechanism:
-          "Skip the 7.4 ms Q6_K lm_head on prompt tokens 0..P-2. Only the final prompt position needs logits before decode starts.",
-        source: "1-line boolean; research note"
+          "forward_token(tok, temp, need_logits=false) advances KV/GDN/PLE but skips gguf_hc_final + gguf_head. Wired into --gguf-gen, --gguf-profile, --gguf-serve, and the UDS GGUF arm; logits/NLL/router-trace keep it on. 256-token prompt: 12.76→13.80 tok/s; head=7.36 ms/token.",
+        source: "2f54603 · src/gguf_model.v · src/serve_uds.v"
       },
       {
         id: "A2",
@@ -205,18 +248,18 @@
         kind: "normal",
         prereqs: ["T0"],
         decodeDelta: 0,
-        impactShort: "TTFT ~0.1 s",
-        prefill: "~0.1 s TTFT on cached prefix",
-        ttft: "~0.1 s (cached)",
+        impactShort: "~9 ms restore",
+        prefill: "~9 ms cached-prefix restore",
+        ttft: "~9 ms (cached)",
         vramMiB: 0,
         rssGiB: 0.2,
         pplDelta: 0,
         effort: 1.5,
         rating: "S-Tier",
-        verdict: "Turns repeated system prompts and multi-turn history into an instant restore.",
+        verdict: "Feasibility audit done; implementation not started. One new struct + four small methods, no kernels or VRAM.",
         mechanism:
-          "Wire GDN + QSA + PLE state snapshots into the existing src/prefix_cache.v. A 1k-token cached prefix restores in ~0.05 s instead of replaying ~76 s of prefill.",
-        source: "src/prefix_cache.v (exists); GGUF wiring pending"
+          "GGUF snapshot = GDN recurrent 62.9 MB + GDN conv 2.9 MB + PLE conv 0.3 MB + indexer rolling 5 KB = 63.10 MiB/slot; two slots = 126.2 MiB host. Restore ~9 ms at ~7 GB/s; KV/indexer-K stay in place. Integration: serve_uds.v (the real win) and cmd_gguf_serve; reuse prefix.Index/Plan.",
+        source: "A2 feasibility audit · src/prefix_cache.v"
       },
       {
         id: "A3",
@@ -437,10 +480,10 @@
         pplDelta: 0,
         effort: 4,
         rating: "B-Tier*",
-        verdict: "Mechanism measured; delta still projected. The gap is structural coverage, not hit-rate decay.",
+        verdict: "Balanced trace captured; adaptive LRU still unimplemented. Remaining gap is 17/40 coverage plus slower IQ3_S misses.",
         mechanism:
-          "Held-out measurement (06d9fee): .q4e 30.8% mean hit across all 40 layers (~31% coverage); GGUF 33.5% in the 17 pinnable IQ3_S layers but only ~14.3% total coverage. The static trace is code-skewed: GGUF code 58.0% vs prose 13.7% at 4k. Adaptive LRU remains the design; rebalancing the static trace is the cheaper first step.",
-        source: "docs/PIN_HITRATE.md · 06d9fee"
+          "Held-out measurement (06d9fee) + balanced trace (b3dd507): .q4e 30.8% mean hit across all 40 layers (~31% coverage); GGUF mean coverage rose 14.2→23.0% at 4k and 11.3→19.2% at 32k. At 4k, prose hit 13.7→36.4%, math 28.9→69.7%, code 58.0→56.2%. The remaining gap is 17/40 full-IQ3_S coverage plus slower IQ3_S misses.",
+        source: "docs/PIN_HITRATE.md · b3dd507"
       },
       {
         id: "C3",
@@ -518,9 +561,9 @@
       {
         id: "baseline",
         name: "Current Baseline",
-        nodes: ["T0"],
-        expected: { ms: 75.8, tps: 13.2, days: 0 },
-        summary: "Stable shipped branch; no optimization nodes taken."
+        nodes: ["T0", "A1"],
+        expected: { ms: 75.8, tps: 13.2, days: 0.2 },
+        summary: "A1 shipped: decode unchanged, measured prefill +8%; A2 is audited but not implemented."
       },
       {
         id: "quick",

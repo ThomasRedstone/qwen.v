@@ -216,6 +216,7 @@ if (!data.progress) {
   if (data.progress.head !== data.meta.head) {
     fail(`progress head ${data.progress.head} does not match meta head ${data.meta.head}`);
   }
+
   const pStatuses = new Set(["done", "ready", "candidate", "blocked"]);
   const pIds = new Set();
   for (const milestone of data.progress.milestones || []) {
@@ -228,7 +229,18 @@ if (!data.progress) {
   if ((data.progress.milestones || []).length < 5) fail("expected at least five progress milestones");
   const m = data.progress.measurements || {};
   if (!Array.isArray(m.q4e) || m.q4e.length < 2) fail("progress q4e measurements missing");
-  if (!Array.isArray(m.gguf) || m.gguf.length < 2) fail("progress gguf measurements missing");
+  if (!Array.isArray(m.gguf) || m.gguf.length < 4) {
+    fail("progress gguf measurements missing old/balanced rows");
+  } else {
+    for (const row of m.gguf) {
+      if (row.order !== "old" && row.order !== "balanced") {
+        fail(`progress gguf row has unknown order: ${row.order}`);
+      }
+      for (const key of ["proseHit", "proseCov", "codeHit", "codeCov", "mathHit", "mathCov", "meanCov"]) {
+        if (!Number.isFinite(row[key])) fail(`progress gguf ${row.ctx}/${row.order}: ${key} must be numeric`);
+      }
+    }
+  }
   if (!Array.isArray(m.marginal) || m.marginal.length < 2) fail("progress marginal measurements missing");
   if (!Array.isArray(data.progress.conclusions) || !data.progress.conclusions.length) {
     fail("progress conclusions missing");

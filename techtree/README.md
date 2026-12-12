@@ -79,15 +79,16 @@ Preset checks (validated by `validate.mjs`):
 
 | Path | Decode | Effort |
 | --- | ---: | ---: |
-| Baseline `T0` | 75.8 ms / 13.2 tok/s | 0.0 d |
+| Baseline + A1 | 75.8 ms / 13.2 tok/s | 0.2 d |
 | Quick-Win Polish | 70.6 ms / 14.2 tok/s | 5.2 d |
 | Max Zero-Copy GGUF | 56.8 ms / 17.6 tok/s | 32.2 d |
 | Linear RCO Endgame | 30.5 ms / 32.8 tok/s | 22.7 d |
 
-Prefill/TTFT entries are per-node research figures, not a combined model. `A2` reports
-a cached-prefix TTFT of about 0.1 s; `A5` reports 45-52 tok/s / 39-46 s for a 2k
-uncached prefill. The HUD's host-RSS denominator is the 30 GB DDR4 installed in the
-host, not a measured cap.
+Prefill/TTFT entries are mostly per-node research figures, not a combined model.
+`A1` is now measured: 12.76→13.80 tok/s on a 256-token prompt, with the lm_head
+skipped on prompt tokens. `A2` is still an audit: the snapshot restore estimate is
+~9 ms. `A5` remains 45-52 tok/s / 39-46 s for a 2k uncached prefill. The HUD's
+host-RSS denominator is the 30 GB DDR4 installed in the host, not a measured cap.
 
 ## MTP workload mode
 
@@ -98,17 +99,37 @@ B=2..4 table is always visible in the dead-end card.
 
 ## Measurement progress
 
-The 2026-12-12 round added decode-only pin counters to both engines (`06d9fee`) and
-centralized the artifact directory in `QWEN4_HOME` (`40392ce`). The dashboard's
+The 2026-12-12 round added decode-only pin counters to both engines (`06d9fee`),
+centralized the artifact directory in `QWEN4_HOME` (`40392ce`), verified the result
+on `main` (`d65abdb`), and shipped A1 on `main` (`2f54603`). The dashboard's
 **Measurement Progress** panel tracks:
 
 - **Done:** hit-rate instrumentation + held-out report; stale-artifact root cause +
-degenerate-stream guard; canonical `CORE_BIN`; `QWEN4_HOME` config layer; the two
-closing regression tests already exist in `tools/tests/test_gguf.py` (`91aca46`).
-- **Ready:** balanced router-frequency trace.
+degenerate-stream guard; canonical `CORE_BIN` + determinism; `QWEN4_HOME` config
+layer and config verification; post-merge gates; balanced router-frequency trace
+(`b3dd507`); **A1 prompt-token head skip** (`2f54603`); the two closing regression
+tests already exist in `tools/tests/test_gguf.py` (`91aca46`).
+- **Ready:** A2 prefix-cache implementation; the feasibility audit is complete.
 - **Candidate:** partial-`IQ3_S` pinning for the 14 non-full layers.
 - **Blocked:** the R2/R3 linear RCO build (no BF16 shards, 22 GB free, missing
 kernels).
+
+### A1 shipped (`main 2f54603`)
+
+- `forward_token(tok, temp, need_logits=false)` advances KV/GDN/PLE but skips
+  `gguf_hc_final` + `gguf_head`.
+- Wired into `--gguf-gen`, `--gguf-profile`, `--gguf-serve`, and the UDS GGUF arm;
+  logits/NLL/router-trace keep logits on.
+- Real 256-token prompt: **24/24 tokens bit-identical**, prefill **12.76→13.80 tok/s**,
+  `head=7.36 ms/token`. `test_gguf.py` 19/19, `gate0` 160/160.
+
+### A2 feasibility
+
+The GGUF snapshot is one contiguous copy per region: GDN recurrent 62.9 MB + GDN
+conv 2.9 MB + PLE conv 0.3 MB + indexer rolling 5 KB = **63.10 MiB/slot**. Two slots
+= **126.2 MiB host**, no new VRAM and no kernel changes. Restore is ~9 ms at ~7 GB/s;
+KV/indexer-K stay in place. Integration is `serve_uds.v` (the real win) and
+`cmd_gguf_serve`; reuse `prefix.Index`/`PrefixPlan`.
 
 Held-out hit rates (decode-only):
 
@@ -116,12 +137,21 @@ Held-out hit rates (decode-only):
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `.q4e` (all 40 layers) | 4096 | 38.9% | 22.1% | 31.3% | 41.6% |
 | `.q4e` | 32768 | 38.1% | 21.9% | 31.5% | 41.0% |
-| GGUF hit / coverage | 4096 | 13.7 / 5.8% | 58.0 / 24.6% | 28.9 / 12.3% | 43.2 / 18.4% |
-| GGUF hit / coverage | 32768 | 10.3 / 4.4% | 48.6 / 20.6% | 20.9 / 8.9% | 32.9 / 14.0% |
 
-The gap is **structural coverage**, not hit-rate decay: `.q4e` pins all 40 layers
-(~31% of routed calls), while GGUF pins 17 full-`IQ3_S` layers (~14% coverage).
-A hit still saves real time (`.q4e` ≈ 2.23 ms per 10% hit). Keep both engines.
+GGUF hit / coverage, old vs balanced `b3dd507` trace:
+
+| ctx | order | prose | code | math | mean cov |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 4096 | old | 13.7 / 5.8% | 58.0 / 24.6% | 28.9 / 12.3% | 14.2% |
+| 4096 | **balanced** | **36.4 / 15.5%** | 56.2 / 23.9% | **69.7 / 29.6%** | **23.0%** |
+| 32768 | old | 10.3 / 4.4% | 48.6 / 20.6% | 20.9 / 8.9% | 11.3% |
+| 32768 | **balanced** | **29.8 / 12.7%** | 47.8 / 20.3% | **58.0 / 24.6%** | **19.2%** |
+
+The balanced trace narrows the **structural coverage** gap without crashing code:
+GGUF mean coverage is 14.2→23.0% at 4k and 11.3→19.2% at 32k, while code stays
+~56% at 4k. `.q4e` still pins all 40 layers (~31% of routed calls), and GGUF's
+`IQ3_S` misses cost more per byte. A hit still saves real time (`.q4e` ≈ 2.23 ms
+per 10% hit). Keep both engines.
 
 The `*` on `C2` (`B-Tier*`, `-3.5 ms*`) marks the measured mechanism; its per-token
 delta remains a projection. `T0` is marked with the `06d9fee` verification note.
@@ -134,6 +164,28 @@ gitignored; `.env.example` documents it. `tools/qwen4_home.py` resolves
 `bench_router_skew.py`, `export_tokenizer.py`, and docs use it. No tracked absolute
 home-path literals remain; 12 local, gitignored `build/eval` + `build/ref`
 measurement scripts still carry literals.
+
+Verification:
+
+- `.env` and `.env.example` are unquoted; `make -n determinism` expands cleanly and
+  `qwen4_home.py` returns the canonical core.
+- `chat.py --gguf` without `--engram` resolves the sibling `qwen4_engram.bin`; the
+  engine boots `READY engram=true layers=40 gdn=30 qsa=10 pin=912` and a real
+  end-to-end run is clean.
+
+### Earlier post-merge gates (`main d65abdb`)
+
+| gate | result |
+| --- | --- |
+| `make driver` | SELFTEST PASS; G1.1 libcuda-only |
+| `./build/gpu_parity all` | PARITY PASS |
+| `make gate0` | **160 passed** |
+| `make determinism` | **G5.2 PASS (bit-identical)** on canonical core via `.env` |
+
+The conftest `src/` subdirectory fix was already in `115603a`, an ancestor of
+`40392ce`. The earlier merge was `main d65abdb`; A1 then landed on `main` as
+`2f54603`. `feature/gguf-iq3-xxs` tip is `f2ee9dd` (techtree) above `40392ce`. To
+merge without techtree, stop at `40392ce`.
 
 ## Dead ends
 
@@ -195,8 +247,8 @@ expected ms/tok/s/dev-days matches the additive model.
 
 ## Provenance and caveats
 
-Snapshot: `feature/gguf-iq3-xxs` at `40392ce`, 2026-12-12. The measurement round is
-documented in `docs/PIN_HITRATE.md`; this dashboard only documents it.
+Snapshot: `main` at `2f54603`, 2026-12-12. The measurement round is documented in
+`docs/PIN_HITRATE.md`; this dashboard only documents it.
 
 The T0 baseline is measured: 75.8 ms/token (13.2 tok/s), 155 s for a 2k prefill,
 3,650 MiB VRAM, 2.7 GiB anon RSS, and 2.276 teacher-forced PPL on the real IQ3_XXS
