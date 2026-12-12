@@ -1,7 +1,7 @@
 # Phase 7 — `B=1` decode latency audit
 
-Status: **7a landed and gated** (small-`n_out` Q8_0 wide GEMV, §5). 7b (HC glue
-fusion) next; C (`moe_cpu`) held until the host is quiet.
+Status: **7a and 7b landed and gated** (small-`n_out` Q8_0 wide GEMV, §5; HC glue
+fusion, §6). C (`moe_cpu`) held until the host is quiet.
 
 Phase 6 is closed at `ad79bed` (`docs/GGUF_PHASE6.md` §12: grouped CPU MoE is 5.4 %
 faster in isolation, but the chunked driver is reproducibly ~22% worse with pinning
@@ -92,7 +92,7 @@ IQ3_S) remains the number to optimise; any C1 change must be A/B'd on a quiet ho
 | # | change | expected | confidence |
 |---|---|---|---|
 | **B** | **`[8192,260]` small-`n_out` dispatch**: 1 row per warp, 4 rows per 128-thread CTA (`__launch_bounds__(128,12)` → 12 CTAs/SM ≥ 65 CTAs = one wave) | **~1.8 ms** (→ ~70 GB/s) | high — **landed in 7a, see §5** |
-| **A** | **HC glue fusion** (`src/gguf_model.v` + 3–4 fused kernels in `csrc/gguf_sm61.cu`): `rmsnorm+quant` → 1, `silu+quant` → 1, `sigmoid+hc_reduce` → 1, and `hc_post(ffn)` + next layer's `hc_pre(attn)` → 1. 646 → ~440 launches. | **~2.1 ms quiet**, more under load | high — launch-bound, no math change |
+| **A** | **HC glue fusion** (`src/gguf_model.v` + 3 fused kernels in `csrc/hc_mix_sm61.cu`): `rmsnorm+quant` → 1, `sigmoid+silu+quant` → 1, `sigmoid+hc_reduce` → 1. 646 → **325** launches/token | **−1.4 ms measured** under load | high — **landed in 7b, see §6** |
 | **C** | **CPU `IQ*` decode**: `_mm_prefetch` of the next block + single-pass `gate`/`up` activation handling in `csrc/avx2_moe.c` | **2–4.5 ms** (5–10 % of 45) | medium — needs quiet-host A/B; 6 format decoders to touch |
 | — | GPU-side argmax/sampling | ≤0.4 ms | **dropped** (§2.1) |
 | — | `ssm_beta_alpha` split-K | ~0.1 ms (0.20 ms total) | dropped |
@@ -134,3 +134,54 @@ both, 14/14 ggufk cases pass. Real `IQ3_XXS` greedy tokens are unchanged
 
 Gates: **170 passed**, `make driver` G1.1 clean, `gpu_parity all` PASS,
 `make determinism` bit-identical.
+
+## 6. Phase 7b result — item A (HC glue fusion) landed
+
+Three fused kernels in `csrc/hc_mix_sm61.cu` (prototypes in `csrc/api.h`,
+regenerated `src/kernels.v`), each reproducing the old arithmetic in the same fp32
+order:
+
+| kernel | replaces | regs / spills |
+|---|---|---|
+| `qwen4_hc_norm_quant` | `rmsnorm_grouped_f32` + `quant_q8_1(xn)` | 56 / **0** |
+| `qwen4_hc_down_split` | `sigmoid_scale(inject)` + `silu_scale(mid)` + `quant_q8_1(mid)` | 52 / **0** |
+| `qwen4_hc_sig_reduce` | `sigmoid_scale(up)` + `hc_reduce` | 28 / **0** |
+
+`gguf_hc_pre` drops from 9 launches to 5 and `gguf_hc_final` from 6 to 5:
+
+| | before | after |
+|---|---|---|
+| non-GEMV launches / token | 646 | **325** (−321, −50 %) |
+| non-GEMV launches / layer | 16 | **8** |
+
+**Same-window A/B** (pre-7b binary built from `9cf2027` in a throw-away worktree,
+alternated with the 7b binary at a fixed 8-token decode, `--gguf-profile`:
+decode `hc` bucket):
+
+| run | 7a only | 7b |
+|---|---|---|
+| 1 | 8.95 | **7.33** |
+| 2 | 8.88 | **7.57** |
+
+⇒ **−1.4 to −1.6 ms/token** on the HC stage, even though the load proxy (`moe_cpu`)
+was higher in the 7b runs (70.8 vs 65.0 ms). `gdn`/`qsa`/`head`/`sync` unchanged,
+which is the expected signature of a pure launch-count reduction.
+
+Numerics: the synthetic HC stack + head parity test (`cos ≥ 0.9999` vs the NumPy
+reference) and the full-stack synthetic test both pass, and real `IQ3_XXS` greedy
+tokens are **unchanged** (`2640, 421, 279, 1324`).
+
+Profiler note: `ple` in a profiled run is polluted by "wait for previously queued
+work" at its sync, so it fell from 7.5 to 0.55 ms purely because fewer HC kernels
+were queued ahead of it. Treat `ple`/`sync` as ordering artefacts in profile runs,
+not real PLE cost.
+
+Gates: 170 passed, `make driver` G1.1 clean, `gpu_parity all` PASS,
+`make determinism` bit-identical.
+
+### Left on the table (not done)
+
+- `hc_post(ffn)` + the next layer's `hc_pre(attn)` could fuse into one kernel
+  (325 → 285 launches, ~0.1 ms quiet).
+- The head's `silu_scale` on 256 values is still its own launch.
+- Expect ~0.1–0.2 ms more quiet; the remaining 325 launches are mostly GEMVs.

@@ -489,25 +489,20 @@ fn gguf_quant(drv &CudaDriver, kt &KernelTable, sc &GgufScratch, x u64, n int,
 // inj = 2*sigmoid(inject_logits/4). Writes sc.xn, sc.mixed, sc.inj.
 fn gguf_hc_pre(drv &CudaDriver, kt &KernelTable, sc &GgufScratch, norm &GpuTensor,
 	down_inject &GpuTensor, up &GpuTensor, h_ptr u64, stream voidptr) ! {
-	hcsz := hc_streams * d_model
-	kt.qwen4_rmsnorm_grouped_f32(drv, u32(hc_streams), 1, 1, 256, 1, 1, 0, stream, h_ptr,
-		norm.d_ptr, sc.xn, hc_streams, d_model, f32(1e-6))!
-	gguf_quant(drv, kt, sc, sc.xn, hcsz, stream)!
+	// grouped RMSNorm + Q8_1 of the normed activation, one launch
+	kt.qwen4_hc_norm_quant(drv, u32(hc_streams), 1, 1, 256, 1, 1, 0, stream, h_ptr,
+		norm.d_ptr, sc.xn, sc.q8, sc.d8, sc.s8, i32(hc_streams), i32(d_model), f32(1e-6))!
 	// fused [256 down | 4 inject] projection
 	gguf_gemv(drv, kt, down_inject, 0, sc.q8, sc.d8, sc.s8, sc.down, stream)!
 	inv := f32(1.0) / f32(hc_streams)
-	// inject logits live in rows [hc_lowrank .. hc_lowrank+hc_streams)
-	kt.qwen4_sigmoid_scale(drv, 1, 1, 1, 256, 1, 1, 0, stream, sc.down +
-		u64(hc_lowrank) * 4, sc.inj, i32(hc_streams), inv, f32(2.0))!
-	// silu(down/hc_count) in place, then quantise the 256-wide mid vector
-	kt.qwen4_silu_scale(drv, 1, 1, 1, 256, 1, 1, 0, stream, sc.down, sc.down, i32(hc_lowrank),
-		inv)!
-	gguf_quant(drv, kt, sc, sc.down, hc_lowrank, stream)!
+	// inject logits live in rows [hc_lowrank .. hc_lowrank+hc_streams); silu of the
+	// 256-wide mid vector and its Q8_1 form, all in one launch
+	kt.qwen4_hc_down_split(drv, 1, 1, 1, 256, 1, 1, 0, stream, sc.down, sc.inj, sc.q8, sc.d8,
+		sc.s8, i32(hc_lowrank), i32(hc_streams), inv)!
 	gguf_gemv(drv, kt, up, 0, sc.q8, sc.d8, sc.s8, sc.up, stream)!
-	kt.qwen4_sigmoid_scale(drv, u32(cdiv(hcsz, 256)), 1, 1, 256, 1, 1, 0, stream, sc.up, sc.up,
-		i32(hcsz), f32(1.0), f32(1.0))!
-	kt.qwen4_hc_reduce(drv, u32(cdiv(d_model, 256)), 1, 1, 256, 1, 1, 0, stream, sc.up, sc.xn,
-		sc.mixed, d_model, hc_streams)!
+	// sigmoid + stream mean/mix
+	kt.qwen4_hc_sig_reduce(drv, u32(cdiv(d_model, 256)), 1, 1, 256, 1, 1, 0, stream, sc.up,
+		sc.xn, sc.mixed, i32(d_model), i32(hc_streams))!
 }
 
 // h += inj * y, per stream.
@@ -521,7 +516,6 @@ fn gguf_hc_post(drv &CudaDriver, kt &KernelTable, sc &GgufScratch, h_ptr u64, y_
 // Writes sc.fout.
 fn gguf_hc_final(drv &CudaDriver, kt &KernelTable, sc &GgufScratch, norm &GpuTensor,
 	down &GpuTensor, up &GpuTensor, h_ptr u64, stream voidptr) ! {
-	hcsz := hc_streams * d_model
 	kt.qwen4_rmsnorm_grouped_f32(drv, u32(hc_streams), 1, 1, 256, 1, 1, 0, stream, h_ptr,
 		norm.d_ptr, sc.xn, hc_streams, d_model, f32(1e-6))!
 	// BF16 projections consume the raw fp32 normed activation.
@@ -529,10 +523,9 @@ fn gguf_hc_final(drv &CudaDriver, kt &KernelTable, sc &GgufScratch, norm &GpuTen
 	kt.qwen4_silu_scale(drv, 1, 1, 1, 256, 1, 1, 0, stream, sc.down, sc.down, i32(hc_lowrank),
 		f32(1.0) / f32(hc_streams))!
 	gguf_gemv(drv, kt, up, sc.down, 0, 0, 0, sc.up, stream)!
-	kt.qwen4_sigmoid_scale(drv, u32(cdiv(hcsz, 256)), 1, 1, 256, 1, 1, 0, stream, sc.up, sc.up,
-		i32(hcsz), f32(1.0), f32(1.0))!
-	kt.qwen4_hc_reduce(drv, u32(cdiv(d_model, 256)), 1, 1, 256, 1, 1, 0, stream, sc.up, sc.xn,
-		sc.fout, d_model, hc_streams)!
+	// sigmoid + stream mean/mix, one launch (was sigmoid_scale + hc_reduce)
+	kt.qwen4_hc_sig_reduce(drv, u32(cdiv(d_model, 256)), 1, 1, 256, 1, 1, 0, stream, sc.up,
+		sc.xn, sc.fout, i32(d_model), i32(hc_streams))!
 }
 
 // logits = output.weight @ quant(fout). Writes sc.logits.

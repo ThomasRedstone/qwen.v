@@ -147,3 +147,123 @@ qwen4_hc_post(float *__restrict__ h, const float *__restrict__ inj,
     const int s = i / d;
     h[i] += inj[s] * y[i - s * d];
 }
+
+// ---------------------------------------------------------------- fused glue
+//
+// Phase 7b: the GGUF HC block ran 16 small kernels per layer (7 in each hc_pre,
+// 1 in each hc_post). Each chain below is fused into one launch with the exact
+// same fp32 arithmetic, so the intermediate values are unchanged.
+
+// Grouped RMSNorm -> xn, then Q8_1 quantise xn (was rmsnorm_grouped + quant_q8_1).
+// One CTA per group; threads 0..group/32 each own one 32-element block, quantised
+// with qwen4_quant_q8_1's exact arithmetic (amax/127, 127/amax, round-half-even).
+extern "C" __global__ void __launch_bounds__(256, 2)
+qwen4_hc_norm_quant(const float *__restrict__ x, const float *__restrict__ w,
+                    float *__restrict__ y, int8_t *__restrict__ q,
+                    float *__restrict__ d, float *__restrict__ s,
+                    int n_groups, int group, float eps) {
+    __shared__ float red[32];
+    const int g = blockIdx.x;
+    const int t = threadIdx.x;
+    const float *xg = x + (size_t)g * group;
+    float *yg = y + (size_t)g * group;
+    const float *wg = w + (size_t)g * group;
+
+    float ss = 0.0f;
+    for (int i = t; i < group; i += blockDim.x) ss += xg[i] * xg[i];
+    ss = warp_sum(ss);
+    if ((t & 31) == 0) red[t >> 5] = ss;
+    __syncthreads();
+    if (t == 0) {
+        float sum = 0.0f;
+        for (int i = 0; i < (int)(blockDim.x >> 5); ++i) sum += red[i];
+        red[0] = rsqrtf(sum / (float)group + eps);
+    }
+    __syncthreads();
+
+    const float sc = red[0];
+    for (int i = t; i < group; i += blockDim.x) yg[i] = xg[i] * sc * (1.0f + wg[i]);
+    __syncthreads();
+
+    const int nb = group >> 5;
+    if (t >= nb) return;
+    const int boff = g * nb + t;
+    const float *xb = yg + (size_t)t * 32;
+    float amax = 0.0f;
+    for (int j = 0; j < 32; ++j) {
+        const float a = fabsf(xb[j]);
+        if (a > amax) amax = a;
+    }
+    if (amax == 0.0f) {
+        d[boff] = 0.0f;
+        s[boff] = 0.0f;
+        for (int j = 0; j < 32; ++j) q[(size_t)boff * 32 + j] = 0;
+        return;
+    }
+    const float db = amax / 127.0f;
+    const float id = 127.0f / amax;
+    int isum = 0;
+    for (int j = 0; j < 32; ++j) {
+        int v = __float2int_rn(xb[j] * id);
+        v = v > 127 ? 127 : (v < -128 ? -128 : v);
+        q[(size_t)boff * 32 + j] = (int8_t)v;
+        isum += v;
+    }
+    d[boff] = db;
+    s[boff] = db * (float)isum;
+}
+
+// inj[s] = 2*sigmoid(down[low+s]*inv); down[i] = silu(down[i]*inv) for i < low;
+// then Q8_1 quantise down[0..low). Was sigmoid_scale + silu_scale + quant_q8_1.
+extern "C" __global__ void __launch_bounds__(256, 4)
+qwen4_hc_down_split(float *__restrict__ down, float *__restrict__ inj,
+                    int8_t *__restrict__ q, float *__restrict__ d,
+                    float *__restrict__ s, int low, int streams, float inv) {
+    const int t = threadIdx.x;
+    if (blockIdx.x != 0) return;
+    if (t < streams) inj[t] = 2.0f / (1.0f + __expf(-down[low + t] * inv));
+    __syncthreads();
+    if (t < low) down[t] = silu(down[t] * inv);
+    __syncthreads();
+
+    const int nb = low >> 5;
+    if (t >= nb) return;
+    const float *xb = down + (size_t)t * 32;
+    float amax = 0.0f;
+    for (int j = 0; j < 32; ++j) {
+        const float a = fabsf(xb[j]);
+        if (a > amax) amax = a;
+    }
+    if (amax == 0.0f) {
+        d[t] = 0.0f;
+        s[t] = 0.0f;
+        for (int j = 0; j < 32; ++j) q[(size_t)t * 32 + j] = 0;
+        return;
+    }
+    const float db = amax / 127.0f;
+    const float id = 127.0f / amax;
+    int isum = 0;
+    for (int j = 0; j < 32; ++j) {
+        int v = __float2int_rn(xb[j] * id);
+        v = v > 127 ? 127 : (v < -128 ? -128 : v);
+        q[(size_t)t * 32 + j] = (int8_t)v;
+        isum += v;
+    }
+    d[t] = db;
+    s[t] = db * (float)isum;
+}
+
+// mixed[j] = mean_s sigmoid(u[s,j]) * xn[s,j]. Was sigmoid_scale(1,1) +
+// hc_reduce; the sigmoid is never materialised, so the products are identical.
+extern "C" __global__ void __launch_bounds__(256, 4)
+qwen4_hc_sig_reduce(const float *__restrict__ u, const float *__restrict__ xn,
+                    float *__restrict__ mixed, int d, int streams) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= d) return;
+    float acc = 0.0f;
+    for (int s = 0; s < streams; ++s) {
+        const float g = 1.0f / (1.0f + __expf(-u[(size_t)s * d + j]));
+        acc += g * xn[(size_t)s * d + j];
+    }
+    mixed[j] = acc / (float)streams;
+}

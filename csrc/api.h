@@ -64,6 +64,26 @@ QW4_KERNEL void qwen4_hc_inject(const uint8_t *w, const int8_t *q8,
 QW4_KERNEL void qwen4_hc_post(float *h, const float *inj, const float *y,
                               int d);
 
+// Fused GGUF HC glue (Phase 7b). Each replaces a chain of memory-bound kernels
+// with the same arithmetic, in the same fp32 order, so results are unchanged.
+//
+// qwen4_hc_norm_quant: grouped RMSNorm -> xn, then Q8_1 quantise xn. One CTA per
+// group; the group's 32-element blocks are quantised by threads 0..group/32.
+QW4_KERNEL void qwen4_hc_norm_quant(const float *x, const float *w, float *y,
+                                    int8_t *q, float *d, float *s,
+                                    int n_groups, int group, float eps);
+
+// qwen4_hc_down_split: inj[s] = 2*sigmoid(down[low+s]*inv), down[i] =
+// silu(down[i]*inv) for i < low, then Q8_1 quantise down[0..low).
+QW4_KERNEL void qwen4_hc_down_split(float *down, float *inj, int8_t *q,
+                                    float *d, float *s, int low, int streams,
+                                    float inv);
+
+// qwen4_hc_sig_reduce: mixed[j] = mean_s sigmoid(u[s,j]) * xn[s,j] (fuses
+// qwen4_sigmoid_scale(1,1) + qwen4_hc_reduce).
+QW4_KERNEL void qwen4_hc_sig_reduce(const float *u, const float *xn,
+                                    float *mixed, int d, int streams);
+
 /* ---- router: Q8_1 + 256-way scorer -> top-8 -> MoeDispatchPacket -------- */
 
 // Stage 1: quantise x to Q8_1, publish it in the packet and score all 256
