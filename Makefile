@@ -103,7 +103,10 @@ test-gguf-kernels: build/gpu_parity
 	./build/gpu_parity ggufk build/gguf_parity.bin
 
 # G4.4 / G5.1 / G5.2 — need the Option-2 artifacts (and, for parity, oracle dumps).
-CORE_BIN   ?= build/full/qwen4_core.q4e
+# Default to the canonical running artifact, not the build/full duplicate (an
+# earlier, pre-fix repack whose decode is degenerate). Override for synthetic/
+# checkpoint workflows: make determinism CORE_BIN=build/full/qwen4_core.q4e
+CORE_BIN   ?= $(HOME)/qwen4/qwen4_core.q4e
 ENGRAM_BIN ?= build/full/qwen4_engram.bin
 IDS        ?= 1,2,3,4,5,6,7,8
 CKPT       ?= build/checkpoint

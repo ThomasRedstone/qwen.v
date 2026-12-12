@@ -17,7 +17,7 @@ well on GGUF as on `.q4e`:
 | GGUF (pinnable 17 layers) | 43.2% | **33.5%** | −22% |
 
 The gap is **structural coverage**: GGUF can only pin the 17 layers whose
-`gate`/`up`/`down` are all `IQ3_S`, so its VRAM hits cover only **~14% of all
+`gate`/`up`/`down` are all `IQ3_S`, so its VRAM hits cover only **~23% of all
 routed calls** (vs `.q4e`'s ~31% across all 40 layers), and its `IQ3_S` CPU
 fallback is slower per byte than `.q4e`'s `Q3_K` (GGUF `moe_cpu` ≈ 52 ms vs
 `.q4e` `cpu_moe` ≈ 17 ms per token, prose/4096). Hitting a pinned expert still
@@ -62,6 +62,25 @@ hit% is over **pinnable calls** (17 layers); coverage is over **all 40 layers**.
 
 GGUF's pinned set is smaller at 32k because the larger KV cache leaves less spare
 VRAM (655 vs 912 experts).
+
+## Rebalanced pin order
+
+The original table was traced on a **code-heavy** prompt, which is why held-out code
+hit 58.0% while prose hit only 13.7%. `tools/data/iq3_router_freq.txt` is now traced on
+a **1:1:1 prose/code/math** corpus (1,500 tokens, fresh text distinct from the held-out
+eval corpora; 3,899 entries, 204,000 selections over the 17 full-`IQ3_S` layers).
+Held-out hit / coverage over all 40 layers:
+
+| ctx | order | prose | code | math | mean cov |
+|---|---|---|---|---|---|
+| 4096 | old | 13.7 / 5.8 | 58.0 / 24.6 | 28.9 / 12.3 | 14.2 |
+| 4096 | **balanced** | **36.4** / 15.5 | 56.2 / 23.9 | **69.7** / 29.6 | **23.0** |
+| 32768 | old | 10.3 / 4.4 | 48.6 / 20.6 | 20.9 / 8.9 | 11.3 |
+| 32768 | **balanced** | **29.8** / 12.7 | 47.8 / 20.3 | **58.0** / 24.6 | **19.2** |
+
+Prose rises ~2.7× and math ~2.4× while code barely moves — exactly the intended effect
+of removing the code bias. The high math hit is genuine domain concentration (the
+decoded math continuation is fresh prose about Euler's formula, not a loop).
 
 ## Marginal value of a hit (interleaved A/B, prose, ctx=4096)
 
@@ -109,6 +128,15 @@ QWEN4_KV_CTX=4096 QWEN4_PIN_EXPERTS=0 ./bin/qwen4_gp107 --profile-stages /home/j
 ./bin/qwen4_gp107 --gguf-profile /home/john/qwen4/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf <ids> 16 /home/john/qwen4/qwen4_engram.bin 4096 [--gguf-pin-mb 0]
 ```
 
-Note: `make determinism` still runs on `build/full/qwen4_core.q4e` (the stale copy)
-— it only checks bit-identity, so it is valid, but quality/route measurements must
-use `/home/john/qwen4/qwen4_core.q4e`.
+Note: `make determinism` now defaults to the canonical
+`$(HOME)/qwen4/qwen4_core.q4e` (it checks bit-identity only; override with
+`CORE_BIN=...` for synthetic/checkpoint workflows).
+
+## Known pitfall: do not regenerate `route_cal.json` from prefill `ROUTE_DUMP`
+
+`.q4e` **batched prefill** records a single router packet per layer for the whole
+prompt (`src/model.v` prefill `route_record` loop), so a `--serve ROUTE_DUMP` over a
+long prompt writes one packet repeated for every token. Any histogram built from it
+shows only ~8 experts/layer and pins to near-100% self-coverage. Use the committed
+`build/route_cal.json` (a real 1835-token calibration); token-by-token decode traces
+are the only valid source for a new calibration.
