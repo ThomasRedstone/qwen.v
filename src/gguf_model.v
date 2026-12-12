@@ -2333,7 +2333,9 @@ fn (mut rt GgufRuntime) sample(temp f32) u32 {
 }
 
 // Zero-alloc per-token forward. Returns the sampled token id.
-fn (mut rt GgufRuntime) forward_token(tok u32, temp f32) !u32 {
+// `need_logits=false` skips the final HC mixer + output head (used for prompt
+// tokens that only need to advance the KV/GDN/PLE state); it returns 0.
+fn (mut rt GgufRuntime) forward_token(tok u32, temp f32, need_logits bool) !u32 {
 	if rt.pos >= rt.ctx_cap {
 		return error('context limit reached (${rt.ctx_cap})')
 	}
@@ -2417,6 +2419,10 @@ fn (mut rt GgufRuntime) forward_token(tok u32, temp f32) !u32 {
 		}
 	}
 
+	rt.pos++
+	if !need_logits {
+		return u32(0)
+	}
 	thead := C.qw4_now_us()
 	gguf_hc_final(&drv, &kt, &rt.hc, &rt.ohc_norm, &rt.ohc_down, &rt.ohc_up, rt.hc.h,
 		stream)!
@@ -2426,7 +2432,6 @@ fn (mut rt GgufRuntime) forward_token(tok u32, temp f32) !u32 {
 		rt.prof.head += C.qw4_now_us() - thead
 	}
 
-	rt.pos++
 	if temp <= f32(0) {
 		kt.qwen4_argmax_f32(&drv, 1, 1, 1, 256, 1, 1, 0, stream, rt.hc.logits, rt.argmax,
 			rt.vsize)!
@@ -2520,7 +2525,7 @@ fn run_gguf_logits(path string, ids []int, out_dir string, engram string, ctx in
 		}
 		for step, tok in ids {
 			tk := u32(tok)
-			rt.forward_token(tk, f32(0))!
+			rt.forward_token(tk, f32(0), true)!
 			drv.memcpy_dtoh_async(h, rt.hc.logits, u64(vsize) * 4, stream)!
 			drv.stream_sync(stream)!
 			tag := if pass == 0 { 'logits' } else { 'logits2' }
@@ -2556,8 +2561,13 @@ fn run_gguf_gen(path string, ids []int, n int, engram string, ctx int, pin_mb in
 	kt.resolve(&drv)!
 	mut rt := gguf_runtime_open(mut drv, kt, path, engram, 6, ctx, pin_mb, pin_order)!
 	mut last := u32(0)
-	for id in ids {
-		last = rt.forward_token(u32(id), f32(0))!
+	tp0 := C.qw4_now_us()
+	for i, id in ids {
+		last = rt.forward_token(u32(id), f32(0), i == ids.len - 1)!
+	}
+	if ids.len > 0 {
+		dtp := f64(C.qw4_now_us() - tp0) / 1e6
+		println('PREFILL tokens=${ids.len} dt=${dtp:.3f} tok_per_s=${f64(ids.len) / if dtp > 0 { dtp } else { 1.0 }:.2f}')
 	}
 	mut t0 := C.qw4_now_us()
 	mut emitted := 0
@@ -2567,7 +2577,7 @@ fn run_gguf_gen(path string, ids []int, n int, engram string, ctx int, pin_mb in
 		println('TOK ${last}')
 		C.qw4_flush_stdout()
 		emitted++
-		last = rt.forward_token(last, f32(0))!
+		last = rt.forward_token(last, f32(0), true)!
 	}
 	dt := f64(C.qw4_now_us() - t0) / 1e6
 	tps := f64(emitted) / if dt > 0 { dt } else { 1.0 }
@@ -2599,15 +2609,15 @@ fn run_gguf_profile(path string, ids []int, n int, engram string, ctx int, pin_m
 	kt.resolve(&drv)!
 	mut rt := gguf_runtime_open(mut drv, kt, path, engram, 6, ctx, pin_mb, pin_order)!
 	mut last := u32(0)
-	for id in ids {
-		last = rt.forward_token(u32(id), f32(0))!
+	for i, id in ids {
+		last = rt.forward_token(u32(id), f32(0), i == ids.len - 1)!
 	}
 	rt.prof.prof_on = true
 	rt.prof.track_on = true
 	mut t0 := C.qw4_now_us()
 	for _ in 0 .. n {
 		println('TOK ${last}')
-		last = rt.forward_token(last, f32(0))!
+		last = rt.forward_token(last, f32(0), true)!
 	}
 	dt := f64(C.qw4_now_us() - t0) / 1e6
 	println('STAT tokens=${n} dt=${dt:.3f} tok_per_s=${f64(n) / if dt > 0 { dt } else { 1.0 }:.2f}')
@@ -2653,10 +2663,10 @@ fn run_gguf_trace_router(path string, ids []int, n int, out string, engram strin
 	rt.moe.trace_on = true
 	mut last := u32(0)
 	for id in ids {
-		last = rt.forward_token(u32(id), f32(0))!
+		last = rt.forward_token(u32(id), f32(0), true)!
 	}
 	for _ in 0 .. n {
-		last = rt.forward_token(last, f32(0))!
+		last = rt.forward_token(last, f32(0), true)!
 	}
 	mut txt := ''
 	mut entries := 0
@@ -2746,7 +2756,7 @@ fn run_gguf_eval_nll(path string, ids []int, engram string, ctx int, pin_mb int,
 	mut rt := gguf_runtime_open(mut drv, kt, path, engram, 6, ctx, pin_mb, pin_order)!
 	lg := unsafe { &f32(rt.h_logits) }
 	vs := rt.vsize
-	_ = rt.forward_token(u32(ids[0]), f32(1.0))!
+	_ = rt.forward_token(u32(ids[0]), f32(1.0), true)!
 	mut nsum := f64(0)
 	mut agree := 0
 	for i in 1 .. ids.len {
@@ -2758,7 +2768,7 @@ fn run_gguf_eval_nll(path string, ids []int, engram string, ctx int, pin_mb int,
 			agree++
 		}
 		if i < ids.len - 1 {
-			_ = rt.forward_token(u32(tgt), f32(1.0))!
+			_ = rt.forward_token(u32(tgt), f32(1.0), true)!
 		}
 	}
 	cnt := ids.len - 1
@@ -2951,8 +2961,8 @@ pub fn cmd_gguf_serve(rest []string) {
 				}
 				stop := f[4].int() != 0
 				mut last := u32(0)
-				for id in ids {
-					last = rt.forward_token(id, f32(0)) or {
+				for i, id in ids {
+					last = rt.forward_token(id, f32(0), i == ids.len - 1) or {
 						println('ERR gen: ${err}')
 						break
 					}
@@ -2970,7 +2980,7 @@ pub fn cmd_gguf_serve(rest []string) {
 					println('TOK ${last}')
 					C.qw4_flush_stdout()
 					emitted++
-					last = rt.forward_token(last, temp) or {
+					last = rt.forward_token(last, temp, true) or {
 						println('ERR gen: ${err}')
 						break
 					}

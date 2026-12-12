@@ -244,8 +244,8 @@ fn run_uds_gguf_request(mut server uds.Server, mut rt GgufRuntime, req uds.Gener
 	}
 	t0 := C.qw4_now_us()
 	mut next := u32(0)
-	for id in req.prompt_ids {
-		next = rt.forward_token(id, f32(0)) or {
+	for i, id in req.prompt_ids {
+		next = rt.forward_token(id, f32(0), i == req.prompt_ids.len - 1) or {
 			server.send_error(req.req_id, 'internal', err.str())
 			return
 		}
@@ -270,7 +270,7 @@ fn run_uds_gguf_request(mut server uds.Server, mut rt GgufRuntime, req uds.Gener
 			server.send_done(req.req_id, 'length', emitted, req.prompt_ids.len, uds_elapsed_ms(t0))
 			break
 		}
-		next = rt.forward_token(next, req.temperature) or {
+		next = rt.forward_token(next, req.temperature, true) or {
 			server.send_error(req.req_id, 'internal', err.str())
 			break
 		}
