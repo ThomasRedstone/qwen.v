@@ -148,6 +148,37 @@ export interface ProgressFrame {
   total: number;
 }
 
+export interface SnapInfo {
+  slot: number;
+  pos: number;
+  system: boolean;
+  bytes: number;
+}
+
+/** Structured prefix-cache decision, sent once before prefill. */
+export interface PrefixFrame {
+  op: "prefix";
+  req_id: string;
+  prompt: number;
+  cached: number;
+  lcp: number;
+  start: number;
+  hit: number;
+  restored: boolean;
+  reset: boolean;
+  snap_at: number;
+  diverge: boolean;
+  diverge_at: number;
+  cached_tok: number;
+  new_tok: number;
+  snapshot_bytes: number;
+  snapshots: SnapInfo[];
+  /** Number of snapshot slots the engine can hold. */
+  slot_count: number;
+  /** Total host-RAM budget across all snapshot slots. */
+  budget_bytes: number;
+}
+
 export interface DoneFrame {
   op: "done";
   req_id: string;
@@ -168,7 +199,13 @@ export interface ErrorFrame {
   fatal?: boolean;
 }
 
-export type EngineResponseFrame = EngineMeta | TokenFrame | ProgressFrame | DoneFrame | ErrorFrame;
+export type EngineResponseFrame =
+  | EngineMeta
+  | PrefixFrame
+  | TokenFrame
+  | ProgressFrame
+  | DoneFrame
+  | ErrorFrame;
 
 /** Engine error codes the gateway maps to specific HTTP statuses. */
 export const ENGINE_ERROR_STATUS: Record<string, number> = {
@@ -186,7 +223,14 @@ export const ENGINE_ERROR_STATUS: Record<string, number> = {
 export function isEngineResponseFrame(value: unknown): value is EngineResponseFrame {
   if (typeof value !== "object" || value === null) return false;
   const op = (value as { op?: unknown }).op;
-  return op === "meta" || op === "tok" || op === "progress" || op === "done" || op === "err";
+  return (
+    op === "meta" ||
+    op === "prefix" ||
+    op === "tok" ||
+    op === "progress" ||
+    op === "done" ||
+    op === "err"
+  );
 }
 
 export function isGenerateFrame(value: unknown): value is GenerateFrame {

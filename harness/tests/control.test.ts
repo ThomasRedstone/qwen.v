@@ -55,10 +55,10 @@ function fakeControl(): { control: EngineControl; calls: string[]; cores: Array<
   const control: EngineControl = {
     start,
     stop,
-    restart: async () => {
+    restart: async (core?: string) => {
       calls.push("restart");
       await stop();
-      return await start();
+      return await start(core);
     },
     status: () => state,
     dispose: async () => {
@@ -113,6 +113,18 @@ describe("engine control plane", () => {
     const { control, cores } = fakeControl();
     const gateway = await startGateway({ control });
     const response = await fetch(`${gateway.url}/control/engine/start`, {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({ core: "/tmp/model.gguf" }),
+    });
+    expect(response.status).toBe(200);
+    expect(cores).toEqual(["/tmp/model.gguf"]);
+  });
+
+  it("selects the engine artifact from the restart body", async () => {
+    const { control, cores } = fakeControl();
+    const gateway = await startGateway({ control });
+    const response = await fetch(`${gateway.url}/control/engine/restart`, {
       method: "POST",
       headers: { ...AUTH, "content-type": "application/json" },
       body: JSON.stringify({ core: "/tmp/model.gguf" }),

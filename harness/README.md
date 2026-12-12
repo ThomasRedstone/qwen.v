@@ -101,7 +101,8 @@ Point an OpenAI-compatible agent at `http://127.0.0.1:8000/v1` with model id
 | `QWEN4_DEFAULT_THINKING` | `1` | `0` starts the parser in `CONTENT` |
 | `QWEN4_THINK_OPEN` | `<think>` | Pipe-separated open markers to strip |
 | `QWEN4_THINK_CLOSE` | `</think>` | Reasoning close marker |
-| `QWEN4_ALLOW_CONTROL_TOKENS` | unset | `1` disables the injection guard (trusted debugging only) |
+| `QWEN4_ALLOW_CONTROL_TOKENS` | unset | `1` disables the injection guard entirely (the tokenizer then emits real control ids; trusted debugging only) |
+| `QWEN4_ESCAPE_CONTROL_TOKENS` | unset | `1` neutralizes reserved tokens in user/system/tool text with a zero-width non-joiner instead of rejecting the request |
 | `QWEN4_ENFORCE_MODEL` | `0` | `1` rejects a `model` id that does not match `meta.model_id` (404); `0` accepts any id (single-model local servers, e.g. Zed's display name) |
 | `QWEN4_DEBUG` | unset | `1` captures raw HTTP exchanges for the HUD request log |
 | `QWEN4_DEBUG_MAX_BYTES` | `131072` | Per-body cap for the debug log (raise for long agent prompts) |
@@ -109,7 +110,7 @@ Point an OpenAI-compatible agent at `http://127.0.0.1:8000/v1` with model id
 | `QWEN4_ENGINE_BIN` | `bin/qwen4_serve` | Engine binary the HUD spawns |
 | `QWEN4_CORE` | `$HOME/qwen4/qwen4_core.q4e` | Default artifact the HUD spawns (`.q4e` **or** `.gguf`) |
 | `QWEN4_GGUF` / `QWEN4_ARTIFACTS` | unset | Extra artifacts to offer in the HUD picker (`QWEN4_ARTIFACTS` is `:`-separated) |
-| `QWEN4_CTX` | `4096` | GGUF UDS context capacity |
+| `QWEN4_CTX` | unset | GGUF context override; unset auto-sizes from the boot-time VRAM plan (same 4096→32768 ladder as `.q4e`) |
 | `QWEN4_ENGRAM` | sibling `qwen4_engram.bin` | GGUF Engram/PLE file |
 | `QWEN4_TOKENIZER_BIN` | `build/tokenizer.bin` | Engine detokenizer sidecar (not `QWEN4_TOKENIZER`) |
 | `QWEN4_THREADS` | `6` | Engine CPU threads |
@@ -254,14 +255,27 @@ unrelated source file is mid-edit).
    `</tool_call>` and sent as one `arguments` JSON string. This is valid OpenAI
    streaming and avoids exposing partial XML to the client.
 8. **Prefix reuse restores state, it does not truncate KV.** An exact
-   continuation keeps the live state and skips the cached prefix. A partial
-   match restores the highest snapshot whose position is <= the LCP and
-   prefills from there; QSA KV/indexer entries after the resume point are
-   overwritten. Snapshots cover GDN recurrent+conv, PLE conv, and the indexer
-   rolling sums. Two snapshots are C-malloc'd lazily on first capture (up to
-   ~126 MiB): slot 0 is the system/tools prefix (`snapshot_at`), slot 1 is the
-   last completed turn. The first `tok` frame carries `kv_hit_pct` (prompt
+   continuation keeps the live state and skips the cached prefix. Otherwise it
+   restores the highest snapshot whose *stored token prefix* matches the new
+   prompt, then prefills the suffix. A snapshot is self-contained: GDN
+   recurrent+conv, PLE conv, indexer rolling sums, **and** the positional QSA
+   K/V + indexer-K caches. That last part is what makes cross-session restore
+   sound — a short auxiliary request overwrites the live positional KV, and
+   restoring a conversation's snapshot puts its KV back too. Two snapshots are
+   C-malloc'd lazily on first capture (host RAM, not VRAM): slot 0 is the
+   system/tools prefix (`snapshot_at`), slot 1 is the longest completed turn.
+   Matching by tokens (not by the last request's LCP) means a short auxiliary
+   request cannot invalidate a long conversation, and a shorter turn never
+   evicts a longer snapshot. The first `tok` frame carries `kv_hit_pct` (prompt
    tokens skipped).
+9. **Rendered history must be byte-identical to the generated turn.** The
+   checkpoint's Jinja template renders an assistant body as
+   `<|im_start|>assistant\n<think>{trim(reasoning)}</think>{trim(content)}{tool_calls}<|im_end|>`
+   with no separators, and non-string arguments use Jinja `tojson` (sorted
+   keys, `, `/`: `, HTML/ASCII escaping). Any extra newline or re-serialization
+   changes the token stream, so the next request's LCP stops at that turn and
+   the prefix cache falls back to the system snapshot. Engine logs now print
+   `lcp=` and the first divergent token ids to make this diagnosable.
 
 ## Known gaps / next steps
 
@@ -274,8 +288,10 @@ unrelated source file is mid-edit).
 - The tree-wide rebuild previously blocked by `src/gguf_model.v` now compiles
   cleanly, so plain `make test-prefix` rebuilds `bin/qwen4_serve` without
   `PREFIX_NO_REBUILD=1`.
-- Snapshots add at most ~126 MiB (2 lazy slots) beyond the arena guard. The
-  2 GiB headroom covers it.
+- Snapshots are host RAM, not VRAM: roughly 459 MiB per slot at 32k for GGUF
+  (63 MiB recurrent + ~396 MiB QSA KV/indexer) and ~433 MiB for `.q4e`. Both
+  slots are lazy, so a short-context run or a run that never snapshots pays
+  nothing.
 - Only `<|im_end|>`/`<|endoftext|>` are stop tokens. User-supplied stop strings
   are accepted but not yet enforced in V.
 - `top_p`/`top_k` are forwarded; the current V sampler uses temperature only.

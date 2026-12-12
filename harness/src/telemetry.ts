@@ -3,6 +3,8 @@
  * tok/s and phase are derived here rather than instrumented into the engine.
  */
 
+import type { PrefixFrame } from "./protocol";
+
 export type SessionPhase = "PREFILL" | "THINK" | "GEN" | "TOOL";
 
 export interface SessionSnapshot {
@@ -25,6 +27,8 @@ export interface SessionSnapshot {
   done: boolean;
   finish_reason: string | null;
   error_code: string | null;
+  /** Structured prefix-cache decision (hit/reset/snapshots), if sent. */
+  prefix: PrefixFrame | null;
 }
 
 export interface TelemetryView {
@@ -61,6 +65,7 @@ interface SessionRecord {
   done: boolean;
   finishReason: string | null;
   errorCode: string | null;
+  prefix: PrefixFrame | null;
 }
 
 const TOKEN_WINDOW_MS = 2000;
@@ -113,6 +118,7 @@ export class TelemetryHub {
       done: false,
       finishReason: null,
       errorCode: null,
+      prefix: null,
     });
     this.totals.requests++;
   }
@@ -171,6 +177,12 @@ export class TelemetryHub {
     if (done >= 0) record.prefillDone = done;
     const elapsedS = (nowMs() - record.startedAtPerf) / 1000;
     if (elapsedS > 0.001 && done > 0) record.prefillRate = done / elapsedS;
+  }
+
+  /** Structured prefix-cache decision, sent before prefill. */
+  prefix(reqId: string, frame: PrefixFrame): void {
+    const record = this.active.get(reqId);
+    if (record !== undefined) record.prefix = frame;
   }
 
   finish(
@@ -260,6 +272,7 @@ export class TelemetryHub {
       done: record.done,
       finish_reason: record.finishReason,
       error_code: record.errorCode,
+      prefix: record.prefix,
     };
   }
 }

@@ -152,6 +152,42 @@ describe("T11 OpenAI-compatible HTTP surface", () => {
     expect(view.last?.tokens).toBe(3);
   });
 
+  it("exposes structured prefix/cache telemetry", async () => {
+    const engine = new FakeEngine((reqId, _params, handlers) => {
+      handlers.onPrefix?.({
+        op: "prefix",
+        req_id: reqId,
+        prompt: 14332,
+        cached: 839,
+        lcp: 1,
+        start: 0,
+        hit: 0,
+        restored: false,
+        reset: true,
+        snap_at: 3814,
+        diverge: true,
+        diverge_at: 1,
+        cached_tok: 846,
+        new_tok: 8678,
+        snapshot_bytes: 1024,
+        snapshots: [{ slot: 0, pos: 3814, system: true, bytes: 1024 }],
+        slot_count: 2,
+        budget_bytes: 2048,
+      });
+      handlers.onToken?.({ op: "tok", req_id: reqId, text: "x", is_prefill_done: true });
+      handlers.onDone?.({ op: "done", req_id: reqId, reason: "stop", tokens: 1 });
+    });
+    const gateway = await startGateway(engine);
+    const response = await postChat(gateway, chatBody());
+    expect(response.status).toBe(200);
+    await response.text();
+
+    const session = gateway.hub.view().last;
+    expect(session?.prefix?.reset).toBe(true);
+    expect(session?.prefix?.diverge_at).toBe(1);
+    expect(session?.prefix?.snapshots[0]?.pos).toBe(3814);
+  });
+
   it("returns a non-streaming completion with usage", async () => {
     const engine = new FakeEngine((reqId, _params, handlers) => {
       handlers.onToken?.({
@@ -361,6 +397,11 @@ describe("T12 HUD + telemetry websocket", () => {
     expect(html).toContain("QWEN4");
     expect(html).toContain('id="spark"');
     expect(html).toContain("data-phase=\"PREFILL\"");
+    expect(html).toContain("Pipeline");
+    expect(html).toContain("KV / Sessions");
+    expect(html).toContain('id="segHit"');
+    expect(html).toContain('id="snapList"');
+    expect(html).toContain('id="eta"');
   });
 
   it("streams merged telemetry frames at ~10 Hz and reflects requests", async () => {

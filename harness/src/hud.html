@@ -63,14 +63,16 @@
   #dot.on { background: var(--ink); border-color: var(--ink); }
   .grid {
     display: grid;
-    grid-template-columns: repeat(12, 1fr);
+    grid-template-columns: repeat(12, minmax(0, 1fr));
     gap: 12px;
   }
+  .grid > * { min-width: 0; }
   .card {
     border: 1px solid var(--line);
     background: var(--panel);
     padding: 12px 14px;
     min-width: 0;
+    overflow: hidden;
   }
   .card h2 {
     margin: 0 0 10px;
@@ -156,7 +158,7 @@
     flex-wrap: wrap;
   }
   .debug-head h2 { margin: 0; }
-  .debug-actions { display: flex; align-items: center; gap: 8px; }
+  .debug-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .debug-actions button {
     font: 10px/1 var(--mono);
     letter-spacing: 0.12em;
@@ -219,6 +221,73 @@
     white-space: pre-wrap;
     word-break: break-word;
   }
+  .ctrl-log.collapsed { max-height: 4.6em; }
+  .ctrl-artifact-meta {
+    color: var(--dim);
+    font-size: 10px;
+    letter-spacing: 0.1em;
+    display: flex;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+  .ctrl-artifact-meta b { color: var(--ink); font-weight: 500; }
+  .segbar {
+    display: flex;
+    height: 10px;
+    background: #1b1b1b;
+    border: 1px solid var(--line);
+    margin-top: 8px;
+    overflow: hidden;
+  }
+  .segbar > i { display: block; height: 100%; width: 0; transition: width 120ms linear; }
+  .segbar .hit { background: var(--faint); }
+  .segbar .done { background: var(--ink); }
+  .segbar .remain { flex: 1; background: #1b1b1b; }
+  .seg-legend {
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+    color: var(--faint);
+    font-size: 10px;
+    letter-spacing: 0.1em;
+    margin-top: 4px;
+  }
+  .snap-list { margin-top: 2px; }
+  .snap-head {
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px solid var(--line);
+  }
+  .snap-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4px 0;
+    border-bottom: 1px dotted #171717;
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    min-width: 0;
+  }
+  .snap-item > span:first-child {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .snap-item:last-child { border-bottom: 0; }
+  .snap-item .acts button {
+    font: 10px/1 var(--mono);
+    letter-spacing: 0.08em;
+    color: var(--faint);
+    background: transparent;
+    border: 1px solid var(--line);
+    padding: 3px 6px;
+    margin-left: 4px;
+    cursor: default;
+  }
+  .pill.warn { border-color: #7a2a2a; color: #ff9d9d; }
+  .pill.ok { border-color: var(--faint); color: var(--ink); }
   footer {
     color: var(--faint);
     font-size: 10px;
@@ -241,6 +310,13 @@
   <article class="card" id="controlCard">
     <div class="debug-head">
       <h2>Engine Control <span class="muted" id="ctrlMeta"></span></h2>
+      <div class="ctrl-artifact-meta">
+        <span>MODEL <b id="model">—</b></span>
+        <span>QUANT <b id="quant">—</b></span>
+        <span>CTX <b id="ctx">—</b></span>
+      </div>
+    </div>
+    <div class="debug-head" style="margin-bottom:6px">
       <div class="debug-actions">
         <select id="ctrlArtifact" title="engine artifact (.q4e or .gguf)" style="max-width:24rem"></select>
         <span class="pill" id="ctrlState">—</span>
@@ -248,48 +324,68 @@
         <button id="ctrlStop" type="button">STOP</button>
         <button id="ctrlRestart" type="button">RESTART</button>
       </div>
+      <div class="debug-actions">
+        <span class="k">PID</span><span class="v" id="ctrlPid">—</span>
+        <button id="ctrlLogToggle" type="button">LOGS &#9662;</button>
+      </div>
     </div>
-    <div class="row"><span class="k">PID</span><span class="v" id="ctrlPid">—</span></div>
-    <div class="row"><span class="k">CONTEXT</span><span class="v" id="ctrlCtx">—</span></div>
-    <div class="row"><span class="k">DETAIL</span><span class="v" id="ctrlDetail">—</span></div>
-    <pre id="ctrlLog" class="ctrl-log">engine not started</pre>
+    <pre id="ctrlLog" class="ctrl-log collapsed">engine not started</pre>
   </article>
 
   <section class="grid">
     <article class="card wide">
-      <h2>Decode</h2>
+      <div class="debug-head" style="margin-bottom:4px">
+        <h2>Pipeline</h2>
+        <span class="muted" id="pipeReq"></span>
+      </div>
       <div class="row" style="border:0;padding-top:0">
         <div>
           <div class="big" id="tps">0.0<span class="unit">tok/s</span></div>
+          <div class="k" id="pipeRateLabel">WAITING</div>
           <div class="phases" id="phases">
             <span class="pill" data-phase="PREFILL">PREFILL</span>
             <span class="pill" data-phase="THINK">THINK</span>
             <span class="pill" data-phase="GEN">GEN</span>
             <span class="pill" data-phase="TOOL">TOOL</span>
           </div>
-          <div class="k" id="prefillInfo" style="margin-top:6px"></div>
         </div>
         <div style="text-align:right">
-          <div class="k">TOKENS</div>
-          <div class="v" id="tokens">0</div>
-          <div class="k" style="margin-top:8px">TTFT</div>
-          <div class="v" id="ttft">—</div>
+          <div class="k">ETA</div><div class="v" id="eta">—</div>
+          <div class="k" style="margin-top:6px">TTFT</div><div class="v" id="ttft">—</div>
+          <div class="k" style="margin-top:6px">GEN</div><div class="v" id="tokens">0</div>
         </div>
       </div>
-      <canvas id="spark" aria-label="decode speed sparkline"></canvas>
+      <div class="k" id="prefillInfo" style="margin-top:6px"></div>
+      <div class="segbar" title="KV hit · prefilled this turn · remaining">
+        <i id="segHit" class="hit"></i><i id="segDone" class="done"></i><i class="remain"></i>
+      </div>
+      <div class="seg-legend">
+        <span id="segHitLabel">KV HIT 0</span>
+        <span id="segDoneLabel">PREFILLED 0</span>
+        <span id="segRemainLabel">REMAINING 0</span>
+      </div>
+      <canvas id="spark" aria-label="token speed sparkline"></canvas>
+      <div class="row" style="border:0;padding-top:0">
+        <span class="k" id="pipeFoot">IDLE</span>
+        <span class="v" id="elapsed">—</span>
+      </div>
     </article>
 
     <article class="card side">
-      <h2>Engine</h2>
-      <div class="row"><span class="k">MODEL</span><span class="v" id="model">—</span></div>
-      <div class="row"><span class="k">QUANT</span><span class="v" id="quant">—</span></div>
-      <div class="row"><span class="k">CONTEXT</span><span class="v" id="ctx">—</span></div>
-      <div class="row"><span class="k">ELAPSED</span><span class="v" id="elapsed">—</span></div>
+      <div class="debug-head" style="margin-bottom:4px">
+        <h2>KV / Sessions</h2>
+        <div class="debug-actions">
+          <button id="snapNow" type="button" disabled title="engine cache control API pending">SNAPSHOT</button>
+        </div>
+      </div>
+      <div class="k">ACTIVE SLOT</div>
       <div class="row"><span class="k">KV USED</span><span class="v" id="kv">—</span></div>
-      <div class="row"><span class="k">KV HIT</span><span class="v" id="kvhit">—</span></div>
-      <div class="row"><span class="k">PROMPT</span><span class="v" id="promptTok">—</span></div>
-      <div class="row"><span class="k">PREFILL</span><span class="v" id="prefillRate">—</span></div>
-      <div class="bar"><i id="prefillBar"></i></div>
+      <div class="row"><span class="k">PREFIX</span><span class="pill" id="kvhit">—</span></div>
+      <div class="row"><span class="k">SOURCE</span><span class="v" id="kvSource">—</span></div>
+      <div class="row"><span class="k">AUTO-SNAP</span><span class="v" id="kvSnapAt">—</span></div>
+      <div class="k snap-head">SNAPSHOTS <span class="muted" id="snapMeta"></span></div>
+      <div class="snap-list" id="snapList"><span class="muted">none resident</span></div>
+      <div class="k" style="margin-top:8px" id="kvEvict">LAST RESET: none</div>
     </article>
 
     <article class="card half">
@@ -347,6 +443,10 @@
   let retry = 0;
   let timer = null;
   let last = null;
+  const rateHistory = [];
+  let lastRateAt = 0;
+  let lastReqId = "";
+  let wasDecoding = false;
 
   const debugLog = $("debugLog");
   const debugEmpty = $("debugEmpty");
@@ -362,13 +462,27 @@
   const ctrlStop = $("ctrlStop");
   const ctrlRestart = $("ctrlRestart");
   const ctrlPid = $("ctrlPid");
-  const ctrlCtx = $("ctrlCtx");
-  const ctrlDetail = $("ctrlDetail");
   const ctrlLog = $("ctrlLog");
+  const ctrlLogToggle = $("ctrlLogToggle");
   const ctrlMeta = $("ctrlMeta");
   const ctrlArtifact = $("ctrlArtifact");
+  const segHit = $("segHit");
+  const segDone = $("segDone");
+  const segHitLabel = $("segHitLabel");
+  const segDoneLabel = $("segDoneLabel");
+  const segRemainLabel = $("segRemainLabel");
+  const pipeReq = $("pipeReq");
+  const pipeRateLabel = $("pipeRateLabel");
+  const pipeFoot = $("pipeFoot");
+  const etaEl = $("eta");
+  const kvSource = $("kvSource");
+  const kvSnapAt = $("kvSnapAt");
+  const snapList = $("snapList");
+  const snapMeta = $("snapMeta");
+  const kvEvict = $("kvEvict");
   let lastCtrlLog = "";
   let lastArtifactSig = "";
+  let lastControlCore = "";
 
   function fmt(value, digits) {
     if (value === null || value === undefined || Number.isNaN(value)) return "—";
@@ -639,14 +753,7 @@
     ctrlState.classList.toggle("on", state === "running");
     ctrlState.classList.toggle("err", state === "error");
     ctrlPid.textContent = control.pid === null || control.pid === undefined ? "—" : String(control.pid);
-    ctrlCtx.textContent = control.ctx
-      ? formatter.format(control.ctx)
-      : (state === "starting" ? "loading…" : "—");
-    const detail = [];
-    if (control.uptime_s !== null && control.uptime_s !== undefined) detail.push(control.uptime_s + "s");
-    if (control.error) detail.push(control.error);
-    else if (control.last_line) detail.push(control.last_line);
-    ctrlDetail.textContent = detail.join(" · ") || "—";
+    $("ctx").textContent = control.ctx ? formatter.format(control.ctx) : "—";
     ctrlStart.disabled = state === "starting" || state === "running" || state === "stopping";
     ctrlStop.disabled = state === "stopped" || state === "stopping";
     ctrlRestart.disabled = state === "starting" || state === "stopping";
@@ -654,6 +761,7 @@
       const arts = control.artifacts;
       const sig = arts.join("|");
       if (sig !== lastArtifactSig) {
+        const prior = ctrlArtifact.value;
         ctrlArtifact.textContent = "";
         for (const a of arts) {
           const opt = document.createElement("option");
@@ -662,8 +770,20 @@
           ctrlArtifact.appendChild(opt);
         }
         lastArtifactSig = sig;
+        // Repopulating clears the selection; keep the user's pending choice when
+        // it is still present in the new list.
+        if (prior && arts.includes(prior)) ctrlArtifact.value = prior;
       }
-      if (control.core && arts.includes(control.core)) ctrlArtifact.value = control.core;
+      // Only follow the server's core when it actually changes (the engine
+      // started/stopped on another artifact). Telemetry refreshes at ~10 Hz, so
+      // writing it every frame would revert a selection that has not been
+      // started yet.
+      const core = typeof control.core === "string" ? control.core : "";
+      const coreChanged = core !== lastControlCore;
+      lastControlCore = core;
+      if (core !== "" && arts.includes(core) && (coreChanged || ctrlArtifact.value === "")) {
+        ctrlArtifact.value = core;
+      }
       ctrlArtifact.disabled = state === "starting" || state === "running" || state === "stopping";
     }
     const lines = Array.isArray(control.log) ? control.log : [];
@@ -679,7 +799,7 @@
   async function controlAction(action) {
     try {
       const opts = { method: "POST" };
-      if (action === "start" && ctrlArtifact && ctrlArtifact.value) {
+      if ((action === "start" || action === "restart") && ctrlArtifact && ctrlArtifact.value) {
         opts.headers = { "content-type": "application/json" };
         opts.body = JSON.stringify({ core: ctrlArtifact.value });
       }
@@ -687,6 +807,76 @@
       const data = await res.json();
       if (data && data.supported !== undefined) renderControl(data);
     } catch { /* ignore */ }
+  }
+
+  function fmtEta(seconds) {
+    if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds < 0) return "—";
+    if (seconds < 90) return Math.max(1, Math.round(seconds)) + "s";
+    const m = Math.floor(seconds / 60);
+    return m + "m " + Math.round(seconds - m * 60) + "s";
+  }
+
+  function fmtElapsed(ms) {
+    if (ms === null || ms === undefined || !Number.isFinite(ms)) return "—";
+    const seconds = Math.max(0, ms / 1000);
+    return seconds < 90 ? seconds.toFixed(2) + " s" : fmtEta(seconds);
+  }
+
+  function sampleRate(rate) {
+    if (rate === null || rate === undefined || !Number.isFinite(rate)) return;
+    const now = performance.now();
+    if (now - lastRateAt < 500) {
+      if (rateHistory.length > 0) rateHistory[rateHistory.length - 1] = rate;
+      return;
+    }
+    lastRateAt = now;
+    rateHistory.push(rate);
+    if (rateHistory.length > 120) rateHistory.shift();
+  }
+
+  function shortReq(id) {
+    return typeof id === "string" && id.length > 8 ? id.slice(-6) : (id || "");
+  }
+
+  function renderSnapshots(prefix) {
+    const snaps = prefix && Array.isArray(prefix.snapshots) ? prefix.snapshots : [];
+    const slots = prefix ? Number(prefix.slot_count || 0) : 0;
+    const budget = prefix ? Number(prefix.budget_bytes || 0) : 0;
+    const used = snaps.reduce((sum, sn) => sum + (Number(sn.bytes) || 0), 0);
+    const budgetLabel = slots > 0
+      ? "SLOTS " + snaps.length + " / " + slots + " \u00b7 " +
+        (used / 1048576).toFixed(0) + " / " + (budget / 1048576).toFixed(0) + " MiB"
+      : "—";
+    if (snaps.length === 0) {
+      snapMeta.textContent = budgetLabel;
+      snapList.replaceChildren(Object.assign(document.createElement("span"), {
+        className: "muted", textContent: "none resident",
+      }));
+      return;
+    }
+    const rows = snaps.map((sn) => {
+      const row = document.createElement("div");
+      row.className = "snap-item";
+      const label = document.createElement("span");
+      label.textContent = (sn.system ? "sys" : "turn") + "-" + formatter.format(sn.pos);
+      const meta = document.createElement("span");
+      meta.className = "muted";
+      meta.textContent = ((Number(sn.bytes) || 0) / 1048576).toFixed(0) + " MiB";
+      const acts = document.createElement("span");
+      acts.className = "acts";
+      for (const [text, title] of [["LOAD", "engine cache control API pending"], ["PIN", "engine cache control API pending"], ["\u00d7", "engine cache control API pending"]]) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.textContent = text;
+        b.disabled = true;
+        b.title = title;
+        acts.appendChild(b);
+      }
+      row.append(label, meta, acts);
+      return row;
+    });
+    snapList.replaceChildren(...rows);
+    snapMeta.textContent = budgetLabel;
   }
 
   function render(frame) {
@@ -708,47 +898,152 @@
 
     if (session && session.tokens !== undefined) {
       const phase = session.phase || "PREFILL";
+      const prefix = session.prefix || null;
+      const prompt = (prefix && Number(prefix.prompt)) || Number(session.prompt_tokens || 0);
+      const hit = prefix ? Math.max(0, Number(prefix.hit) || 0) : 0;
       const prefillDone = Number(session.prefill_done || 0);
-      const prefillTotal = Number(session.prefill_total || 0);
-      const prefillPct = prefillTotal > 0 ? Math.min(100, (prefillDone / prefillTotal) * 100) : 0;
-      const decoding = phase !== "PREFILL";
-      const rate = decoding ? session.tok_per_s : session.prefill_tok_s;
+      const prefillRate = session.prefill_tok_s;
+      const decoding = phase !== "PREFILL" || Boolean(session.done);
+      const rate = decoding ? session.tok_per_s : prefillRate;
+      const current = session.done ? prompt : Math.min(prompt, hit + prefillDone);
+      const remaining = Math.max(0, prompt - current);
+      const doneThisTurn = Math.min(Math.max(0, prompt - hit), prefillDone);
+
+      if (session.req_id && session.req_id !== lastReqId) {
+        lastReqId = session.req_id;
+        rateHistory.length = 0;
+        lastRateAt = 0;
+        wasDecoding = false;
+      }
+      if (decoding && !wasDecoding) {
+        rateHistory.length = 0;
+        lastRateAt = 0;
+      }
+      wasDecoding = decoding;
+      sampleRate(rate);
+
       $("tps").innerHTML =
         (rate === null || rate === undefined ? "—" : fmt(rate, 1)) + '<span class="unit">tok/s</span>';
+      pipeRateLabel.textContent = decoding ? "DECODE RATE" : "PREFILL RATE";
+      pipeReq.textContent = session.req_id ? "REQ " + shortReq(session.req_id) : "";
+      etaEl.textContent = !decoding && rate > 0 ? fmtEta(remaining / rate) : "—";
       $("tokens").textContent = formatter.format(session.tokens || 0);
       $("ttft").textContent = session.ttft_ms === null || session.ttft_ms === undefined
         ? "—" : formatter.format(session.ttft_ms) + " ms";
-      $("elapsed").textContent = session.elapsed_ms === null || session.elapsed_ms === undefined
-        ? "—" : (session.elapsed_ms / 1000).toFixed(2) + " s";
-      $("kv").textContent = session.kv_used === null || session.kv_used === undefined
-        ? "—" : formatter.format(session.kv_used) + " tok";
-      $("kvhit").textContent = session.kv_hit_pct === null || session.kv_hit_pct === undefined
-        ? "—" : Number(session.kv_hit_pct).toFixed(1) + " %";
-      $("promptTok").textContent = session.prompt_tokens
-        ? formatter.format(session.prompt_tokens) : "—";
-      $("prefillRate").textContent = session.prefill_tok_s === null || session.prefill_tok_s === undefined
-        ? "—" : fmt(session.prefill_tok_s, 1) + " tok/s";
-      setBar("prefillBar", prefillPct);
-      $("prefillInfo").textContent = prefillTotal > 0
-        ? "PREFILL " + formatter.format(prefillDone) + " / " + formatter.format(prefillTotal) +
-          " tok \u00b7 " + prefillPct.toFixed(0) + "%"
+      $("elapsed").textContent = (() => {
+        const peak = rateHistory.length ? Math.max(...rateHistory) : null;
+        const avg = rateHistory.length
+          ? rateHistory.reduce((sum, value) => sum + value, 0) / rateHistory.length
+          : null;
+        return avg === null
+          ? "—"
+          : "AVG " + fmt(avg, 1) + " \u00b7 PEAK " + fmt(peak, 1) + " tok/s";
+      })();
+
+      if (prompt > 0) {
+        const pct = 100 / prompt;
+        segHit.style.width = (hit * pct) + "%";
+        segDone.style.width = (doneThisTurn * pct) + "%";
+        segHitLabel.textContent = "KV HIT " + formatter.format(hit);
+        segDoneLabel.textContent = "PREFILLED " + formatter.format(doneThisTurn);
+        segRemainLabel.textContent = "REMAINING " + formatter.format(remaining);
+        $("prefillInfo").textContent = "PROMPT " + formatter.format(current) + " / " +
+          formatter.format(prompt) + " tok (" + Math.round((current / prompt) * 100) + "%)";
+      } else {
+        segHit.style.width = "0%";
+        segDone.style.width = "0%";
+        segHitLabel.textContent = "KV HIT 0";
+        segDoneLabel.textContent = "PREFILLED 0";
+        segRemainLabel.textContent = "REMAINING 0";
+        $("prefillInfo").textContent = "";
+      }
+
+      const ctx = Number(engine.max_ctx || 0);
+      $("kv").textContent = ctx > 0
+        ? formatter.format(current) + " / " + formatter.format(ctx) +
+          " (" + Math.round((current / ctx) * 100) + "%)"
+        : (current ? formatter.format(current) + " tok" : "—");
+
+      let hitPct = prefix && prompt > 0
+        ? Math.round((hit / prompt) * 100)
+        : (session.kv_hit_pct === null || session.kv_hit_pct === undefined
+          ? null : Number(session.kv_hit_pct));
+      let badge = "—";
+      let badgeClass = "pill";
+      const coldStart = Boolean(prefix && prefix.reset && Number(prefix.cached) === 0);
+      if (prefix) {
+        if (coldStart) {
+          badge = "COLD START";
+        } else if (prefix.reset && prefix.diverge) {
+          badge = "RESET @ " + formatter.format(prefix.diverge_at);
+          badgeClass += " warn";
+        } else if (prefix.restored) {
+          badge = "RESTORED @ " + formatter.format(prefix.start);
+          badgeClass += " ok";
+        } else if (hit > 0) {
+          badge = "HIT " + (hitPct === null ? 0 : hitPct) + "%";
+          badgeClass += " on";
+        } else {
+          badge = "COLD";
+        }
+      } else if (hitPct !== null) {
+        badge = "HIT " + Number(hitPct).toFixed(1) + "%";
+        badgeClass += " on";
+      }
+      $("kvhit").textContent = badge;
+      $("kvhit").className = badgeClass;
+      $("kvhit").title = prefix
+        ? "cached=" + prefix.cached + " lcp=" + prefix.lcp + " diverge " +
+          prefix.cached_tok + "\u2192" + prefix.new_tok
         : "";
-      setPhase(decoding ? phase : "PREFILL");
+
+      if (prefix) {
+        kvSource.textContent = coldStart
+          ? "cold start"
+          : prefix.restored
+            ? "snapshot @ " + formatter.format(prefix.start)
+            : (prefix.reset
+              ? "cold (reset @ " + formatter.format(prefix.diverge_at) + ")"
+              : "live \u00b7 lcp " + formatter.format(prefix.lcp));
+        kvSnapAt.textContent = prefix.snap_at > 0 ? formatter.format(prefix.snap_at) + " tok" : "—";
+        kvEvict.textContent = !coldStart && prefix.reset && prefix.diverge
+          ? "LAST RESET: " + formatter.format(prefix.cached) + " tok cached lost (diverge @ " +
+            formatter.format(prefix.diverge_at) + ")"
+          : "LAST RESET: none";
+      } else {
+        kvSource.textContent = session.kv_used === null || session.kv_used === undefined ? "—" : "live";
+        kvSnapAt.textContent = "—";
+        kvEvict.textContent = "LAST RESET: none";
+      }
+      renderSnapshots(prefix);
+      pipeFoot.textContent = "ELAPSED " + fmtElapsed(session.elapsed_ms);
+      setPhase(phase);
       $("foot").textContent = (session.req_id || "REQUEST") +
         (session.done ? " // " + (session.finish_reason || "done") : " // streaming");
     } else {
       $("tps").innerHTML = '0.0<span class="unit">tok/s</span>';
+      pipeRateLabel.textContent = "WAITING";
+      pipeReq.textContent = "";
+      etaEl.textContent = "—";
       $("tokens").textContent = "0";
       $("ttft").textContent = "—";
       $("elapsed").textContent = "—";
       $("kv").textContent = "—";
       $("kvhit").textContent = "—";
-      $("promptTok").textContent = "—";
-      $("prefillRate").textContent = "—";
+      $("kvhit").className = "pill";
+      kvSource.textContent = "—";
+      kvSnapAt.textContent = "—";
+      kvEvict.textContent = "LAST RESET: none";
+      renderSnapshots(null);
       $("prefillInfo").textContent = "";
-      setBar("prefillBar", 0);
+      segHit.style.width = "0%";
+      segDone.style.width = "0%";
+      segHitLabel.textContent = "KV HIT 0";
+      segDoneLabel.textContent = "PREFILLED 0";
+      segRemainLabel.textContent = "REMAINING 0";
+      pipeFoot.textContent = "IDLE";
       setPhase(null);
-      $("foot").textContent = "IDLE — WAITING FOR A ZED TURN";
+      $("foot").textContent = "IDLE \u2014 WAITING FOR A ZED TURN";
     }
 
     if (gpu) {
@@ -786,7 +1081,10 @@
     $("totalTokens").textContent = formatter.format(totals.tokens || 0);
     $("errors").textContent = formatter.format(totals.errors || 0);
     $("uptime").textContent = "UPTIME " + fmt(frame.uptime_s) + " s";
-    drawSpark(frame.spark);
+    const sparkValues = rateHistory.length >= 2
+      ? rateHistory.slice()
+      : (Array.isArray(frame.spark) ? frame.spark : rateHistory);
+    drawSpark(sparkValues);
   }
 
   function connect() {
@@ -852,6 +1150,10 @@
   ctrlStart.addEventListener("click", () => { void controlAction("start"); });
   ctrlStop.addEventListener("click", () => { void controlAction("stop"); });
   ctrlRestart.addEventListener("click", () => { void controlAction("restart"); });
+  ctrlLogToggle.addEventListener("click", () => {
+    const collapsed = ctrlLog.classList.toggle("collapsed");
+    ctrlLogToggle.textContent = collapsed ? "LOGS \u25be" : "LOGS \u25b4";
+  });
 
   connect();
   setInterval(() => {

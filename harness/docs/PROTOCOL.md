@@ -98,6 +98,31 @@ Sent once per accepted connection and after a model reload.
 `meta` is required before the gateway will accept a request; without it the
 gateway returns `503 engine_unavailable`.
 
+### `prefix`
+
+```json
+{"op":"prefix","req_id":"req_01H...","prompt":14332,"cached":839,"lcp":1,"start":13268,"hit":13268,"restored":true,"reset":false,"snap_at":3814,"diverge":true,"diverge_at":1,"cached_tok":846,"new_tok":8678,"snapshot_bytes":480000000,"snapshots":[{"slot":0,"pos":3814,"system":true,"bytes":480000000},{"slot":1,"pos":13268,"system":false,"bytes":480000000}]}
+```
+
+Sent once per request, after the cache decision and before prefill. It gives the
+HUD the real LCP, the chosen resume point, the reset reason, and the snapshots
+currently resident in host RAM.
+
+| Field | Notes |
+| --- | --- |
+| `prompt` | Prompt length for this request |
+| `cached` | Length of the previously cached token stream |
+| `lcp` | Longest common prefix with that stream |
+| `start` | Token position the prefill resumes at (`hit`) |
+| `hit` | Tokens skipped via exact continuation or a snapshot |
+| `restored` | A snapshot was restored |
+| `reset` | The live state was reset (cold prefill) |
+| `snap_at` | Request's system/tools boundary |
+| `diverge`, `diverge_at` | First differing token vs the live cached stream |
+| `cached_tok`, `new_tok` | The two token ids at `diverge_at` |
+| `snapshot_bytes` | Host RAM per snapshot slot |
+| `snapshots` | `{slot, pos, system, bytes}` entries currently resident |
+
 ### `tok`
 
 ```json
@@ -189,20 +214,24 @@ last forwarded token sequence (`cached_ids`) and the recurrent state:
 
 - **Exact continuation:** if `prompt_ids` extends `cached_ids` exactly, the live
   state is already at `cached_ids.len`; prefill only the new suffix.
-- **Partial match:** compute `lcp = common_prefix(prompt_ids, cached_ids)`, restore
-  the highest snapshot with `pos <= lcp`, set `m.pos = snap.pos`, and prefill
-  `prompt_ids[snap.pos..]`. Snapshots older than a divergence are invalidated.
+- **Partial / cross-session match:** restore the highest snapshot whose stored
+  token prefix matches `prompt_ids`, set `m.pos = snap.pos`, and prefill
+  `prompt_ids[snap.pos..]`. Snapshots are not invalidated by a divergence: a
+  short unrelated request (e.g. title generation) leaves the conversation's
+  snapshots intact, and the next turn restores the best one.
 - `snapshot_at` marks the end of the system/tools prefix; the engine takes a
   snapshot there on the first request that crosses it.
 - A completed turn (stop or max-token cutoff) takes a turn snapshot at the last
   **forwarded** token. A sampled stop token (248046/248044) is not forwarded and
-  is therefore not in `cached_ids`.
+  is therefore not in `cached_ids`. A shorter turn never evicts a longer turn
+  snapshot.
 - `kv_hit_pct = 100 * skipped / prompt_ids.len` is attached to the first `tok`
   frame the writer actually emits (partial UTF-8 tokens may delay it by a frame).
 
-Snapshots cover GDN recurrent state, GDN conv rings, PLE conv, and the indexer
-rolling sums. QSA KV/indexer entries before the resume point stay valid; entries
-from the resume point are overwritten by the re-prefill.
+Snapshots cover GDN recurrent state, GDN conv rings, PLE conv, the indexer
+rolling sums, and the positional QSA K/V + indexer-K caches. Because the KV is
+part of the snapshot, restoring a snapshot after an unrelated request is exact;
+the prefill overwrites entries from the resume point onward.
 
 ## Special token IDs
 

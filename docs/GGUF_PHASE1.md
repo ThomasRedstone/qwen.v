@@ -126,11 +126,14 @@ GgufModel {
 
 * `gguf_gemv(drv, kt, t, x_f32, x_q8, d8, s8, y, stream)` dispatches across the 7
   GPU types (Q6_K uses 56 rows/block, the rest 32).
-* `gguf_model_open` sizes the Arena-v2 slab from the parsed header
+* `gguf_model_open` computes the Arena-v2 budget from the parsed header
   (`gguf_plan_arena`): weights + `kv_size/idx_k_size` at the largest context in
   `[32768,16384,8192,4096]` that fits with 64 MiB headroom, degrading cleanly.
-  GPU tensors stream in with `POSIX_FADV_DONTNEED`; `token_embd` + routed experts
-  are mmap'd; `blk.40.*` is skipped. `embed_row` does the BF16→F32 row lookup.
+  The plan's `ctx` is the source of truth for serving; the GPU slab holds only
+  the weights and `gguf_runtime_open` allocates KV/indexer/state against the rest
+  of the budget (so they are not reserved twice). GPU tensors stream in with
+  `POSIX_FADV_DONTNEED`; `token_embd` + routed experts are mmap'd; `blk.40.*` is
+  skipped. `embed_row` does the BF16→F32 row lookup.
 * `--gguf-load <f> [--dump-dir <d>]` loads a file and (optionally) dumps each
   tensor's activation + GEMV output for parity against `gguf.quants.dequantize`.
 

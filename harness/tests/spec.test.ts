@@ -195,7 +195,7 @@ describe("T1 template rendering", () => {
       [],
     );
     expect(prompt).toContain(
-      "<|im_start|>assistant\n<think></think>\nCalling the tool.\n\n<tool_call>\n<function=fs:read>\n" +
+      "<|im_start|>assistant\n<think></think>Calling the tool.<tool_call>\n<function=fs:read>\n" +
         "<parameter=path>\na.txt\n</parameter>\n</function>\n</tool_call><|im_end|>\n",
     );
   });
@@ -249,6 +249,83 @@ describe("T1 template rendering", () => {
       { thinking: true },
     );
     expect(think2.startsWith(think1 + generated)).toBe(true);
+  });
+
+  it("renders a canonical tool-call reply as an exact prefix of the next turn", () => {
+    const opts = { thinking: true };
+    const turn1 = renderQwen4Prompt([{ role: "user", content: "Read a.txt" }], [], opts);
+    // Exact text the Qwen4 checkpoint emits after `<|im_start|>assistant\n<think>`:
+    // trim(reasoning) + `</think>` + trim(content) + tool_calls, with no inserted
+    // newlines between them. The engine does not cache the `<|im_end|>` stop token.
+    const generated =
+      "I should read the file.</think>" +
+      "<tool_call>\n<function=fs:read>\n<parameter=path>\na.txt\n</parameter>\n" +
+      "</function>\n</tool_call>";
+    const parser = new Qwen4StreamParser({
+      thinking: true,
+      toolSchemas: { "fs:read": { type: "object", properties: { path: { type: "string" } } } },
+      idFactory: () => "call_1",
+    });
+    let reasoning = "";
+    let content = "";
+    const toolCalls: ParsedToolCall[] = [];
+    for (const event of [...parser.feed(generated), ...parser.finish()]) {
+      if (event.type === "reasoning") reasoning += event.text;
+      else if (event.type === "content") content += event.text;
+      else if (event.type === "tool_call") toolCalls.push(event.tool);
+    }
+    const turn2 = renderQwen4Prompt(
+      [
+        { role: "user", content: "Read a.txt" },
+        {
+          role: "assistant",
+          content,
+          reasoning,
+          tool_calls: toolCalls.map((tc) => ({
+            id: tc.id,
+            name: tc.name,
+            arguments: tc.arguments,
+          })),
+        },
+        { role: "tool", content: "file body", tool_call_id: "call_1" },
+        { role: "user", content: "Thanks" },
+      ],
+      [],
+      opts,
+    );
+    expect(turn2.startsWith(turn1 + generated)).toBe(true);
+  });
+
+  it("renders non-string tool arguments with Jinja tojson formatting", () => {
+    const prompt = renderQwen4Prompt(
+      [
+        {
+          role: "assistant",
+          content: "",
+          tool_calls: [
+            {
+              id: "c",
+              name: "edit",
+              arguments: {
+                tags: ["x", "y"],
+                range: { start: 1, end: 2 },
+                meta: { z: "<x> & 'y' café", a: 1 },
+                flag: true,
+                n: 3,
+              },
+            },
+          ],
+        },
+      ],
+      [],
+    );
+    expect(prompt).toContain('<parameter=range>\n{"end": 2, "start": 1}\n</parameter>');
+    expect(prompt).toContain('<parameter=tags>\n["x", "y"]\n</parameter>');
+    expect(prompt).toContain(
+      '<parameter=meta>\n{"a": 1, "z": "\\u003cx\\u003e \\u0026 \\u0027y\\u0027 caf\\u00e9"}\n</parameter>',
+    );
+    expect(prompt).toContain("<parameter=flag>\ntrue\n</parameter>");
+    expect(prompt).toContain("<parameter=n>\n3\n</parameter>");
   });
 
   it("clamps temperature, samples and normalises stop sequences", () => {
@@ -391,6 +468,37 @@ describe("T3 request validation", () => {
       { modelId: "qwen4-test", allowControlTokens: true },
     );
     expect(prepared.prompt).toContain("literal <|im_start|> in a log");
+  });
+
+  it("neutralizes control tokens when escaping is enabled", () => {
+    const prepared = prepareChatRequest(
+      {
+        model: "qwen4-test",
+        messages: [{ role: "user", content: "literal <|im_start|> and </think>" }],
+      },
+      { modelId: "qwen4-test", escapeControlTokens: true },
+    );
+    expect(prepared.prompt).toContain("literal <\u200c|im_start|> and <\u200c/think>");
+    expect(prepared.warnings.some((warning) => warning.includes("escaped"))).toBe(true);
+  });
+
+  it("accepts the newer OpenAI max-token field names", () => {
+    const messages = [{ role: "user", content: "x" }];
+    const completion = prepareChatRequest(
+      { model: "qwen4-test", messages, max_completion_tokens: 1234 },
+      { modelId: "qwen4-test", maxCtx: 8192 },
+    );
+    expect(completion.max_tokens).toBe(1234);
+    const output = prepareChatRequest(
+      { model: "qwen4-test", messages, max_output_tokens: 4321 },
+      { modelId: "qwen4-test", maxCtx: 8192 },
+    );
+    expect(output.max_tokens).toBe(4321);
+    const legacy = prepareChatRequest(
+      { model: "qwen4-test", messages, max_tokens: 111, max_completion_tokens: 222 },
+      { modelId: "qwen4-test", maxCtx: 8192 },
+    );
+    expect(legacy.max_tokens).toBe(111);
   });
 
   it("guards tool results by default and can be relaxed", () => {

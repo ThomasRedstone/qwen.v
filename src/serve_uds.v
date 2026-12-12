@@ -30,6 +30,9 @@ fn (mut m Model) prefill_with_progress(mut server uds.Server, req_id string, ids
 	mut i := 0
 	mut next := u32(0)
 	for i < ids.len {
+		if server.cancelled() {
+			return error('cancelled')
+		}
 		n := if ids.len - i < pf_b { ids.len - i } else { pf_b }
 		is_final := sample && (i + n >= ids.len)
 		next = m.prefill_sub(ids, i, n, start_pos + i, is_final, temp)!
@@ -54,7 +57,13 @@ fn (mut m Model) run_uds_request(mut server uds.Server, req uds.GenerateRequest)
 	// state and skips the cached prefix entirely.
 	plan := m.prepare_prefix(req.prompt_ids)!
 	hit_pct := int(f64(plan.hit) * 100.0 / f64(req.prompt_ids.len))
-	println('prefix: prompt=${req.prompt_ids.len} cached=${m.prefix.cached.len} start=${plan.start} hit=${plan.hit}(${hit_pct}%) restored=${plan.restored} reset=${plan.reset} snap_at=${req.snapshot_at}')
+	mut diverge := ''
+	if plan.lcp < m.prefix.cached.len && plan.lcp < req.prompt_ids.len {
+		diverge = ' diverge_at=${plan.lcp} cached_tok=${m.prefix.cached[plan.lcp]} new_tok=${req.prompt_ids[plan.lcp]}'
+	}
+	println('prefix: prompt=${req.prompt_ids.len} cached=${m.prefix.cached.len} lcp=${plan.lcp} start=${plan.start} hit=${plan.hit}(${hit_pct}%) restored=${plan.restored} reset=${plan.reset} snap_at=${req.snapshot_at}${diverge}')
+	server.send_prefix(req.req_id, prefix_info(&m.prefix, plan, req.prompt_ids.len,
+		req.snapshot_at, req.prompt_ids))
 
 	mut next := u32(0)
 	mut system_taken := false
@@ -63,8 +72,10 @@ fn (mut m Model) run_uds_request(mut server uds.Server, req uds.GenerateRequest)
 		_ = m.prefill_with_progress(mut server, req.req_id,
 			req.prompt_ids[plan.start..req.snapshot_at], m.pos, plan.start, prompt_total, false,
 			f32(0))!
-		if !m.prefix.index.has(req.snapshot_at, true) {
-			m.take_prefix_snapshot(req.snapshot_at, true)!
+		if !prefix_snapshot_has(&m.prefix, req.snapshot_at, true, req.prompt_ids) {
+			m.take_prefix_snapshot(req.snapshot_at, true, req.prompt_ids) or {
+				println('prefix: system snapshot skipped: ${err}')
+			}
 		}
 		system_taken = true
 		next = m.prefill_with_progress(mut server, req.req_id, req.prompt_ids[req.snapshot_at..],
@@ -74,8 +85,10 @@ fn (mut m Model) run_uds_request(mut server uds.Server, req uds.GenerateRequest)
 			plan.start, prompt_total, true, f32(0))!
 	}
 	if req.snapshot_at > 0 && req.snapshot_at == req.prompt_ids.len && !system_taken {
-		if !m.prefix.index.has(req.snapshot_at, true) {
-			m.take_prefix_snapshot(req.snapshot_at, true)!
+		if !prefix_snapshot_has(&m.prefix, req.snapshot_at, true, req.prompt_ids) {
+			m.take_prefix_snapshot(req.snapshot_at, true, req.prompt_ids) or {
+				println('prefix: system snapshot skipped: ${err}')
+			}
 		}
 	}
 	m.remember_prompt(req.prompt_ids)
@@ -113,8 +126,11 @@ fn (mut m Model) run_uds_request(mut server uds.Server, req uds.GenerateRequest)
 	if completed && m.pos > 0 {
 		// Stop tokens and a max_tokens-truncated tail are deliberately not in
 		// cached_ids, so the snapshot position matches m.pos exactly.
-		if !m.prefix.index.has(m.pos, false) && !m.prefix.index.has(m.pos, true) {
-			m.take_prefix_snapshot(m.pos, false)!
+		if !prefix_snapshot_has(&m.prefix, m.pos, false, m.prefix.cached)
+			&& !prefix_snapshot_has(&m.prefix, m.pos, true, m.prefix.cached) {
+			m.take_prefix_snapshot(m.pos, false, m.prefix.cached) or {
+				println('prefix: turn snapshot skipped: ${err}')
+			}
 		}
 	}
 }
@@ -169,7 +185,14 @@ fn run_uds_session(core string, tokenizer_path string, threads int, socket_path 
 	}
 	m.route_enabled = true
 	m.setup_pinning(core) or { println('pin setup: ${err}') }
-	m.prefix.init(m.arena.plan.ctx, q4e_prefix_sizes) or {
+	m.prefix.init(m.arena.plan.ctx, PrefixSizes{
+		gdn:      u64(gdn_state_bytes)
+		conv:     u64(conv_state_bytes)
+		ple_conv: u64(ple_conv_bytes)
+		idx_roll: idx_roll_bytes
+		qsa_kv:   m.arena.plan.kv_bytes
+		qsa_idx:  m.arena.plan.idx_k_bytes
+	}) or {
 		println('prefix cache init failed: ${err}')
 		m.destroy()
 		arena_free(mut arena, &drv)
@@ -214,10 +237,13 @@ fn run_uds_session(core string, tokenizer_path string, threads int, socket_path 
 	for {
 		req := server.next_request() or { break }
 		m.run_uds_request(mut server, req) or {
-			// A partially-forwarded request may have left the recurrent state in an
-			// unknown position; force the next request to cold-prefill.
-			m.clear_prefix_cache()
-			server.send_error(req.req_id, 'internal', err.str())
+			// The live recurrent state is at an unknown position, but token-keyed
+			// snapshots are still valid. Drop only cached_ids so a retry can restore
+			// the best snapshot instead of cold-prefilling the whole conversation.
+			m.prefix.cached.clear()
+			if !server.cancelled() {
+				server.send_error(req.req_id, 'internal', err.str())
+			}
 		}
 	}
 
@@ -225,6 +251,34 @@ fn run_uds_session(core string, tokenizer_path string, threads int, socket_path 
 	m.destroy()
 	arena_free(mut arena, &drv)
 	eng.close()
+}
+
+// GGUF prefill is one token at a time, so report progress in small batches.
+// The .q4e path uses pf_b (256); at ~10 tok/s that would leave the HUD at 0%
+// for ~25 s between frames. 16 keeps the bar moving without flooding the socket.
+const gguf_pf_progress = 16
+
+// Forward prompt tokens while emitting `progress` frames for the HUD. `base` is
+// the prompt position the request resumed at; `total` is the number of tokens
+// this request actually prefills.
+fn (mut rt GgufRuntime) prefill_ids_with_progress(mut server uds.Server, req_id string,
+	ids []u32, base int, total int, sample_last bool) !u32 {
+	mut last := u32(0)
+	mut i := 0
+	for i < ids.len {
+		if server.cancelled() {
+			return error('cancelled')
+		}
+		n := if ids.len - i < gguf_pf_progress { ids.len - i } else { gguf_pf_progress }
+		for j in 0 .. n {
+			last = rt.forward_token(ids[i + j], f32(0), sample_last && (i + j == ids.len - 1))!
+		}
+		i += n
+		if total > 0 {
+			server.send_progress(req_id, rt.pos - base, total)
+		}
+	}
+	return last
 }
 
 // GGUF arm of `--serve-uds`: same NDJSON protocol, but the forward path is the
@@ -239,43 +293,67 @@ fn run_uds_gguf_request(mut server uds.Server, mut rt GgufRuntime, req uds.Gener
 		return
 	}
 	plan := rt.prepare_prefix(req.prompt_ids) or {
+		rt.prefix.cached.clear()
 		server.send_error(req.req_id, 'internal', err.str())
 		return
 	}
 	t0 := C.qw4_now_us()
 	prompt_len := req.prompt_ids.len
 	hit_pct := if prompt_len > 0 { plan.hit * 100 / prompt_len } else { 0 }
-	println('prefix: prompt=${prompt_len} cached=${rt.prefix.cached.len} start=${plan.start} hit=${plan.hit}(${hit_pct}%) restored=${plan.restored} reset=${plan.reset} snap_at=${req.snapshot_at}')
+	mut diverge := ''
+	if plan.lcp < rt.prefix.cached.len && plan.lcp < prompt_len {
+		diverge = ' diverge_at=${plan.lcp} cached_tok=${rt.prefix.cached[plan.lcp]} new_tok=${req.prompt_ids[plan.lcp]}'
+	}
+	println('prefix: prompt=${prompt_len} cached=${rt.prefix.cached.len} lcp=${plan.lcp} start=${plan.start} hit=${plan.hit}(${hit_pct}%) restored=${plan.restored} reset=${plan.reset} snap_at=${req.snapshot_at}${diverge}')
+	server.send_prefix(req.req_id, prefix_info(&rt.prefix, plan, prompt_len, req.snapshot_at,
+		req.prompt_ids))
 
 	mut next := u32(0)
 	mut system_taken := false
+	prompt_total := prompt_len - plan.start
 	if req.snapshot_at > plan.start && req.snapshot_at < prompt_len {
-		_ = rt.prefill_ids(req.prompt_ids[plan.start..req.snapshot_at], false) or {
-			server.send_error(req.req_id, 'internal', err.str())
+		_ = rt.prefill_ids_with_progress(mut server, req.req_id,
+			req.prompt_ids[plan.start..req.snapshot_at], plan.start, prompt_total, false) or {
+			// The live state is at an unknown position; keep token snapshots so
+			// the next attempt can restore the best one.
+			rt.prefix.cached.clear()
+			if !server.cancelled() {
+				server.send_error(req.req_id, 'internal', err.str())
+			}
 			return
 		}
-		if !rt.prefix.index.has(req.snapshot_at, true) {
-			rt.take_prefix_snapshot(req.snapshot_at, true) or {
-				server.send_error(req.req_id, 'internal', err.str())
-				return
+		if !prefix_snapshot_has(&rt.prefix, req.snapshot_at, true, req.prompt_ids) {
+			rt.take_prefix_snapshot(req.snapshot_at, true, req.prompt_ids) or {
+				println('prefix: system snapshot skipped: ${err}')
 			}
 		}
 		system_taken = true
-		next = rt.prefill_ids(req.prompt_ids[req.snapshot_at..], true) or {
-			server.send_error(req.req_id, 'internal', err.str())
+		next = rt.prefill_ids_with_progress(mut server, req.req_id, req.prompt_ids[req.snapshot_at..],
+			plan.start, prompt_total, true) or {
+			// The live state is at an unknown position; keep token snapshots so
+			// the next attempt can restore the best one.
+			rt.prefix.cached.clear()
+			if !server.cancelled() {
+				server.send_error(req.req_id, 'internal', err.str())
+			}
 			return
 		}
 	} else {
-		next = rt.prefill_ids(req.prompt_ids[plan.start..], true) or {
-			server.send_error(req.req_id, 'internal', err.str())
+		next = rt.prefill_ids_with_progress(mut server, req.req_id, req.prompt_ids[plan.start..],
+			plan.start, prompt_total, true) or {
+			// The live state is at an unknown position; keep token snapshots so
+			// the next attempt can restore the best one.
+			rt.prefix.cached.clear()
+			if !server.cancelled() {
+				server.send_error(req.req_id, 'internal', err.str())
+			}
 			return
 		}
 	}
 	if req.snapshot_at > 0 && req.snapshot_at == prompt_len && !system_taken {
-		if !rt.prefix.index.has(req.snapshot_at, true) {
-			rt.take_prefix_snapshot(req.snapshot_at, true) or {
-				server.send_error(req.req_id, 'internal', err.str())
-				return
+		if !prefix_snapshot_has(&rt.prefix, req.snapshot_at, true, req.prompt_ids) {
+			rt.take_prefix_snapshot(req.snapshot_at, true, req.prompt_ids) or {
+				println('prefix: system snapshot skipped: ${err}')
 			}
 		}
 	}
@@ -305,14 +383,16 @@ fn run_uds_gguf_request(mut server uds.Server, mut rt GgufRuntime, req uds.Gener
 		}
 		prev := next
 		next = rt.forward_token(prev, req.temperature, true) or {
+			rt.prefix.cached.clear()
 			server.send_error(req.req_id, 'internal', err.str())
 			break
 		}
 		rt.remember_forwarded(prev)
 	}
 	if completed && rt.pos > 0 {
-		if !rt.prefix.index.has(rt.pos, false) && !rt.prefix.index.has(rt.pos, true) {
-			rt.take_prefix_snapshot(rt.pos, false) or {}
+		if !prefix_snapshot_has(&rt.prefix, rt.pos, false, rt.prefix.cached)
+			&& !prefix_snapshot_has(&rt.prefix, rt.pos, true, rt.prefix.cached) {
+			rt.take_prefix_snapshot(rt.pos, false, rt.prefix.cached) or {}
 		}
 	}
 }
@@ -343,12 +423,20 @@ fn run_uds_gguf_session(core string, tokenizer_path string, threads int, socket_
 	if engram == '' {
 		engram = '-'
 	}
-	ctx := os.getenv_opt('QWEN4_CTX') or { '4096' }.int()
-	mut rt := gguf_runtime_open(mut drv, kt, core, engram, threads, ctx, -1, '') or {
+	// `QWEN4_CTX` is an override; unset means "use the VRAM-aware plan"
+	// (`gguf_plan_arena`, the same 4096→32768 ladder as the .q4e arena).
+	ctx_env := os.getenv_opt('QWEN4_CTX') or { '' }
+	ctx_override := ctx_env.int()
+	mut rt := gguf_runtime_open(mut drv, kt, core, engram, threads, ctx_override, -1, '') or {
 		println('runtime init failed: ${err}')
 		exit(1)
 	}
-	println('engine: ctx=${ctx} quant=IQ3_XXS pin=${rt.moe.pin_count} engram=${engram != '-'}')
+	ctx_source := if ctx_override > 0 { 'QWEN4_CTX=${ctx_override}' } else { 'auto' }
+	println('arena: ctx=${rt.ctx_cap} kv=Q8_0 source=${ctx_source}')
+	println('engine: quant=IQ3_XXS pin=${rt.moe.pin_count} engram=${engram != '-'}')
+	if rt.ctx_cap < 16384 {
+		println('WARNING: ctx=${rt.ctx_cap} is small; agent prompts (Zed system+tools) often exceed it. Free VRAM for a larger auto context, or set QWEN4_CTX.')
+	}
 	rt.prefix.init(rt.ctx_cap, gguf_prefix_sizes(rt)) or {
 		println('prefix cache init failed: ${err}')
 		exit(1)
@@ -359,7 +447,7 @@ fn run_uds_gguf_session(core string, tokenizer_path string, threads int, socket_
 		meta:           uds.Meta{
 			model_id:       'qwen4-35b-a3b-iq3_xxs'
 			quant:          'IQ3_XXS'
-			max_ctx:        ctx
+			max_ctx:        rt.ctx_cap
 			engine_version: 'uds-gguf-0.1.0'
 			think_open:     '<think>'
 			think_close:    '</think>'

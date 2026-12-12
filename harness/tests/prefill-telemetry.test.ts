@@ -37,4 +37,35 @@ describe("prefill telemetry", () => {
     expect(isEngineResponseFrame({ op: "progress", req_id: "r" })).toBe(true);
     expect(isEngineResponseFrame({ op: "nope" })).toBe(false);
   });
+
+  it("stores the structured prefix/cache decision and snapshots", () => {
+    const hub = new TelemetryHub();
+    hub.begin("r3", { model: "m", promptTokens: 14332, maxTokens: 16 });
+    hub.prefix("r3", {
+      op: "prefix",
+      req_id: "r3",
+      prompt: 14332,
+      cached: 839,
+      lcp: 1,
+      start: 0,
+      hit: 0,
+      restored: false,
+      reset: true,
+      snap_at: 3814,
+      diverge: true,
+      diverge_at: 1,
+      cached_tok: 846,
+      new_tok: 8678,
+      snapshot_bytes: 1024,
+      snapshots: [{ slot: 0, pos: 3814, system: true, bytes: 1024 }],
+      slot_count: 2,
+      budget_bytes: 2048,
+    });
+
+    const session = hub.view().sessions[0]!;
+    expect(session.prefix?.reset).toBe(true);
+    expect(session.prefix?.diverge_at).toBe(1);
+    expect(session.prefix?.snapshots[0]?.pos).toBe(3814);
+    expect(isEngineResponseFrame({ op: "prefix", req_id: "r" })).toBe(true);
+  });
 });

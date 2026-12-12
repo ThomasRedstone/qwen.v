@@ -53,8 +53,41 @@ pub:
 	channel_capacity int = 2048
 }
 
+pub struct SnapInfo {
+pub:
+	slot   int
+	pos    int
+	system bool
+	bytes  u64
+}
+
+/// Prefix-cache decision for one request. Sent once before prefill so the HUD
+/// can render the KV hit, reset reason and resident snapshots without parsing
+/// the engine log.
+pub struct PrefixInfo {
+pub:
+	prompt         int
+	cached         int
+	lcp            int
+	start          int
+	hit            int
+	restored       bool
+	reset          bool
+	snap_at        int
+	diverge        bool
+	diverge_at     int
+	cached_tok     u32
+	new_tok        u32
+	snapshot_bytes u64
+	snapshots      [2]SnapInfo
+	snapshot_count int
+	slot_count     int
+	budget_bytes   u64
+}
+
 enum FrameKind {
 	meta
+	prefix
 	token
 	progress
 	done
@@ -76,6 +109,7 @@ struct Frame {
 	elapsed_ms      int
 	progress_done   int
 	progress_total  int
+	prefix          PrefixInfo
 }
 
 @[heap]
@@ -213,6 +247,17 @@ pub fn (mut s Server) send_progress(req_id string, done int, total int) {
 		req_id:         req_id
 		progress_done:  done
 		progress_total: total
+	}
+	if s.out_ch.try_push(frame) != .success {
+		s.overflow.store(true)
+	}
+}
+
+pub fn (mut s Server) send_prefix(req_id string, info PrefixInfo) {
+	frame := Frame{
+		kind:   .prefix
+		req_id: req_id
+		prefix: info
 	}
 	if s.out_ch.try_push(frame) != .success {
 		s.overflow.store(true)
@@ -379,6 +424,18 @@ fn (mut s Server) write_frame(f Frame) {
 	line := match f.kind {
 		.meta {
 			'{"op":"meta","model_id":"${json_escape(s.meta.model_id)}","quant":"${json_escape(s.meta.quant)}","max_ctx":${s.meta.max_ctx},"engine_version":"${json_escape(s.meta.engine_version)}","think_open":"${json_escape(s.meta.think_open)}","think_close":"${json_escape(s.meta.think_close)}"}\n'
+		}
+		.prefix {
+			mut snaps := '['
+			for i in 0 .. f.prefix.snapshot_count {
+				sn := f.prefix.snapshots[i]
+				if i > 0 {
+					snaps += ','
+				}
+				snaps += '{"slot":${sn.slot},"pos":${sn.pos},"system":${sn.system},"bytes":${sn.bytes}}'
+			}
+			snaps += ']'
+			'{"op":"prefix","req_id":"${json_escape(f.req_id)}","prompt":${f.prefix.prompt},"cached":${f.prefix.cached},"lcp":${f.prefix.lcp},"start":${f.prefix.start},"hit":${f.prefix.hit},"restored":${f.prefix.restored},"reset":${f.prefix.reset},"snap_at":${f.prefix.snap_at},"diverge":${f.prefix.diverge},"diverge_at":${f.prefix.diverge_at},"cached_tok":${f.prefix.cached_tok},"new_tok":${f.prefix.new_tok},"snapshot_bytes":${f.prefix.snapshot_bytes},"slot_count":${f.prefix.slot_count},"budget_bytes":${f.prefix.budget_bytes},"snapshots":${snaps}}\n'
 		}
 		.token {
 			if f.kv_hit_pct >= 0 {

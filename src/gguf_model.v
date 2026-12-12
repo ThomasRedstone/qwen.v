@@ -191,7 +191,12 @@ pub fn gguf_model_open(path string, drv &CudaDriver, kt &KernelTable) !GgufModel
 	mi := drv.mem_get_info()!
 	plan := gguf_plan_arena(weight_bytes, mi.free)!
 
-	slab := drv.mem_alloc(plan.total_bytes)!
+	// The plan is the VRAM budget: weights + KV/indexer at `plan.ctx` + fixed
+	// recurrent state + scratch. Only the weights live in this slab; the runtime
+	// allocates KV/indexer/state separately in gguf_runtime_open(), so reserving
+	// the whole plan here would allocate the KV/indexer (and state) twice.
+	slab_bytes := align256(weight_bytes)
+	slab := drv.mem_alloc(slab_bytes)!
 	stg := drv.host_alloc(u64(4) * 1024 * 1024, 0)!
 
 	mut tensors := []GpuTensor{cap: order.len}
@@ -241,7 +246,7 @@ pub fn gguf_model_open(path string, drv &CudaDriver, kt &KernelTable) !GgufModel
 	return GgufModel{
 		path:        path
 		slab:        slab
-		slab_bytes:  plan.total_bytes
+		slab_bytes:  slab_bytes
 		plan:        plan
 		tensors:     tensors
 		by_name:     by_name
@@ -2210,7 +2215,10 @@ fn gguf_runtime_open(mut drv CudaDriver, kt KernelTable, path string, engram_pat
 		ple.has_engram = true
 	}
 
-	cap := if ctx_cap < 1 { 64 } else { ctx_cap }
+	cap := if ctx_cap > 0 { ctx_cap } else { m.plan.ctx }
+	if cap < 1 {
+		return error('gguf runtime: invalid context capacity ${cap}')
+	}
 	maxg := cap / indexer_ratio + 1
 	state_stride := u64(gdn_hv * gdn_head_dim * gdn_head_dim)
 	conv_dim0 := 2 * gdn_hk * gdn_head_dim + gdn_hv * gdn_head_dim
@@ -2322,12 +2330,19 @@ fn gguf_prefix_sizes(rt &GgufRuntime) PrefixSizes {
 		conv:     u64(rt.n_gdn) * u64(conv_dim0) * u64(gdn_conv_k - 1) * 4
 		ple_conv: u64(hc_streams) * u64(d_model) * 9 * 4
 		idx_roll: u64(rt.n_qsa) * u64(indexer_head_dim) * 4
+		qsa_kv:   u64(rt.n_qsa) * u64(rt.ctx_cap) * u64(qsa_kv_token_bytes) * 2
+		qsa_idx:  u64(rt.n_qsa) * u64(rt.ctx_cap / indexer_ratio + 1) * u64(indexer_head_dim) * 4
 	}
 }
 
 fn (mut rt GgufRuntime) clear_prefix_cache() {
 	rt.prefix.index.clear()
 	rt.prefix.cached.clear()
+	for i in 0 .. prefix.max_snapshots {
+		mut s := &rt.prefix.snaps[i]
+		s.valid = false
+		s.tokens.clear()
+	}
 }
 
 fn (mut rt GgufRuntime) remember_prompt(ids []u32) {
@@ -2345,11 +2360,18 @@ fn (mut rt GgufRuntime) remember_forwarded(id u32) {
 	rt.prefix.cached << id
 }
 
-fn (mut rt GgufRuntime) take_prefix_snapshot(pos int, system bool) ! {
+fn (mut rt GgufRuntime) take_prefix_snapshot(pos int, system bool, tokens []u32) ! {
 	if !rt.prefix.enabled || pos <= 0 || pos > rt.ctx_cap {
 		return
 	}
+	if tokens.len < pos {
+		return
+	}
 	slot := rt.prefix.index.add(pos, system)
+	if slot < 0 {
+		// Keeping a longer turn snapshot saves more future prefill.
+		return
+	}
 	rt.prefix.ensure_slot(slot)!
 	if !rt.prefix.snaps[slot].alloc {
 		return error('prefix snapshot buffers are not allocated')
@@ -2360,11 +2382,13 @@ fn (mut rt GgufRuntime) take_prefix_snapshot(pos int, system bool) ! {
 	idx := rt.qsa_roll
 	drv := rt.drv
 	stream := rt.stream
-	rt.prefix.save_regions(slot, &drv, gdn, conv, ple, idx, stream)!
+	rt.prefix.save_regions(slot, &drv, gdn, conv, ple, idx, rt.qsa_kvk, rt.qsa_kvv, rt.qsa_idx,
+		stream)!
 	mut snap := &rt.prefix.snaps[slot]
 	snap.pos = pos
 	snap.tok_hist = rt.ple.tok_hist
 	snap.rng = rt.rng
+	snap.tokens = tokens[0..pos].clone()
 	snap.valid = true
 }
 
@@ -2378,7 +2402,8 @@ fn (mut rt GgufRuntime) restore_prefix_snapshot(slot int) ! {
 	idx := rt.qsa_roll
 	drv := rt.drv
 	stream := rt.stream
-	rt.prefix.load_regions(slot, &drv, gdn, conv, ple, idx, stream)!
+	rt.prefix.load_regions(slot, &drv, gdn, conv, ple, idx, rt.qsa_kvk, rt.qsa_kvv, rt.qsa_idx,
+		stream)!
 	snap := &rt.prefix.snaps[slot]
 	rt.ple.tok_hist = snap.tok_hist
 	rt.rng = snap.rng
@@ -2394,18 +2419,21 @@ fn (mut rt GgufRuntime) prepare_prefix(new_ids []u32) !PrefixPlan {
 		return error('prepare_prefix: empty prompt')
 	}
 	lcp := prefix.common_prefix(new_ids, rt.prefix.cached)
+	plan.lcp = lcp
 	cache_current := rt.prefix.cached.len > 0 && rt.pos == rt.prefix.cached.len
 	if cache_current && lcp == rt.prefix.cached.len && new_ids.len > rt.prefix.cached.len {
 		plan.start = rt.prefix.cached.len
 		plan.hit = plan.start
 		return plan
 	}
-	mut limit := lcp
-	if limit >= new_ids.len {
-		limit = new_ids.len - 1
+	mut limit := new_ids.len - 1
+	if limit < 0 {
+		limit = 0
 	}
-	rt.prefix.index.invalidate_after(lcp)
-	if slot := rt.prefix.index.best(limit) {
+	// Match by stored token prefix. Unrelated requests (e.g. title generation)
+	// leave the conversation's snapshots intact, and a later turn restores the
+	// best one even though the live `cached` sequence was replaced.
+	if slot := best_matching_snapshot(&rt.prefix, new_ids, limit) {
 		rt.restore_prefix_snapshot(slot)!
 		plan.start = rt.prefix.snaps[slot].pos
 		plan.hit = plan.start
@@ -2458,8 +2486,8 @@ fn (mut rt GgufRuntime) prefix_prefill_check(prompt []u32, snapshot_at int) !u32
 		for _, id in prompt[plan.start..snapshot_at] {
 			_ = rt.forward_token(id, f32(0), false)!
 		}
-		if !rt.prefix.index.has(snapshot_at, true) {
-			rt.take_prefix_snapshot(snapshot_at, true)!
+		if !prefix_snapshot_has(&rt.prefix, snapshot_at, true, prompt) {
+			rt.take_prefix_snapshot(snapshot_at, true, prompt)!
 		}
 		system_taken = true
 		s := prompt[snapshot_at..]
@@ -2473,8 +2501,8 @@ fn (mut rt GgufRuntime) prefix_prefill_check(prompt []u32, snapshot_at int) !u32
 		}
 	}
 	if snapshot_at > 0 && snapshot_at == plen && !system_taken {
-		if !rt.prefix.index.has(snapshot_at, true) {
-			rt.take_prefix_snapshot(snapshot_at, true)!
+		if !prefix_snapshot_has(&rt.prefix, snapshot_at, true, prompt) {
+			rt.take_prefix_snapshot(snapshot_at, true, prompt)!
 		}
 	}
 	rt.remember_prompt(prompt)
@@ -2513,8 +2541,9 @@ fn (mut rt GgufRuntime) warm_run(prompt []u32, n int, snapshot_at int) !PrefixRe
 		res.sum = (res.sum << 7) | (res.sum >> 57)
 	}
 	if rt.pos > 0 {
-		if !rt.prefix.index.has(rt.pos, false) && !rt.prefix.index.has(rt.pos, true) {
-			rt.take_prefix_snapshot(rt.pos, false)!
+		if !prefix_snapshot_has(&rt.prefix, rt.pos, false, rt.prefix.cached)
+			&& !prefix_snapshot_has(&rt.prefix, rt.pos, true, rt.prefix.cached) {
+			rt.take_prefix_snapshot(rt.pos, false, rt.prefix.cached)!
 		}
 	}
 	return res
@@ -3187,7 +3216,7 @@ pub fn cmd_gguf_serve(rest []string) {
 	model := if pos.len > 0 && pos[0] != '' { pos[0] } else { 'qwen4.gguf' }
 	engram := if pos.len > 1 { pos[1] } else { '-' }
 	threads := if pos.len > 2 { pos[2].int() } else { 6 }
-	ctx := if pos.len > 3 { pos[3].int() } else { 4096 }
+	ctx := if pos.len > 3 { pos[3].int() } else { 0 } // 0 = auto (VRAM plan)
 	mut drv := cuda_driver_open() or {
 		println('CUDA init failed: ${err}')
 		exit(1)
@@ -3205,7 +3234,7 @@ pub fn cmd_gguf_serve(rest []string) {
 		println('runtime init failed: ${err}')
 		exit(1)
 	}
-	println('READY engram=${rt.ple.has_engram} layers=${rt.layers.len} gdn=${rt.n_gdn} qsa=${rt.n_qsa} pin=${rt.moe.pin_count}')
+	println('READY ctx=${rt.ctx_cap} engram=${rt.ple.has_engram} layers=${rt.layers.len} gdn=${rt.n_gdn} qsa=${rt.n_qsa} pin=${rt.moe.pin_count}')
 	C.qw4_flush_stdout()
 	for {
 		line := os.get_line()

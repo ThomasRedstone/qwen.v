@@ -1,8 +1,10 @@
 // Prefix-cache bookkeeping, independent of CUDA/model state.
 //
-// Slot 0 is reserved for the system/tools prefix snapshot. Slots 1..N-1 are a
-// ring of completed-turn snapshots. The buffers themselves live in
-// `src/prefix_cache.v`; this module only tracks positions/validity.
+// Slot 0 is reserved for the system/tools prefix snapshot. Slots 1..N-1 hold
+// completed-turn snapshots; when they are full, the shortest prefix is evicted
+// (and a shorter new snapshot is skipped) because a longer prefix saves more
+// future prefill. The buffers themselves live in `src/prefix_cache.v`; this
+// module only tracks positions/validity.
 module prefix
 
 pub const max_snapshots = 2
@@ -47,8 +49,11 @@ pub fn (idx &Index) has(pos int, system bool) bool {
 	return false
 }
 
-/// Returns the storage slot to write. Reuses an existing snapshot at the same
-/// position; otherwise overwrites the next turn slot (slot 0 is system-only).
+/// Returns the storage slot to write, or -1 to skip capture. Reuses an existing
+/// snapshot at the same position; otherwise overwrites a free turn slot. When
+/// every turn slot is occupied, the *smallest* prefix is evicted, and a smaller
+/// new snapshot is skipped: keeping the longest prefix saves the most future
+/// prefill (auxiliary short requests must not evict a long conversation).
 pub fn (mut idx Index) add(pos int, system bool) int {
 	if system {
 		idx.slots[0] = Snapshot{
@@ -63,17 +68,33 @@ pub fn (mut idx Index) add(pos int, system bool) int {
 			return i
 		}
 	}
-	slot := idx.next_turn
-	idx.next_turn++
-	if idx.next_turn >= max_snapshots {
-		idx.next_turn = 1
+	for i in 1 .. max_snapshots {
+		if !idx.slots[i].valid {
+			idx.slots[i] = Snapshot{
+				pos:    pos
+				valid:  true
+				system: false
+			}
+			return i
+		}
 	}
-	idx.slots[slot] = Snapshot{
+	mut min_pos := idx.slots[1].pos
+	mut min_slot := 1
+	for i in 2 .. max_snapshots {
+		if idx.slots[i].pos < min_pos {
+			min_pos = idx.slots[i].pos
+			min_slot = i
+		}
+	}
+	if pos <= min_pos {
+		return -1
+	}
+	idx.slots[min_slot] = Snapshot{
 		pos:    pos
 		valid:  true
 		system: false
 	}
-	return slot
+	return min_slot
 }
 
 /// Highest valid snapshot with `pos <= limit`, or none.

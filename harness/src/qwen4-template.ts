@@ -137,6 +137,8 @@ export interface Qwen4TemplateOptions {
   maxCtx?: number;
   defaultThinking?: boolean;
   allowControlTokens?: boolean;
+  /** Neutralize reserved tokens in free-form text instead of rejecting it. */
+  escapeControlTokens?: boolean;
   guardToolResults?: boolean;
   rejectToolSchemaRequired?: boolean;
   addGenerationPrompt?: boolean;
@@ -272,9 +274,25 @@ function normalizeToolCalls(value: unknown, where: string): NormalizedToolCall[]
   return out;
 }
 
+function escapeControlTokensIn(text: string): string {
+  // A zero-width non-joiner after `<` keeps the text readable but prevents the
+  // tokenizer's added-token matcher from emitting the real control id.
+  let out = text;
+  for (const token of CONTROL_TOKENS) {
+    out = out.split(token).join(`<\u200c${token.slice(1)}`);
+  }
+  return out;
+}
+
 function normalizeMessages(
   value: unknown,
-  opts: { guardToolResults: boolean; allowControlTokens: boolean; rejectRequired: boolean },
+  opts: {
+    guardToolResults: boolean
+    allowControlTokens: boolean
+    escapeControlTokens: boolean
+    rejectRequired: boolean
+    warn: (message: string) => void
+  },
 ): NormalizedMessage[] {
   if (!Array.isArray(value) || value.length === 0) {
     throw new HttpError(400, "invalid_messages", "messages must be a non-empty array");
@@ -283,8 +301,8 @@ function normalizeMessages(
   for (const [i, raw] of value.entries()) {
     const m = asRecord(raw, `messages[${i}]`);
     const role = normalizeRole(m["role"], `messages[${i}]`);
-    const content = contentToText(m["content"], `messages[${i}]`);
     const where = `messages[${i}]`;
+    let content = contentToText(m["content"], `messages[${i}]`);
 
     if (
       !opts.allowControlTokens &&
@@ -292,12 +310,17 @@ function normalizeMessages(
     ) {
       const hit = CONTROL_TOKENS.find((token) => content.includes(token));
       if (hit !== undefined) {
-        throw new HttpError(
-          400,
-          "control_token_injection",
-          `${where} contains the reserved control token ${JSON.stringify(hit)}; ` +
-            "escape or remove it (set QWEN4_ALLOW_CONTROL_TOKENS=1 only for trusted debugging)",
-        );
+        if (!opts.escapeControlTokens) {
+          throw new HttpError(
+            400,
+            "control_token_injection",
+            `${where} contains the reserved control token ${JSON.stringify(hit)}; ` +
+              "escape or remove it, or set QWEN4_ESCAPE_CONTROL_TOKENS=1 to neutralize it " +
+              "(QWEN4_ALLOW_CONTROL_TOKENS=1 is only for trusted debugging and lets it become a real token)",
+          );
+        }
+        content = escapeControlTokensIn(content);
+        opts.warn(`${where}: escaped reserved control token(s) in free-form text`);
       }
     }
 
@@ -513,12 +536,46 @@ function renderToolPreamble(tools: NormalizedTool[]): string {
   return out;
 }
 
+// Jinja's `tojson` (what the checkpoint template uses for non-string arguments)
+// sorts keys, uses `, `/`: ` separators and HTML-escapes `<`, `>`, `&`, `'`.
+function htmlSafeJson(value: unknown): string {
+  const json = jsonWithSpaces(value).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e")
+    .replaceAll("&", "\\u0026")
+    .replaceAll("'", "\\u0027");
+  return json;
+}
+
+function jsonWithSpaces(value: unknown): string {
+  if (value === null) return "null";
+  if (typeof value === "string") return asciiJsonString(value);
+  if (typeof value === "number") return Number.isFinite(value) ? JSON.stringify(value) : "null";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (Array.isArray(value)) return `[${value.map(jsonWithSpaces).join(", ")}]`;
+  if (typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const fields = Object.keys(record)
+      .sort()
+      .map((key) => `${asciiJsonString(key)}: ${jsonWithSpaces(record[key])}`);
+    return `{${fields.join(", ")}}`;
+  }
+  return "null";
+}
+
+// Python's json.dumps (and therefore Jinja's `tojson`) escapes non-ASCII by default.
+function asciiJsonString(value: string): string {
+  return JSON.stringify(value).replace(
+    /[\u007f-\uffff]/g,
+    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+}
+
 function renderArgumentValue(value: unknown): string {
+  // Strings are rendered verbatim; everything else matches Jinja `tojson`.
   if (typeof value === "string") return value;
   if (typeof value === "number" || typeof value === "boolean" || value === null) {
-    return String(value);
+    return JSON.stringify(value);
   }
-  return JSON.stringify(value);
+  return htmlSafeJson(value);
 }
 
 export interface RenderedPrompt {
@@ -548,17 +605,21 @@ export function renderQwen4PromptParts(
     prompt += systemPrefix;
   }
 
-  const thinkBlock = (reasoning: string | undefined): string => `<think>${reasoning ?? ""}</think>`;
+  // The checkpoint template trims reasoning/content and appends content and
+  // tool calls directly after `</think>` with no separator newline. Re-rendered
+  // history must be byte-identical to the tokens the model generated, otherwise
+  // the next request's LCP stops at this assistant turn and the prefix cache
+  // falls back to the system snapshot.
+  const thinkBlock = (reasoning: string | undefined): string =>
+    `<think>${(reasoning ?? "").trim()}</think>`;
 
   for (let i = 0; i < rest.length; i++) {
     const msg = rest[i]!;
     const next = rest[i + 1];
     if (msg.role === "assistant" && msg.tool_calls !== undefined && msg.tool_calls.length > 0) {
-      prompt += `<|im_start|>assistant\n${thinkBlock(msg.reasoning)}`;
-      const trimmed = msg.content.trim();
-      if (trimmed.length > 0) prompt += `\n${trimmed}\n`;
+      prompt += `<|im_start|>assistant\n${thinkBlock(msg.reasoning)}${msg.content.trim()}`;
       for (const tc of msg.tool_calls) {
-        prompt += `\n<tool_call>\n<function=${tc.name}>\n`;
+        prompt += `<tool_call>\n<function=${tc.name}>\n`;
         for (const [key, value] of Object.entries(tc.arguments)) {
           prompt += `<parameter=${key}>\n${renderArgumentValue(value)}\n</parameter>\n`;
         }
@@ -575,7 +636,7 @@ export function renderQwen4PromptParts(
     }
     const role = msg.role === "developer" ? "system" : msg.role;
     if (role === "assistant") {
-      prompt += `<|im_start|>assistant\n${thinkBlock(msg.reasoning)}${msg.content}<|im_end|>\n`;
+      prompt += `<|im_start|>assistant\n${thinkBlock(msg.reasoning)}${msg.content.trim()}<|im_end|>\n`;
     } else {
       prompt += `<|im_start|>${role}\n${msg.content}<|im_end|>\n`;
     }
@@ -612,11 +673,11 @@ function normalizeNumber(
   return Math.min(max, Math.max(min, value));
 }
 
-function normalizeMaxTokens(value: unknown, maxCtx: number): number {
+function normalizeMaxTokens(value: unknown, maxCtx: number, name = "max_tokens"): number {
   if (value === undefined || value === null) return Math.min(DEFAULT_MAX_TOKENS, maxCtx);
   if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
-    throw new HttpError(400, "invalid_max_tokens", "max_tokens must be a positive integer", {
-      param: "max_tokens",
+    throw new HttpError(400, "invalid_max_tokens", `${name} must be a positive integer`, {
+      param: name,
     });
   }
   // Clients commonly send a generation budget equal to (or above) the whole
@@ -690,12 +751,16 @@ export function prepareChatRequest(
 
   const allowControlTokens =
     options.allowControlTokens ?? process.env["QWEN4_ALLOW_CONTROL_TOKENS"] === "1";
+  const escapeControlTokens =
+    options.escapeControlTokens ?? process.env["QWEN4_ESCAPE_CONTROL_TOKENS"] === "1";
   const guardToolResults = options.guardToolResults ?? true;
 
   const messages = normalizeMessages(req["messages"], {
     guardToolResults,
     allowControlTokens,
+    escapeControlTokens,
     rejectRequired: options.rejectToolSchemaRequired ?? false,
+    warn,
   });
 
   const toolChoice = req["tool_choice"];
@@ -732,9 +797,18 @@ export function prepareChatRequest(
   }
   const topP = normalizeNumber(req["top_p"], "top_p", DEFAULT_TOP_P, 0.01, 1);
   const topK = Math.round(normalizeNumber(req["top_k"], "top_k", DEFAULT_TOP_K, 1, 200));
-  const maxTokens = normalizeMaxTokens(req["max_tokens"], maxCtx);
-  if (typeof req["max_tokens"] === "number" && req["max_tokens"] > maxCtx) {
-    warn(`max_tokens ${req["max_tokens"]} exceeds context ${maxCtx}; clamped`);
+  // OpenAI-compatible clients split across `max_tokens` (legacy),
+  // `max_completion_tokens` (current) and `max_output_tokens`. Prefer them in
+  // that order so Zed's model config is not silently ignored.
+  const maxTokenKey = req["max_tokens"] !== undefined
+    ? "max_tokens"
+    : req["max_completion_tokens"] !== undefined
+      ? "max_completion_tokens"
+      : req["max_output_tokens"] !== undefined ? "max_output_tokens" : "max_tokens";
+  const rawMaxTokens = req[maxTokenKey];
+  const maxTokens = normalizeMaxTokens(rawMaxTokens, maxCtx, maxTokenKey);
+  if (typeof rawMaxTokens === "number" && rawMaxTokens > maxCtx) {
+    warn(`${maxTokenKey} ${rawMaxTokens} exceeds context ${maxCtx}; clamped`);
   }
   const preserveThinking = req["preserve_thinking"] !== false;
   if (!preserveThinking) {

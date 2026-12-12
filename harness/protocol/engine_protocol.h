@@ -71,6 +71,8 @@
  *           think_close)
  * tok:      req_id, text, is_prefill_done (optional: n_tokens, kv_used,
  *           kv_hit_pct on the first emitted frame)
+ * prefix:   req_id, prompt, cached, lcp, start, hit, restored, reset, snap_at,
+ *           diverge, diverge_at, cached_tok, new_tok, snapshot_bytes, snapshots
  * done:     req_id, reason (optional: tokens, prompt_tokens, elapsed_ms,
  *           tok_per_s)
  * err:      code, message (optional: req_id, fatal)

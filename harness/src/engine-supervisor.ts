@@ -35,7 +35,7 @@ export interface EngineStatus {
 export interface EngineControl {
   start(core?: string): Promise<EngineStatus>;
   stop(): Promise<EngineStatus>;
-  restart(): Promise<EngineStatus>;
+  restart(core?: string): Promise<EngineStatus>;
   status(): EngineStatus;
   dispose(): Promise<void>;
 }
@@ -235,9 +235,9 @@ export class EngineSupervisor implements EngineControl {
     return this.status();
   }
 
-  async restart(): Promise<EngineStatus> {
+  async restart(core?: string): Promise<EngineStatus> {
     await this.stop();
-    return await this.start();
+    return await this.start(core);
   }
 
   async dispose(): Promise<void> {

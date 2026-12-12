@@ -76,6 +76,11 @@ const engram_ring_bytes = engram_slots * engram_slot_bytes // 256 KiB
 
 const uring_register_buffers = u32(0)
 const uring_enter_getevents = u32(1)
+
+// Linux EINTR. Boehm GC's suspend/restart signals (SIGPWR/SIGXCPU) are
+// delivered without SA_RESTART, so blocking syscalls in the prefill thread
+// return -1/errno 4 instead of failing for real.
+const eintr_errno = 4
 const uring_off_cq_ring = u64(0x8000000)
 const uring_off_sqes = u64(0x10000000)
 
@@ -139,6 +144,10 @@ pub mut:
 	ring_fd     int = -1
 	backend     EngramBackend = .pread
 	uring_errno int
+
+	// Interrupted syscalls recovered by the retry loops. Logged sparsely so a
+	// GC-heavy run proves the EINTR source without flooding stdout.
+	eintr_retries int
 
 	// On-disk row format: Q4_0 `.q4e` (72 B, data_start 0) or Q8_0 GGUF (136 B,
 	// data_start 192). `q8_0` selects the unpack branch in gather_q8_1.
@@ -341,6 +350,29 @@ fn (mut io EngramIo) detect_format(path string) {
 	}
 }
 
+// Retry io_uring_enter after an EINTR (GC stop-the-world signal). A negative
+// non-EINTR result is a real ring failure; callers keep their existing
+// error/fallback handling for that case.
+fn (mut io EngramIo) enter_or_retry(to_submit u32, min_complete u32, flags u32) i64 {
+	for {
+		r := C.qw4_uring_enter(io.ring_fd, to_submit, min_complete, flags)
+		if r >= 0 {
+			return r
+		}
+		if c_errno() != eintr_errno {
+			return r
+		}
+		io.note_eintr('io_uring_enter')
+	}
+}
+
+fn (mut io EngramIo) note_eintr(op string) {
+	io.eintr_retries++
+	if io.eintr_retries == 1 || io.eintr_retries % 1000 == 0 {
+		println('engram: ${op} interrupted (EINTR); retries=${io.eintr_retries}')
+	}
+}
+
 fn (mut io EngramIo) acquire() !int {
 	for {
 		for i in 0 .. engram_slots {
@@ -355,7 +387,7 @@ fn (mut io EngramIo) acquire() !int {
 			return error('engram: no free ring slot')
 		}
 		// all 32 slots in flight: block for one completion, then retry
-		r := C.qw4_uring_enter(io.ring_fd, 0, 1, uring_enter_getevents)
+		r := io.enter_or_retry(0, 1, uring_enter_getevents)
 		if r < 0 {
 			return error('io_uring_enter(wait): errno ${c_errno()}')
 		}
@@ -386,7 +418,14 @@ fn (mut io EngramIo) reap() int {
 
 fn (mut io EngramIo) submit_pread(slot int, span RowSpan) {
 	io.need[slot] = span.in_slot + io.row_bytes
-	n := C.qw4_pread(io.fd, io.slot_ptr(slot), u64(span.read_len), span.lba)
+	mut n := i64(-1)
+	for {
+		n = C.qw4_pread(io.fd, io.slot_ptr(slot), u64(span.read_len), span.lba)
+		if n >= 0 || c_errno() != eintr_errno {
+			break
+		}
+		io.note_eintr('pread')
+	}
 	io.res[slot] = n
 	io.busy[slot] = false
 }
@@ -406,7 +445,7 @@ fn (mut io EngramIo) fill_sqe(slot int, span RowSpan) {
 
 fn (mut io EngramIo) submit_uring(slot int, span RowSpan) bool {
 	io.fill_sqe(slot, span)
-	r := C.qw4_uring_enter(io.ring_fd, 1, 0, 0)
+	r := io.enter_or_retry(1, 0, 0)
 	if r < 0 {
 		io.busy[slot] = false
 		return false
@@ -430,7 +469,7 @@ fn (mut io EngramIo) wait_slot(slot int) ! {
 	}
 	mut spins := 0
 	for io.busy[slot] {
-		r := C.qw4_uring_enter(io.ring_fd, 0, 1, uring_enter_getevents)
+		r := io.enter_or_retry(0, 1, uring_enter_getevents)
 		if r < 0 {
 			return error('io_uring_enter(wait): errno ${c_errno()}')
 		}
@@ -506,7 +545,7 @@ pub fn (mut io EngramIo) begin_rows(rows &i64, n int, slots &int) ! {
 		}
 	}
 	if io.backend == .uring {
-		r := C.qw4_uring_enter(io.ring_fd, u32(n), 0, 0)
+		r := io.enter_or_retry(u32(n), 0, 0)
 		if r < 0 {
 			// The ring died mid-batch: discard it and serve this batch with pread.
 			io.close_uring()
@@ -541,7 +580,7 @@ pub fn (mut io EngramIo) wait_rows(slots &int, n int) ! {
 		if pending == 0 {
 			break
 		}
-		r := C.qw4_uring_enter(io.ring_fd, 0, 1, uring_enter_getevents)
+		r := io.enter_or_retry(0, 1, uring_enter_getevents)
 		if r < 0 {
 			return error('io_uring_enter(wait): errno ${c_errno()}')
 		}

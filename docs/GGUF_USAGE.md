@@ -114,8 +114,10 @@ engine purely by which file it is pointed at:
 ```sh
 # .q4e
 ./bin/qwen4_serve --serve-uds "$QWEN4_HOME/qwen4_core.q4e" build/tokenizer.bin 6 /tmp/engine.sock
-# GGUF (Engram from QWEN4_ENGRAM or a sibling qwen4_engram.bin; ctx from QWEN4_CTX)
-QWEN4_CTX=4096 ./bin/qwen4_serve --serve-uds "$GGUF" build/tokenizer.bin 6 /tmp/engine.sock
+# GGUF (Engram from QWEN4_ENGRAM or a sibling qwen4_engram.bin; ctx auto-sized from
+# the VRAM plan, same ladder as .q4e; QWEN4_CTX overrides it)
+./bin/qwen4_serve --serve-uds "$GGUF" build/tokenizer.bin 6 /tmp/engine.sock
+# QWEN4_CTX=16384 ./bin/qwen4_serve ...   # explicit override
 ```
 
 The HUD's **Engine Control** card lists the artifacts found under `$HOME/qwen4`

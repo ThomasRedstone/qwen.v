@@ -48,3 +48,15 @@ fn test_duplicate_positions_are_reused() {
 	b := idx.add(50, false)
 	assert a == b
 }
+
+fn test_short_turn_does_not_evict_long_snapshot() {
+	mut idx := Index{}
+	assert idx.add(64, true) == 0
+	assert idx.add(1000, false) == 1
+	// A short auxiliary request must not replace the long conversation.
+	assert idx.add(50, false) == -1
+	assert idx.slots[1].pos == 1000
+	// A longer turn still replaces it.
+	assert idx.add(2000, false) == 1
+	assert idx.slots[1].pos == 2000
+}

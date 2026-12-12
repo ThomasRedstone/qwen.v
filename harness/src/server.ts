@@ -220,7 +220,8 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
           if (meta.max_ctx < 16384) {
             console.warn(
               `[engine] ctx=${meta.max_ctx} is small; agent prompts (Zed system+tools) often exceed it. ` +
-                "Restart the engine with the GPU free and watch for 'arena: ctx=' at startup.",
+                "Free VRAM and restart (both engines auto-size from the boot-time VRAM plan; " +
+                "watch for 'arena: ctx='). GGUF also honors QWEN4_CTX as an override.",
             );
           }
         }
@@ -613,6 +614,7 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
                 emit(parser.feed(frame.text));
               },
               onProgress: (frame) => hub.progress(reqId, frame.done, frame.total),
+              onPrefix: (frame) => hub.prefix(reqId, frame),
               onDone: (frame) => finish(frame),
               onError: (frame) => fail(frame),
             },
@@ -760,6 +762,7 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
             absorb(parser.feed(frame.text));
           },
           onProgress: (frame) => hub.progress(reqId, frame.done, frame.total),
+          onPrefix: (frame) => hub.prefix(reqId, frame),
           onDone: (done) => {
             absorb(parser.finish());
             hub.finish(reqId, {
@@ -1035,7 +1038,14 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
           if (control === null) {
             throw new HttpError(404, "control_disabled", "engine control is disabled (QWEN4_CONTROL=0)");
           }
-          await control.restart();
+          let core: string | undefined;
+          try {
+            const body = (await req.json()) as { core?: unknown } | null;
+            if (body && typeof body.core === "string") core = body.core;
+          } catch {
+            // Restart accepts an optional {"core": "..."} body; absent is fine.
+          }
+          await control.restart(core);
           return respond(json({ ok: true, ...controlView() }));
         }
 
