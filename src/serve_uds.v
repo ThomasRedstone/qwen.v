@@ -169,7 +169,7 @@ fn run_uds_session(core string, tokenizer_path string, threads int, socket_path 
 	}
 	m.route_enabled = true
 	m.setup_pinning(core) or { println('pin setup: ${err}') }
-	m.prefix.init(m.arena.plan.ctx) or {
+	m.prefix.init(m.arena.plan.ctx, q4e_prefix_sizes) or {
 		println('prefix cache init failed: ${err}')
 		m.destroy()
 		arena_free(mut arena, &drv)
@@ -230,52 +230,91 @@ fn run_uds_session(core string, tokenizer_path string, threads int, socket_path 
 // GGUF arm of `--serve-uds`: same NDJSON protocol, but the forward path is the
 // IQ3_XXS GGUF runtime (`gguf_runtime_open` / `forward_token`). The engine is
 // chosen by the artifact extension, so the HUD and `run-local.sh` select it just
-// by pointing `QWEN4_CORE` at a `.gguf`. No incremental prefix cache here, so
-// every request cold-prefills.
+// by pointing `QWEN4_CORE` at a `.gguf`. Reuses `PrefixCache` across requests:
+// the longest cached prefix is restored instead of re-prefilled.
 fn run_uds_gguf_request(mut server uds.Server, mut rt GgufRuntime, req uds.GenerateRequest) {
 	if req.prompt_ids.len == 0 {
 		server.send_error(req.req_id, 'unsupported',
 			'prompt_ids required: start the gateway with QWEN4_TOKENIZER')
 		return
 	}
-	rt.reset() or {
+	plan := rt.prepare_prefix(req.prompt_ids) or {
 		server.send_error(req.req_id, 'internal', err.str())
 		return
 	}
 	t0 := C.qw4_now_us()
+	prompt_len := req.prompt_ids.len
+	hit_pct := if prompt_len > 0 { plan.hit * 100 / prompt_len } else { 0 }
+	println('prefix: prompt=${prompt_len} cached=${rt.prefix.cached.len} start=${plan.start} hit=${plan.hit}(${hit_pct}%) restored=${plan.restored} reset=${plan.reset} snap_at=${req.snapshot_at}')
+
 	mut next := u32(0)
-	for i, id in req.prompt_ids {
-		next = rt.forward_token(id, f32(0), i == req.prompt_ids.len - 1) or {
+	mut system_taken := false
+	if req.snapshot_at > plan.start && req.snapshot_at < prompt_len {
+		_ = rt.prefill_ids(req.prompt_ids[plan.start..req.snapshot_at], false) or {
+			server.send_error(req.req_id, 'internal', err.str())
+			return
+		}
+		if !rt.prefix.index.has(req.snapshot_at, true) {
+			rt.take_prefix_snapshot(req.snapshot_at, true) or {
+				server.send_error(req.req_id, 'internal', err.str())
+				return
+			}
+		}
+		system_taken = true
+		next = rt.prefill_ids(req.prompt_ids[req.snapshot_at..], true) or {
+			server.send_error(req.req_id, 'internal', err.str())
+			return
+		}
+	} else {
+		next = rt.prefill_ids(req.prompt_ids[plan.start..], true) or {
 			server.send_error(req.req_id, 'internal', err.str())
 			return
 		}
 	}
-	server.send_progress(req.req_id, req.prompt_ids.len, req.prompt_ids.len)
+	if req.snapshot_at > 0 && req.snapshot_at == prompt_len && !system_taken {
+		if !rt.prefix.index.has(req.snapshot_at, true) {
+			rt.take_prefix_snapshot(req.snapshot_at, true) or {
+				server.send_error(req.req_id, 'internal', err.str())
+				return
+			}
+		}
+	}
+	rt.remember_prompt(req.prompt_ids)
+	server.send_progress(req.req_id, prompt_len, prompt_len)
+
 	mut emitted := 0
 	mut completed := false
+	mut first := true
 	for {
 		if server.cancelled() {
-			server.send_done(req.req_id, 'abort', emitted, req.prompt_ids.len, uds_elapsed_ms(t0))
+			server.send_done(req.req_id, 'abort', emitted, prompt_len, uds_elapsed_ms(t0))
 			return
 		}
 		if next == gen_eos_token || next == gen_im_end_token {
 			completed = true
-			server.send_done(req.req_id, 'stop', emitted, req.prompt_ids.len, uds_elapsed_ms(t0))
+			server.send_done(req.req_id, 'stop', emitted, prompt_len, uds_elapsed_ms(t0))
 			break
 		}
-		server.send_token(req.req_id, next, true, rt.pos, -1)
+		server.send_token(req.req_id, next, true, rt.pos, if first { hit_pct } else { -1 })
+		first = false
 		emitted++
 		if emitted >= req.max_tokens {
 			completed = true
-			server.send_done(req.req_id, 'length', emitted, req.prompt_ids.len, uds_elapsed_ms(t0))
+			server.send_done(req.req_id, 'length', emitted, prompt_len, uds_elapsed_ms(t0))
 			break
 		}
-		next = rt.forward_token(next, req.temperature, true) or {
+		prev := next
+		next = rt.forward_token(prev, req.temperature, true) or {
 			server.send_error(req.req_id, 'internal', err.str())
 			break
 		}
+		rt.remember_forwarded(prev)
 	}
-	_ = completed
+	if completed && rt.pos > 0 {
+		if !rt.prefix.index.has(rt.pos, false) && !rt.prefix.index.has(rt.pos, true) {
+			rt.take_prefix_snapshot(rt.pos, false) or {}
+		}
+	}
 }
 
 fn run_uds_gguf_session(core string, tokenizer_path string, threads int, socket_path string) {
@@ -310,6 +349,10 @@ fn run_uds_gguf_session(core string, tokenizer_path string, threads int, socket_
 		exit(1)
 	}
 	println('engine: ctx=${ctx} quant=IQ3_XXS pin=${rt.moe.pin_count} engram=${engram != '-'}')
+	rt.prefix.init(rt.ctx_cap, gguf_prefix_sizes(rt)) or {
+		println('prefix cache init failed: ${err}')
+		exit(1)
+	}
 	mut server := uds.new_server(uds.Config{
 		socket_path:    socket_path
 		tokenizer_path: tokenizer_path
@@ -331,6 +374,7 @@ fn run_uds_gguf_session(core string, tokenizer_path string, threads int, socket_
 		req := server.next_request() or { break }
 		run_uds_gguf_request(mut server, mut rt, req)
 	}
+	rt.prefix.free()
 	server.stop()
 }
 

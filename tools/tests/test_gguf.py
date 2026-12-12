@@ -2001,3 +2001,26 @@ def test_serve_emits_first_token(vbin, tmp_path):
     assert len(serve_toks) == 4, serve_toks
     assert serve_toks[0] == gen_toks[0], (serve_toks[:2], gen_toks[:2])
     assert serve_toks == gen_toks, (serve_toks, gen_toks)  # whole stream matches
+
+
+def test_gguf_prefix_cache(vbin, tmp_path):
+    """--gguf-prefix-check: snapshot/restore is bit-identical to cold prefill.
+
+    Covers a warm turn hit, a divergent-after-system branch (slot 0 restore), and
+    an exact-prefix rewind; each compares tokens AND a logits checksum."""
+    rng = np.random.default_rng(131)
+    model = tmp_path / "pfx.gguf"
+    _fs_model(rng, model, V=16, NTOK=16)
+
+    def skippable(r):
+        txt = r.stdout + r.stderr
+        return r.returncode != 0 and ("CUDA" in txt or "cuInit" in txt or "cuMemAlloc" in txt
+                                      or "cuMemGetInfo" in txt or "O_DIRECT" in txt)
+
+    r = _run(vbin, "--gguf-prefix-check", str(model), "-", "64")
+    if skippable(r):
+        pytest.skip((r.stdout + r.stderr).strip().splitlines()[-1])
+    out = r.stdout + r.stderr
+    assert r.returncode == 0, out
+    assert "GGUF PREFIX CHECK PASS" in out, out
+    assert out.count("IDENTICAL") == 3, out

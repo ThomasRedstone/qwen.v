@@ -20,6 +20,24 @@ fn C.free(p voidptr)
 const idx_roll_bytes = u64(n_blocks * qsa_per_block) * u64(indexer_head_dim) * 4
 const snapshot_bytes = u64(gdn_state_bytes) + u64(conv_state_bytes) + u64(ple_conv_bytes) + idx_roll_bytes
 
+// Snapshot region sizes. `.q4e` always uses the full 30-GDN/10-QSA dims; the GGUF
+// runtime passes sizes derived from its actual layer counts so synthetic 2–3 layer
+// test models never copy past their VRAM allocations.
+pub struct PrefixSizes {
+pub:
+	gdn      u64 // GDN recurrent S
+	conv     u64 // GDN conv ring
+	ple_conv u64 // PLE conv state
+	idx_roll u64 // QSA indexer rolling sums
+}
+
+const q4e_prefix_sizes = PrefixSizes{
+	gdn:      u64(gdn_state_bytes)
+	conv:     u64(conv_state_bytes)
+	ple_conv: u64(ple_conv_bytes)
+	idx_roll: idx_roll_bytes
+}
+
 struct PrefixSnapshot {
 mut:
 	gdn      voidptr
@@ -31,11 +49,13 @@ mut:
 	tok_hist [8]u32
 	rng      [4]u64
 	valid    bool
+	alloc    bool
 }
 
 pub struct PrefixCache {
 pub mut:
 	enabled bool
+	sizes   PrefixSizes
 	index   prefix.Index
 	cached  []u32
 	snaps   [prefix.max_snapshots]PrefixSnapshot
@@ -49,13 +69,15 @@ mut:
 	reset    bool
 }
 
-fn (mut c PrefixCache) init(capacity int) ! {
+fn (mut c PrefixCache) init(capacity int, sizes PrefixSizes) ! {
 	if c.enabled {
 		return
 	}
+	c.sizes = sizes
 	c.cached = []u32{cap: capacity}
 	c.enabled = true
-	println('prefix cache: lazy ${prefix.max_snapshots} slots, up to ${snapshot_bytes * prefix.max_snapshots / 1048576} MiB')
+	total := sizes.gdn + sizes.conv + sizes.ple_conv + sizes.idx_roll
+	println('prefix cache: lazy ${prefix.max_snapshots} slots, up to ${total * u64(prefix.max_snapshots) / 1048576} MiB')
 }
 
 fn (mut c PrefixCache) ensure_slot(slot int) ! {
@@ -63,18 +85,29 @@ fn (mut c PrefixCache) ensure_slot(slot int) ! {
 		return error('prefix snapshot slot ${slot} out of range')
 	}
 	mut s := &c.snaps[slot]
-	if s.gdn != voidptr(0) {
+	if s.alloc {
 		return
 	}
-	s.gdn = C.malloc(u64(gdn_state_bytes))
-	s.gdn_conv = C.malloc(u64(conv_state_bytes))
-	s.ple_conv = C.malloc(u64(ple_conv_bytes))
-	s.idx_roll = C.malloc(u64(idx_roll_bytes))
-	if s.gdn == voidptr(0) || s.gdn_conv == voidptr(0) || s.ple_conv == voidptr(0)
-		|| s.idx_roll == voidptr(0) {
-		c.release_slot(slot)
-		return error('prefix snapshot slot ${slot} allocation failed (${snapshot_bytes} B)')
+	if c.sizes.gdn > 0 {
+		s.gdn = C.malloc(c.sizes.gdn)
 	}
+	if c.sizes.conv > 0 {
+		s.gdn_conv = C.malloc(c.sizes.conv)
+	}
+	if c.sizes.ple_conv > 0 {
+		s.ple_conv = C.malloc(c.sizes.ple_conv)
+	}
+	if c.sizes.idx_roll > 0 {
+		s.idx_roll = C.malloc(c.sizes.idx_roll)
+	}
+	if (c.sizes.gdn > 0 && s.gdn == voidptr(0)) || (c.sizes.conv > 0 && s.gdn_conv == voidptr(0))
+		|| (c.sizes.ple_conv > 0 && s.ple_conv == voidptr(0))
+		|| (c.sizes.idx_roll > 0 && s.idx_roll == voidptr(0)) {
+		c.release_slot(slot)
+		total := c.sizes.gdn + c.sizes.conv + c.sizes.ple_conv + c.sizes.idx_roll
+		return error('prefix snapshot slot ${slot} allocation failed (${total} B)')
+	}
+	s.alloc = true
 }
 
 fn (mut c PrefixCache) release_slot(slot int) {
@@ -96,6 +129,7 @@ fn (mut c PrefixCache) release_slot(slot int) {
 		s.idx_roll = voidptr(0)
 	}
 	s.valid = false
+	s.alloc = false
 	s.pos = 0
 }
 
@@ -106,6 +140,46 @@ fn (mut c PrefixCache) free() {
 	c.index.clear()
 	c.cached = []u32{}
 	c.enabled = false
+}
+
+// Copy the four recurrent regions device->host (snapshot) or host->device
+// (restore). The caller supplies the device base pointers; sizes come from
+// `c.sizes`. Syncs the compute stream so a snapshot sees completed kernels and a
+// restore is visible to the next kernel.
+fn (mut c PrefixCache) save_regions(slot int, drv &CudaDriver, gdn u64, conv u64, ple u64,
+	idx u64, stream voidptr) ! {
+	s := &c.snaps[slot]
+	drv.stream_sync(stream)!
+	if c.sizes.gdn > 0 {
+		drv.memcpy_dtoh(s.gdn, gdn, c.sizes.gdn)!
+	}
+	if c.sizes.conv > 0 {
+		drv.memcpy_dtoh(s.gdn_conv, conv, c.sizes.conv)!
+	}
+	if c.sizes.ple_conv > 0 {
+		drv.memcpy_dtoh(s.ple_conv, ple, c.sizes.ple_conv)!
+	}
+	if c.sizes.idx_roll > 0 {
+		drv.memcpy_dtoh(s.idx_roll, idx, c.sizes.idx_roll)!
+	}
+}
+
+fn (mut c PrefixCache) load_regions(slot int, drv &CudaDriver, gdn u64, conv u64, ple u64,
+	idx u64, stream voidptr) ! {
+	s := &c.snaps[slot]
+	if c.sizes.gdn > 0 {
+		drv.memcpy_htod_async(gdn, s.gdn, c.sizes.gdn, stream)!
+	}
+	if c.sizes.conv > 0 {
+		drv.memcpy_htod_async(conv, s.gdn_conv, c.sizes.conv, stream)!
+	}
+	if c.sizes.ple_conv > 0 {
+		drv.memcpy_htod_async(ple, s.ple_conv, c.sizes.ple_conv, stream)!
+	}
+	if c.sizes.idx_roll > 0 {
+		drv.memcpy_htod_async(idx, s.idx_roll, c.sizes.idx_roll, stream)!
+	}
+	drv.stream_sync(stream)!
 }
 
 fn (mut m Model) clear_prefix_cache() {
@@ -123,14 +197,17 @@ fn (mut m Model) take_prefix_snapshot(pos int, system bool) ! {
 	}
 	slot := m.prefix.index.add(pos, system)
 	m.prefix.ensure_slot(slot)!
-	mut snap := &m.prefix.snaps[slot]
-	if snap.gdn == voidptr(0) {
+	if !m.prefix.snaps[slot].alloc {
 		return error('prefix snapshot buffers are not allocated')
 	}
-	m.drv.memcpy_dtoh(snap.gdn, m.arena.d_gdn_state, u64(gdn_state_bytes))!
-	m.drv.memcpy_dtoh(snap.gdn_conv, m.arena.d_gdn_conv, u64(conv_state_bytes))!
-	m.drv.memcpy_dtoh(snap.ple_conv, m.arena.d_ple_conv, u64(ple_conv_bytes))!
-	m.drv.memcpy_dtoh(snap.idx_roll, m.arena.scratch.idx_roll_sum, idx_roll_bytes)!
+	gdn := m.arena.d_gdn_state
+	conv := m.arena.d_gdn_conv
+	ple := m.arena.d_ple_conv
+	idx := m.arena.scratch.idx_roll_sum
+	drv := m.drv
+	stream := m.compute
+	m.prefix.save_regions(slot, drv, gdn, conv, ple, idx, stream)!
+	mut snap := &m.prefix.snaps[slot]
 	snap.pos = pos
 	snap.last_tok = m.last_tok
 	snap.tok_hist = m.tok_hist
@@ -139,14 +216,17 @@ fn (mut m Model) take_prefix_snapshot(pos int, system bool) ! {
 }
 
 fn (mut m Model) restore_prefix_snapshot(slot int) ! {
-	snap := &m.prefix.snaps[slot]
-	if !snap.valid {
+	if !m.prefix.snaps[slot].valid {
 		return error('invalid prefix snapshot slot ${slot}')
 	}
-	m.drv.memcpy_htod(m.arena.d_gdn_state, snap.gdn, u64(gdn_state_bytes))!
-	m.drv.memcpy_htod(m.arena.d_gdn_conv, snap.gdn_conv, u64(conv_state_bytes))!
-	m.drv.memcpy_htod(m.arena.d_ple_conv, snap.ple_conv, u64(ple_conv_bytes))!
-	m.drv.memcpy_htod(m.arena.scratch.idx_roll_sum, snap.idx_roll, idx_roll_bytes)!
+	gdn := m.arena.d_gdn_state
+	conv := m.arena.d_gdn_conv
+	ple := m.arena.d_ple_conv
+	idx := m.arena.scratch.idx_roll_sum
+	drv := m.drv
+	stream := m.compute
+	m.prefix.load_regions(slot, drv, gdn, conv, ple, idx, stream)!
+	snap := &m.prefix.snaps[slot]
 	m.tok_hist = snap.tok_hist
 	m.last_tok = snap.last_tok
 	m.rng = snap.rng

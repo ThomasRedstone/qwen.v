@@ -509,6 +509,7 @@ fn main() {
 		'--gguf-profile' { cmd_gguf_profile(args[2..]) }
 		'--gguf-eval-nll' { cmd_gguf_eval_nll(args[2..]) }
 		'--gguf-trace-router' { cmd_gguf_trace_router(args[2..]) }
+		'--gguf-prefix-check' { cmd_gguf_prefix_check(args[2..]) }
 		'--gguf-bench' { cmd_gguf_bench(args[2..]) }
 		'--gguf-serve' { cmd_gguf_serve(args[2..]) }
 		'--gguf-engram-test' { cmd_gguf_engram_test(args[2..]) }

@@ -9,6 +9,7 @@ module main
 
 import math
 import os
+import prefix
 
 pub enum GgmlType {
 	f32
@@ -1896,6 +1897,7 @@ pub mut:
 	h_logits voidptr
 	rng      [4]u64
 	prof     GgufProf
+	prefix   PrefixCache
 }
 
 fn gguf_layer_is_gdn(m &GgufModel, l int) bool {
@@ -2305,6 +2307,295 @@ fn (mut rt GgufRuntime) reseed(seed u64) {
 	for i in 0 .. 4 {
 		rt.rng[i] = C.qw4_seed_word(seed, i)
 	}
+}
+
+// ------------------------------------------------------------ prefix cache
+//
+// Mirrors the `.q4e` prefix cache (src/prefix_cache.v): the four recurrent
+// regions that cannot be reconstructed are snapshotted, while the positional QSA
+// KV/indexer-K stay in place and are overwritten from the resume point.
+
+fn gguf_prefix_sizes(rt &GgufRuntime) PrefixSizes {
+	conv_dim0 := 2 * gdn_hk * gdn_head_dim + gdn_hv * gdn_head_dim
+	return PrefixSizes{
+		gdn:      u64(rt.n_gdn) * u64(gdn_hv) * u64(gdn_head_dim) * u64(gdn_head_dim) * 4
+		conv:     u64(rt.n_gdn) * u64(conv_dim0) * u64(gdn_conv_k - 1) * 4
+		ple_conv: u64(hc_streams) * u64(d_model) * 9 * 4
+		idx_roll: u64(rt.n_qsa) * u64(indexer_head_dim) * 4
+	}
+}
+
+fn (mut rt GgufRuntime) clear_prefix_cache() {
+	rt.prefix.index.clear()
+	rt.prefix.cached.clear()
+}
+
+fn (mut rt GgufRuntime) remember_prompt(ids []u32) {
+	if !rt.prefix.enabled {
+		return
+	}
+	rt.prefix.cached.clear()
+	rt.prefix.cached << ids
+}
+
+fn (mut rt GgufRuntime) remember_forwarded(id u32) {
+	if !rt.prefix.enabled {
+		return
+	}
+	rt.prefix.cached << id
+}
+
+fn (mut rt GgufRuntime) take_prefix_snapshot(pos int, system bool) ! {
+	if !rt.prefix.enabled || pos <= 0 || pos > rt.ctx_cap {
+		return
+	}
+	slot := rt.prefix.index.add(pos, system)
+	rt.prefix.ensure_slot(slot)!
+	if !rt.prefix.snaps[slot].alloc {
+		return error('prefix snapshot buffers are not allocated')
+	}
+	gdn := rt.gdn_state
+	conv := rt.gdn_ring
+	ple := rt.ple.conv_state
+	idx := rt.qsa_roll
+	drv := rt.drv
+	stream := rt.stream
+	rt.prefix.save_regions(slot, &drv, gdn, conv, ple, idx, stream)!
+	mut snap := &rt.prefix.snaps[slot]
+	snap.pos = pos
+	snap.tok_hist = rt.ple.tok_hist
+	snap.rng = rt.rng
+	snap.valid = true
+}
+
+fn (mut rt GgufRuntime) restore_prefix_snapshot(slot int) ! {
+	if !rt.prefix.snaps[slot].valid {
+		return error('invalid prefix snapshot slot ${slot}')
+	}
+	gdn := rt.gdn_state
+	conv := rt.gdn_ring
+	ple := rt.ple.conv_state
+	idx := rt.qsa_roll
+	drv := rt.drv
+	stream := rt.stream
+	rt.prefix.load_regions(slot, &drv, gdn, conv, ple, idx, stream)!
+	snap := &rt.prefix.snaps[slot]
+	rt.ple.tok_hist = snap.tok_hist
+	rt.rng = snap.rng
+	rt.pos = snap.pos
+}
+
+fn (mut rt GgufRuntime) prepare_prefix(new_ids []u32) !PrefixPlan {
+	mut plan := PrefixPlan{}
+	if !rt.prefix.enabled {
+		return plan
+	}
+	if new_ids.len == 0 {
+		return error('prepare_prefix: empty prompt')
+	}
+	lcp := prefix.common_prefix(new_ids, rt.prefix.cached)
+	cache_current := rt.prefix.cached.len > 0 && rt.pos == rt.prefix.cached.len
+	if cache_current && lcp == rt.prefix.cached.len && new_ids.len > rt.prefix.cached.len {
+		plan.start = rt.prefix.cached.len
+		plan.hit = plan.start
+		return plan
+	}
+	mut limit := lcp
+	if limit >= new_ids.len {
+		limit = new_ids.len - 1
+	}
+	rt.prefix.index.invalidate_after(lcp)
+	if slot := rt.prefix.index.best(limit) {
+		rt.restore_prefix_snapshot(slot)!
+		plan.start = rt.prefix.snaps[slot].pos
+		plan.hit = plan.start
+		plan.restored = true
+		return plan
+	}
+	rt.reset()!
+	plan.reset = true
+	return plan
+}
+
+// Forward a range of prompt tokens; only the last samples when `sample_last`.
+fn (mut rt GgufRuntime) prefill_ids(ids []u32, sample_last bool) !u32 {
+	mut last := u32(0)
+	for i, id in ids {
+		last = rt.forward_token(id, f32(0), sample_last && i == ids.len - 1)!
+	}
+	return last
+}
+
+// ---------------------------------------------------- prefix parity self-check
+
+struct PrefixResult {
+mut:
+	toks []u32
+	sum  u64
+}
+
+// FNV-style checksum over the f32 logits bit patterns (device -> host, synced).
+fn (mut rt GgufRuntime) logits_sum() !u64 {
+	rt.drv.memcpy_dtoh_async(rt.h_logits, rt.hc.logits, u64(rt.vsize) * 4, rt.stream)!
+	rt.drv.stream_sync(rt.stream)!
+	p := unsafe { &u32(rt.h_logits) }
+	mut s := u64(0)
+	for i in 0 .. rt.vsize {
+		s = s ^ u64(unsafe { p[i] })
+		s = (s << 13) | (s >> 51)
+	}
+	return s
+}
+
+// Mirrors the UDS prefill split: state-only forward up to the system/tools
+// boundary (snapshot there), then the rest with the final token sampled.
+fn (mut rt GgufRuntime) prefix_prefill_check(prompt []u32, snapshot_at int) !u32 {
+	plan := rt.prepare_prefix(prompt)!
+	plen := prompt.len
+	mut next := u32(0)
+	mut system_taken := false
+	if snapshot_at > plan.start && snapshot_at < plen {
+		for _, id in prompt[plan.start..snapshot_at] {
+			_ = rt.forward_token(id, f32(0), false)!
+		}
+		if !rt.prefix.index.has(snapshot_at, true) {
+			rt.take_prefix_snapshot(snapshot_at, true)!
+		}
+		system_taken = true
+		s := prompt[snapshot_at..]
+		for i, id in s {
+			next = rt.forward_token(id, f32(0), i == s.len - 1)!
+		}
+	} else {
+		s := prompt[plan.start..]
+		for i, id in s {
+			next = rt.forward_token(id, f32(0), i == s.len - 1)!
+		}
+	}
+	if snapshot_at > 0 && snapshot_at == plen && !system_taken {
+		if !rt.prefix.index.has(snapshot_at, true) {
+			rt.take_prefix_snapshot(snapshot_at, true)!
+		}
+	}
+	rt.remember_prompt(prompt)
+	return next
+}
+
+fn (mut rt GgufRuntime) cold_run(prompt []u32, n int) !PrefixResult {
+	rt.reset()!
+	rt.clear_prefix_cache()
+	mut res := PrefixResult{}
+	mut cur := u32(0)
+	for i, id in prompt {
+		cur = rt.forward_token(id, f32(0), i == prompt.len - 1)!
+	}
+	res.sum = rt.logits_sum()!
+	for _ in 0 .. n {
+		res.toks << cur
+		prev := cur
+		cur = rt.forward_token(prev, f32(0), true)!
+		res.sum = res.sum ^ rt.logits_sum()!
+		res.sum = (res.sum << 7) | (res.sum >> 57)
+	}
+	return res
+}
+
+fn (mut rt GgufRuntime) warm_run(prompt []u32, n int, snapshot_at int) !PrefixResult {
+	mut res := PrefixResult{}
+	mut cur := rt.prefix_prefill_check(prompt, snapshot_at)!
+	res.sum = rt.logits_sum()!
+	for _ in 0 .. n {
+		res.toks << cur
+		prev := cur
+		cur = rt.forward_token(prev, f32(0), true)!
+		rt.remember_forwarded(prev)
+		res.sum = res.sum ^ rt.logits_sum()!
+		res.sum = (res.sum << 7) | (res.sum >> 57)
+	}
+	if rt.pos > 0 {
+		if !rt.prefix.index.has(rt.pos, false) && !rt.prefix.index.has(rt.pos, true) {
+			rt.take_prefix_snapshot(rt.pos, false)!
+		}
+	}
+	return res
+}
+
+fn seq_ids(vc int, n int, mult int, add int) []u32 {
+	mut a := []u32{}
+	for i in 0 .. n {
+		a << u32(1 + (i * mult + add) % (vc - 1))
+	}
+	return a
+}
+
+pub fn cmd_gguf_prefix_check(rest []string) {
+	if rest.len < 1 {
+		println('usage: --gguf-prefix-check <model.gguf> [engram| -] [ctx]')
+		exit(2)
+	}
+	engram := if rest.len > 1 { rest[1] } else { '-' }
+	ctx := if rest.len > 2 { rest[2].int() } else { 64 }
+	run_gguf_prefix_check(rest[0], engram, ctx) or {
+		eprintln('GGUF PREFIX CHECK FAIL: ${err}')
+		exit(1)
+	}
+}
+
+fn run_gguf_prefix_check(path string, engram string, ctx int) ! {
+	println('GGUF PREFIX CHECK')
+	mut drv := cuda_driver_open()!
+	drv.load_module()!
+	mut kt := KernelTable{}
+	kt.resolve(&drv)!
+	mut rt := gguf_runtime_open(mut drv, kt, path, engram, 6, ctx, 0, '')!
+	rt.prefix.init(rt.ctx_cap, gguf_prefix_sizes(rt))!
+	vc := rt.vsize
+	a := seq_ids(vc, 12, 3, 1)
+	b := seq_ids(vc, 8, 5, 2)
+	c := seq_ids(vc, 8, 7, 9)
+	sys := 6
+	n := 4
+
+	mut pab := a.clone()
+	pab << b
+	cold1 := rt.cold_run(pab, n)!
+	if cold1.sum == 0 {
+		return error('logits checksum is zero (empty logits copy?)')
+	}
+	rt.clear_prefix_cache()
+	_ = rt.warm_run(a, 0, sys)!
+	// Advance the live position past the cached prefix WITHOUT remembering it, so
+	// the next request takes the snapshot-restore path (KV up to the snapshot is
+	// left intact, exactly as in production).
+	_ = rt.forward_token(u32(1), f32(0), true)!
+	warm1 := rt.warm_run(pab, n, sys)!
+	if warm1.toks != cold1.toks || warm1.sum != cold1.sum {
+		return error('warm-turn mismatch toks=${warm1.toks} cold=${cold1.toks} sum=${warm1.sum}/${cold1.sum}')
+	}
+	println('  warm-turn: ${warm1.toks.len} tokens + logits IDENTICAL')
+
+	mut p3 := a[0..sys].clone()
+	p3 << c
+	cold2 := rt.cold_run(p3, n)!
+	rt.clear_prefix_cache()
+	_ = rt.warm_run(a, 0, sys)!
+	warm2 := rt.warm_run(p3, n, sys)!
+	if warm2.toks != cold2.toks || warm2.sum != cold2.sum {
+		return error('divergent mismatch toks=${warm2.toks} cold=${cold2.toks}')
+	}
+	println('  divergent:  ${warm2.toks.len} tokens + logits IDENTICAL')
+
+	p4 := a[0..8].clone()
+	cold3 := rt.cold_run(p4, n)!
+	rt.clear_prefix_cache()
+	_ = rt.warm_run(a, 0, sys)!
+	warm3 := rt.warm_run(p4, n, sys)!
+	if warm3.toks != cold3.toks || warm3.sum != cold3.sum {
+		return error('rewind mismatch toks=${warm3.toks} cold=${cold3.toks}')
+	}
+	println('  rewind:     ${warm3.toks.len} tokens + logits IDENTICAL')
+	println('GGUF PREFIX CHECK PASS')
+	rt.prefix.free()
 }
 
 fn (mut rt GgufRuntime) sample(temp f32) u32 {
