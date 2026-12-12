@@ -178,6 +178,9 @@ was measured and is a **NO-GO** (`ad79bed`): with pinning ON, chunking is
 reproducibly ~22% slower (10.09→7.91 tok/s); with pinning OFF it is within noise.
 6b is not greenlit.
 
+Phase 7a/7b GPU decode is in progress in the working tree (7b's small-`n_out` Q8_0
+wide kernel is present; 7a HC glue fusion is pending); nothing is committed or gated.
+
 ## Docs
 
 `BLUEPRINT.md` · `CONTEXT_CONTRACT.md` · `docs/GGUF_USAGE.md` · `docs/GGUF_PHASE0.md` ·

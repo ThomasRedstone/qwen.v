@@ -1,6 +1,8 @@
 # Phase 7 — `B=1` decode latency audit (scoping)
 
-Status: **audit only, no code**. Candidates ranked by measured ms/token.
+Status: **audit at HEAD; 7a/7b in progress (uncommitted).** Candidate B (small-`n_out`
+Q8_0 wide kernel) is in the working tree; candidate A (HC glue fusion) is not yet.
+Nothing is committed, gated, or measured.
 
 Phase 6 is closed at `ad79bed` (`docs/GGUF_PHASE6.md` §12: grouped CPU MoE is 5.4 %
 faster in isolation, but the chunked driver is reproducibly ~22% worse with pinning
@@ -79,7 +81,7 @@ So a live `--gguf-profile` says `moe_cpu=106–242 ms/token` and wall decode is
 3.6–8.2 tok/s for *identical* code. Quiet baseline (~13.84 GB/s on Q3_K, ~8 GB/s on
 IQ3_S) remains the number to optimise; any C1 change must be A/B'd on a quiet host.
 
-## 3. Ranked candidates (proposed, not started)
+## 3. Ranked candidates (A/B in progress, C not started)
 
 | # | change | expected | confidence |
 |---|---|---|---|
@@ -89,7 +91,9 @@ IQ3_S) remains the number to optimise; any C1 change must be A/B'd on a quiet ho
 | — | GPU-side argmax/sampling | ≤0.4 ms | **dropped** (§2.1) |
 | — | `ssm_beta_alpha` split-K | ~0.1 ms (0.20 ms total) | dropped |
 
-Order: **A → B → C**. A is the largest safe GPU-side win with no numerical change;
+Order: **A → B → C**. A and B are in progress in the working tree (B's wide kernel is
+present; A is not yet); C is not started. A is the largest safe GPU-side win with no
+numerical change;
 B is a small dispatch tweak already justified by the bench; C is the biggest pool
 but needs a quiet host and touches all six `IQ*` decoders.
 

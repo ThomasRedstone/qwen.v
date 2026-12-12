@@ -15,7 +15,7 @@
       subtitle: "4 GB GTX 1050 Ti + i7-8750H · GGUF IQ3_XXS path",
       snapshot: "2026-12-12",
       branch: "main",
-      head: "ad79bed",
+      head: "fb411e8",
       model: "Qwen4-35B-A3B IQ3_XXS (GGUF, GSQ RCO)",
       baseline: {
         decodeMs: 75.8,
@@ -55,12 +55,12 @@
 
     progress: {
       updated: "2026-12-12",
-      head: "ad79bed",
-      gates: "gate0 170/170 · test_gguf 22/22 · G1.1 · parity · determinism",
+      head: "fb411e8",
+      gates: "ad79bed: gate0 170/170 · test_gguf 22/22 · G1.1 · parity · determinism · 7a/7b WT in progress",
       headline:
-        "A1 + A2 shipped; 6a-1 kernel is bit-identical, but Phase 6a chunked prefill is a measured NO-GO.",
+        "A1 + A2 shipped; Phase 6a chunked prefill is a measured NO-GO; Phase 7a/7b GPU decode is in progress.",
       summary:
-        "A1 (2f54603) measured prefill 12.76→13.80 tok/s, bit-identical. A2 (7ba35b8) warm TTFT 0.133 s vs 45.49 s cold, hit=99%, VRAM unchanged. A2.1 (8a6ed9c) adds token-keyed snapshots, positional QSA KV + indexer K, longest-prefix eviction, EINTR retries, GGUF ctx auto-size, and HUD pipeline. Phase 6a-1 (20760eb) groups GGUF MoE by expert bit-identically (27/27). Phase 6a (ad79bed) wires layer-major chunk prefill but is a measured NO-GO: on real IQ3_XXS (512-token prompt, ctx 4096) pin-ON chunking is reproducibly ~22% slower (10.09→8.00→7.91 tok/s at chunk 1/128/256), while pin-OFF is within noise (8.81 vs 7.94, 5.62 vs 6.96, 9.58 vs 8.94 across load levels). The isolated grouped kernel is only 5.4% faster at B=256, and amortization saturates at M≈8. Greedy tokens are bit-identical; VRAM 3,650–3,658 MiB. Gates at ad79bed: gate0 170/170, test_gguf 22/22, G1.1, parity, determinism. 6b not greenlit; chunking stays opt-in (default 1).",
+        "A1 (2f54603) measured prefill 12.76→13.80 tok/s, bit-identical. A2 (7ba35b8) warm TTFT 0.133 s vs 45.49 s cold, hit=99%, VRAM unchanged. A2.1 (8a6ed9c) adds token-keyed snapshots, positional QSA KV + indexer K, longest-prefix eviction, EINTR retries, GGUF ctx auto-size, and HUD pipeline. Phase 6a-1 (20760eb) groups GGUF MoE by expert bit-identically (27/27). Phase 6a (ad79bed) wires layer-major chunk prefill but is a measured NO-GO: on real IQ3_XXS (512-token prompt, ctx 4096) pin-ON chunking is reproducibly ~22% slower (10.09→8.00→7.91 tok/s at chunk 1/128/256), while pin-OFF is within noise (8.81 vs 7.94, 5.62 vs 6.96, 9.58 vs 8.94 across load levels). The isolated grouped kernel is only 5.4% faster at B=256, and amortization saturates at M≈8. Greedy tokens are bit-identical; VRAM 3,650–3,658 MiB. Gates at ad79bed: gate0 170/170, test_gguf 22/22, G1.1, parity, determinism. 6b not greenlit; chunking stays opt-in (default 1). Phase 7a/7b is in progress in the working tree: 7b adds qwen4_gemv_gguf_q8_0_wide for [8192,260] with a parity case; 7a (HC glue fusion) is the paired candidate. Not committed, gated, or measured yet.",
       milestones: [
         {
           id: "P1",
@@ -197,6 +197,14 @@
           evidence: "ad79bed · src/gguf_model.v · csrc/avx2_moe.c",
           detail:
             "Layer-major chunk prefill wired behind --gguf-prefill-chunk (default 1). Real IQ3_XXS, 512-token prompt, ctx 4096, greedy tokens bit-identical, VRAM 3,650/3,654/3,658 MiB. pin ON: chunk 1/128/256 = 10.09/8.00/7.91 tok/s, reproducibly worse. pin OFF: 8.81 vs 7.94 (−10%), 5.62 vs 6.96 (+24%), 9.58 vs 8.94 (−7%) across three load levels — the sign flips, so the honest read is 'within noise, no reproducible gain'. The isolated grouped kernel is only 5.4% faster at B=256; amortization saturates at M≈8. 6b not greenlit; default stays 1."
+        },
+        {
+          id: "P18",
+          title: "Phase 7a/7b GPU decode (in progress)",
+          status: "in-progress",
+          evidence: "working tree · csrc/gguf_sm61.cu · src/gguf_model.v",
+          detail:
+            "7b is in the working tree: qwen4_gemv_gguf_q8_0_wide (one row per warp, 4 rows per 128-thread CTA) + dispatch for n_out ≤512 & n_in ≥4096 + a [8192,260] parity case; projected ~1.5 ms on the 39.6 GB/s hc_*_down_inject signature. 7a (HC glue fusion: 646→~440 launches) is the paired candidate, projected 2–3 ms, and is not in the tree yet. Not committed, gated, or measured."
         }
       ],
       measurements: {
@@ -235,7 +243,7 @@
         "6b is not greenlit. Revisit chunking only if a pinned-expert bucket path or A3 GPU batch GEMM changes the compute/bandwidth balance.",
         "Stale docs: tasks.md's header still says nothing is implemented; docs/GGUF_PHASE6.md is now updated to the NO-GO result."
       ],
-      next: "P5 partial-IQ3_S pinning; A3 GPU dp4a GEMM. 6b is not greenlit. P6 remains blocked."
+      next: "Finish and gate Phase 7a/7b (wide-kernel parity + HC glue fusion); P5 partial-IQ3_S pinning; A3 GPU dp4a GEMM. 6b is not greenlit. P6 remains blocked."
     },
 
     nodes: [
@@ -484,6 +492,29 @@
           "Precomputed shared-memory tables for Q5_K/Q6_K dequantization relieve the GP107 decode-ALU stall.",
         source: "GP107 sm_61 decode",
         excludes: ["D1"]
+      },
+      {
+        id: "B5",
+        name: "Phase 7a/7b GPU Decode",
+        short: ["Phase 7a/7b", "GPU Decode"],
+        branch: "B",
+        tier: 3,
+        kind: "normal",
+        inProgress: true,
+        prereqs: ["B2"],
+        decodeDelta: -3.5,
+        impactShort: "proj. −3.5–4.5 ms",
+        prefill: "—",
+        ttft: "—",
+        vramMiB: 0,
+        rssGiB: 0,
+        pplDelta: 0,
+        effort: 3,
+        rating: "In progress",
+        verdict: "Working tree: 7b (small-n_out Q8_0 wide kernel) is implemented; 7a (HC glue fusion) is the paired candidate. Not committed, gated, or measured yet.",
+        mechanism:
+          "7a fuses HC glue (rmsnorm+quant, silu+quant, sigmoid+hc_reduce, hc_post→next hc_pre) to cut 646 non-GEMV launches; projected 2–3 ms. 7b adds qwen4_gemv_gguf_q8_0_wide (one row per warp, 4 rows per 128-thread CTA) for the [8192,260] signature at 39.6 GB/s; projected ~1.5 ms. The working tree adds the wide kernel, dispatch for n_out ≤512 & n_in ≥4096, and a parity case; 7a is not in the tree yet.",
+        source: "docs/GGUF_PHASE7.md · working tree csrc/gguf_sm61.cu · src/gguf_model.v"
       },
 
       {

@@ -26,6 +26,7 @@
     B2: { x: 340, y: 216, w: 144, h: 52 },
     B3: { x: 340, y: 280, w: 144, h: 52 },
     B4: { x: 520, y: 280, w: 140, h: 52 },
+    B5: { x: 520, y: 216, w: 140, h: 52 },
     C1: { x: 160, y: 372, w: 144, h: 52 },
     C2: { x: 340, y: 372, w: 144, h: 52 },
     C3: { x: 340, y: 436, w: 144, h: 52 },
@@ -114,7 +115,7 @@
 
     for (const id of state.completed) {
       const node = byId[id];
-      if (!node || node.kind === "trap") continue;
+      if (!node || node.kind === "trap" || node.inProgress) continue;
       ms += node.decodeDelta;
       days += node.effort;
       vram += node.vramMiB;
@@ -209,7 +210,7 @@
     state.completed.add("T0");
     for (const id of Array.from(state.completed)) {
       const node = byId[id];
-      if (!node || node.kind === "trap") state.completed.delete(id);
+      if (!node || node.kind === "trap" || node.inProgress) state.completed.delete(id);
     }
     if (state.completed.has("D1") && byId.D1.excludes) {
       for (const id of byId.D1.excludes) state.completed.delete(id);

@@ -113,8 +113,8 @@ layer and config verification; balanced router-frequency trace (`b3dd507`); **A1
 (`2f54603`); **A2 prefix cache** (`7ba35b8`); **A2.1 snapshots + EINTR**
 (`8a6ed9c`); **Phase 6a-1 grouped kernel** (`20760eb`); **Phase 6a chunked prefill**
 (`ad79bed`, measured NO-GO); stale `READY` assertion fix (`ad79bed`).
-- **In progress:** none. 6a is a measured dead end; amber `IN PROGRESS` remains
-  wired but unused.
+- **In progress:** Phase 7a/7b GPU decode (amber `IN PROGRESS` on `B5`). 7b's
+  small-`n_out` wide kernel is in the working tree; 7a (HC glue fusion) is pending.
 - **Candidate:** partial-`IQ3_S` pinning for the 14 non-full layers; A3 GPU dp4a GEMM.
 - **Blocked:** the R2/R3 linear RCO build (no BF16 shards, 22 GB free, missing
   kernels); 6b until A3 or a pinned-expert path changes the balance.
@@ -193,6 +193,22 @@ per 10% hit). Keep both engines.
 
 The `*` on `C2` (`B-Tier*`, `-3.5 ms*`) marks the measured mechanism; its per-token
 delta remains a projection. `T0` is marked with the `06d9fee` verification note.
+
+### Phase 7a/7b (in progress, uncommitted)
+
+`docs/GGUF_PHASE7.md` ranks the remaining `B=1` decode work. Two candidates are in flight:
+
+- **7a · HC glue fusion** — fuse `rmsnorm+quant`, `silu+quant`, `sigmoid+hc_reduce`, and
+  `hc_post(ffn)`→next `hc_pre(attn)` to cut the 646 non-GEMV launches per token;
+  projected **2–3 ms**. Not in the working tree yet.
+- **7b · small-`n_out` dispatch** — `qwen4_gemv_gguf_q8_0_wide` (one row per warp,
+  4 rows per 128-thread CTA) for `hc_*_down_inject [8192,260]` at 39.6 GB/s;
+  projected **~1.5 ms**. The working tree adds the kernel, the
+  `n_out ≤512 && n_in ≥4096` dispatch, and a `[8192,260]` parity case.
+
+Both are projected, not measured. `B5` renders amber `IN PROGRESS` and is not
+selectable; the next gate is `test_gguf.py`, `gate0`, `gpu_parity all`, and
+bit-identical greedy tokens.
 
 ### Configuration layer
 
@@ -315,7 +331,7 @@ expected ms/tok/s/dev-days matches the additive model.
 
 ## Provenance and caveats
 
-Snapshot: `main` at `ad79bed`, 2026-12-12. The measurement round is documented in
+Snapshot: `main` at `fb411e8`, 2026-12-12. The measurement round is documented in
 `docs/PIN_HITRATE.md`; this dashboard only documents it.
 
 The T0 baseline is measured: 75.8 ms/token (13.2 tok/s), 155 s for a 2k prefill,
