@@ -824,6 +824,9 @@ fn C.avx2_moe_layer_gguf(pool voidptr, pkt voidptr, gate voidptr, gate_t i32, up
 fn C.avx2_moe_layer_gguf_n(pool voidptr, pkt voidptr, n_active i32, gate voidptr, gate_t i32,
 	up voidptr, up_t i32, down voidptr, down_t i32, y voidptr) i32
 
+fn C.avx2_moe_chunk_gguf(pool voidptr, pkts voidptr, n_tok i32, gate voidptr, gate_t i32,
+	up voidptr, up_t i32, down voidptr, down_t i32, y voidptr) i32
+
 pub fn (m &GgufModel) free_host() {
 	m.embed.munmap()
 	for r in m.routed {
@@ -1903,6 +1906,12 @@ pub mut:
 	rng      [4]u64
 	prof     GgufProf
 	prefix   PrefixCache
+	// Chunked (layer-major) prefill scratch. Lazy; B scoped to the current chunk.
+	chunk_cap    int
+	chunk_h      u64 // [B][hc_streams*d_model] f32
+	chunk_pkts   voidptr // [B] MoeDispatchPacket
+	chunk_shared voidptr // [B][d_model] f32 (host)
+	chunk_routed voidptr // [B][d_model] f32 (host)
 }
 
 fn gguf_layer_is_gdn(m &GgufModel, l int) bool {
@@ -2072,6 +2081,51 @@ fn gguf_moe_pin(mut g GgufMoe, m &GgufModel, layers []GgufLayer, drv &CudaDriver
 	g.pin_count = pins.len
 	g.pin_per_layer = pins.len / full.len
 	println('  pin: experts=${pins.len} layers=${full.len} (~${g.pin_per_layer}/layer) slab=${f64(u64(pins.len) * u64(gguf_pin_expert_bytes)) / 1048576.0:.1f} MiB order=${op}')
+}
+
+fn gguf_strip_chunk(rest []string) ([]string, int) {
+	mut out := []string{}
+	mut b := 1
+	mut i := 0
+	for i < rest.len {
+		if rest[i] == '--gguf-prefill-chunk' && i + 1 < rest.len {
+			b = rest[i + 1].int()
+			i += 2
+		} else {
+			out << rest[i]
+			i++
+		}
+	}
+	return out, b
+}
+
+// Prefill a prompt either per token (chunk_b <= 1) or in layer-major chunks that
+// use the grouped CPU MoE. Returns the sampled token after the final prompt token.
+fn gguf_prefill_range(mut rt GgufRuntime, ids []int, chunk_b int) !u32 {
+	mut uids := []u32{cap: ids.len}
+	for id in ids {
+		uids << u32(id)
+	}
+	if chunk_b <= 1 || uids.len <= 1 {
+		mut last := u32(0)
+		for i, id in uids {
+			last = rt.forward_token(id, f32(0), i == uids.len - 1)!
+		}
+		return last
+	}
+	mut last := u32(0)
+	mut i := 0
+	for i < uids.len {
+		rem := uids.len - i
+		b := if rem < chunk_b { rem } else { chunk_b }
+		mut chunk := []u32{cap: b}
+		for j in i .. i + b {
+			chunk << uids[j]
+		}
+		last = rt.forward_prefill_chunk(chunk, i + b >= uids.len)!
+		i += b
+	}
+	return last
 }
 
 fn gguf_extract_pin(rest []string) ([]string, int, string) {
@@ -2764,6 +2818,168 @@ fn (mut rt GgufRuntime) forward_token(tok u32, temp f32, need_logits bool) !u32 
 	return rt.sample(temp)
 }
 
+// ------------------------------------------------ chunked (layer-major) prefill
+//
+// Processes B prompt tokens layer-major: the dense/GDN/QSA/HC/shared kernels stay
+// per-token (existing single-token scratch), while the routed experts for the whole
+// chunk are handled by avx2_moe_chunk_gguf, which decodes each expert once across
+// its token bucket. PLE stays strictly sequential (submit+inject per token at
+// layer 1). State (GDN/conv, QSA KV at pos, tok_hist) evolves exactly as the
+// per-token path, so logits/tokens match.
+
+fn (mut rt GgufRuntime) ensure_chunk(b int) ! {
+	if rt.chunk_cap >= b {
+		return
+	}
+	hcb := u64(hc_streams * d_model) * 4
+	if rt.chunk_h != 0 {
+		rt.drv.mem_free(rt.chunk_h)
+	}
+	if rt.chunk_pkts != voidptr(0) {
+		rt.drv.host_free(rt.chunk_pkts)
+	}
+	if rt.chunk_shared != voidptr(0) {
+		rt.drv.host_free(rt.chunk_shared)
+	}
+	if rt.chunk_routed != voidptr(0) {
+		rt.drv.host_free(rt.chunk_routed)
+	}
+	rt.chunk_h = rt.drv.mem_alloc(u64(b) * hcb)!
+	rt.chunk_pkts = rt.drv.host_alloc(u64(b) * u64(gguf_moe_packet_bytes), 0)!
+	rt.chunk_shared = rt.drv.host_alloc(u64(b) * u64(d_model) * 4, 0)!
+	rt.chunk_routed = rt.drv.host_alloc(u64(b) * u64(d_model) * 4, 0)!
+	rt.chunk_cap = b
+}
+
+// Router + shared expert for one token; packet -> g.h_pkt (dma), shared -> g.sdown.
+fn gguf_moe_router_shared(drv &CudaDriver, kt &KernelTable, g &GgufMoe,
+	gate_inp &GpuTensor, gate_inp_shexp &GpuTensor, gate_sh &GpuTensor, up_sh &GpuTensor,
+	down_sh &GpuTensor, x_ptr u64, stream voidptr, dma voidptr) ! {
+	q8 := g.d_pkt
+	d8 := g.d_pkt + u64(d_model)
+	s8 := g.d_pkt + u64(d_model + 256)
+	kt.qwen4_quant_q8_1(drv, u32(cdiv(d_model / 32, 256)), 1, 1, 256, 1, 1, 0, stream, x_ptr,
+		q8, d8, s8, i32(d_model))!
+	gguf_gemv(drv, kt, gate_inp, x_ptr, 0, 0, 0, g.logits, stream)!
+	kt.qwen4_router_top8(drv, 1, 1, 1, 256, 1, 1, 0, stream, g.logits, g.d_pkt)!
+	drv.event_record(g.ev0, stream)!
+	drv.stream_wait_event(dma, g.ev0)!
+	drv.memcpy_dtoh_async(g.h_pkt, g.d_pkt, u64(gguf_moe_packet_bytes), dma)!
+	gguf_gemv(drv, kt, gate_sh, 0, q8, d8, s8, g.sg, stream)!
+	gguf_gemv(drv, kt, up_sh, 0, q8, d8, s8, g.su, stream)!
+	kt.qwen4_swiglu_f32(drv, u32(cdiv(d_ff, 256)), 1, 1, 256, 1, 1, 0, stream, g.sg, g.su,
+		g.smid, d_ff)!
+	kt.qwen4_quant_q8_1(drv, 1, 1, 1, 256, 1, 1, 0, stream, g.smid, g.q8, g.d8, g.s8,
+		i32(d_ff))!
+	gguf_gemv(drv, kt, down_sh, 0, g.q8, g.d8, g.s8, g.sdown, stream)!
+	kt.qwen4_shared_expert_gate_f32(drv, 1, 1, 1, 256, 1, 1, 0, stream, gate_inp_shexp.d_ptr,
+		x_ptr, g.sdown, i32(d_model))!
+}
+
+fn (mut rt GgufRuntime) forward_prefill_chunk(toks []u32, need_last_logits bool) !u32 {
+	b := toks.len
+	if b == 0 {
+		return u32(0)
+	}
+	if rt.pos + b > rt.ctx_cap {
+		return error('context limit reached (${rt.ctx_cap})')
+	}
+	rt.ensure_chunk(b)!
+	drv := rt.drv
+	kt := rt.kt
+	stream := rt.stream
+	dma := rt.dma
+	hcsz := u64(hc_streams * d_model)
+	pos0 := rt.pos
+
+	for t in 0 .. b {
+		rt.m.embed_row_broadcast(int(toks[t]), unsafe { &f32(rt.hc.h_emb) }, hc_streams)
+		drv.memcpy_htod(rt.chunk_h + u64(t) * hcsz * 4, rt.hc.h_emb, hcsz * 4)!
+	}
+
+	state_stride := u64(gdn_hv * gdn_head_dim * gdn_head_dim) * 4
+	conv_dim0 := 2 * gdn_hk * gdn_head_dim + gdn_hv * gdn_head_dim
+	ring_stride := u64(conv_dim0 * (gdn_conv_k - 1)) * 4
+	kvper := u64(rt.ctx_cap) * u64(qsa_kv_token_bytes)
+	maxg := rt.ctx_cap / indexer_ratio + 1
+
+	for l in 0 .. rt.layers.len {
+		ly := rt.layers[l]
+		for t in 0 .. b {
+			rt.pos = pos0 + t
+			hptr := rt.chunk_h + u64(t) * hcsz * 4
+			if l == 1 {
+				rt.ple.submit(toks[t], rt.pos)!
+				if rt.ple.has_engram {
+					rt.ple.inject(&drv, &kt, &ly.pk, &ly.pv, &ly.pnk, &ly.pnq, &ly.pnc, hptr,
+						stream)!
+				}
+			}
+			gguf_hc_pre(&drv, &kt, &rt.hc, &ly.an, &ly.adi, &ly.au, hptr, stream)!
+			if ly.is_gdn {
+				state := rt.gdn_state + u64(ly.kind_idx) * state_stride
+				ring := rt.gdn_ring + u64(ly.kind_idx) * ring_stride
+				gguf_gdn_step(&drv, &kt, &rt.gdn, &ly.qkv, &ly.ba, &ly.sa, &ly.sdt, &ly.sconv,
+					&ly.snrm, &ly.sout, rt.hc.mixed, rt.y_attn, state, ring, stream)!
+			} else {
+				kvk := rt.qsa_kvk + u64(ly.kind_idx) * kvper
+				kvv := rt.qsa_kvv + u64(ly.kind_idx) * kvper
+				idxc := rt.qsa_idx + u64(ly.kind_idx) * u64(maxg * indexer_head_dim) * 4
+				idxrl := rt.qsa_roll + u64(ly.kind_idx) * u64(indexer_head_dim) * 4
+				gguf_qsa_step(&drv, &kt, &rt.qsa, &ly.aq, &ly.ak, &ly.av, &ly.ao, &ly.qn, &ly.kn,
+					&ly.iq, &ly.ik, &ly.iqn, &ly.ikn, rt.hc.mixed, rt.y_attn, rt.pos, rt.theta,
+					kvk, kvv, idxc, idxrl, stream)!
+			}
+			gguf_hc_post(&drv, &kt, &rt.hc, hptr, rt.y_attn, stream)!
+			gguf_hc_pre(&drv, &kt, &rt.hc, &ly.hn, &ly.hdi, &ly.hu, hptr, stream)!
+			mixed := rt.hc.mixed
+			mev := &rt.moe
+			gguf_moe_router_shared(&drv, &kt, mev, &ly.ginp, &ly.gins, &ly.gsh, &ly.ush, &ly.dsh,
+				mixed, stream, dma)!
+			drv.stream_sync(stream)!
+			drv.stream_sync(dma)!
+			unsafe {
+				C.memcpy(voidptr(u64(rt.chunk_pkts) + u64(t) * u64(gguf_moe_packet_bytes)),
+					mev.h_pkt, gguf_moe_packet_bytes)
+			}
+			drv.memcpy_dtoh(voidptr(u64(rt.chunk_shared) + u64(t) * u64(d_model) * 4), mev.sdown,
+				u64(d_model) * 4)!
+		}
+		rc := C.avx2_moe_chunk_gguf(rt.moe.pool, rt.chunk_pkts, i32(b), ly.gp, i32(ly.gt.id()),
+			ly.up, i32(ly.ut.id()), ly.dp, i32(ly.dt.id()), rt.chunk_routed)
+		if rc != 0 {
+			return error('avx2_moe_chunk_gguf rc=${rc}')
+		}
+		for t in 0 .. b {
+			rt.pos = pos0 + t
+			hptr := rt.chunk_h + u64(t) * hcsz * 4
+			hp := unsafe { &f32(rt.moe.h_y) }
+			sp := unsafe { &f32(u64(rt.chunk_shared) + u64(t) * u64(d_model) * 4) }
+			rp := unsafe { &f32(u64(rt.chunk_routed) + u64(t) * u64(d_model) * 4) }
+			for i in 0 .. d_model {
+				unsafe {
+					hp[i] = sp[i] + rp[i]
+				}
+			}
+			drv.memcpy_htod(rt.moe.d_y, rt.moe.h_y, u64(d_model) * 4)!
+			gguf_hc_post(&drv, &kt, &rt.hc, hptr, rt.moe.d_y, stream)!
+		}
+	}
+	rt.pos = pos0 + b
+	if !need_last_logits {
+		return u32(0)
+	}
+	last_h := rt.chunk_h + u64(b - 1) * hcsz * 4
+	gguf_hc_final(&drv, &kt, &rt.hc, &rt.ohc_norm, &rt.ohc_down, &rt.ohc_up, last_h, stream)!
+	gguf_head(&drv, &kt, &rt.hc, &rt.out_w, stream)!
+	drv.stream_sync(stream)!
+	kt.qwen4_argmax_f32(&drv, 1, 1, 1, 256, 1, 1, 0, stream, rt.hc.logits, rt.argmax,
+		rt.vsize)!
+	drv.memcpy_dtoh_async(rt.h_argmax, rt.argmax, 4, stream)!
+	drv.stream_sync(stream)!
+	return u32(unsafe { *&i32(rt.h_argmax) })
+}
+
 fn (mut rt GgufRuntime) profile_report(n int) {
 	nf := if n > 0 { f64(n) } else { 1.0 }
 	println('  hc=${f64(rt.prof.hc) / 1e3 / nf:.2f} gdn=${f64(rt.prof.gdn) / 1e3 / nf:.2f} qsa=${f64(rt.prof.qsa) / 1e3 / nf:.2f} ple=${f64(rt.prof.ple) / 1e3 / nf:.2f} moe_cpu=${f64(rt.prof.moe_cpu) / 1e3 / nf:.2f} moe_gpu=${f64(rt.prof.moe_gpu) / 1e3 / nf:.2f} head=${f64(rt.prof.head) / 1e3 / nf:.2f} ms/token')
@@ -2859,21 +3075,23 @@ fn run_gguf_logits(path string, ids []int, out_dir string, engram string, ctx in
 // ------------------------------------------------------------------ gen CLI
 
 pub fn cmd_gguf_gen(rest []string) {
-	pos, pin_mb, pin_order := gguf_extract_pin(rest)
+	rest2, chunk_b := gguf_strip_chunk(rest)
+	pos, pin_mb, pin_order := gguf_extract_pin(rest2)
 	if pos.len < 3 {
-		println('usage: --gguf-gen <model.gguf> <id,id,...> <n> [engram| -] [ctx] [--gguf-pin-mb N | --gguf-pin-order file]')
+		println('usage: --gguf-gen <model.gguf> <id,id,...> <n> [engram| -] [ctx] [--gguf-prefill-chunk B] [--gguf-pin-mb N | --gguf-pin-order file]')
 		exit(2)
 	}
 	engram := if pos.len > 3 { pos[3] } else { '-' }
 	ctx := if pos.len > 4 { pos[4].int() } else { 64 }
-	run_gguf_gen(pos[0], gguf_parse_ids(pos[1]), pos[2].int(), engram, ctx, pin_mb, pin_order) or {
+	run_gguf_gen(pos[0], gguf_parse_ids(pos[1]), pos[2].int(), engram, ctx, pin_mb, pin_order,
+		chunk_b) or {
 		eprintln('GGUF GEN FAIL: ${err}')
 		exit(1)
 	}
 }
 
 fn run_gguf_gen(path string, ids []int, n int, engram string, ctx int, pin_mb int,
-	pin_order string) ! {
+	pin_order string, chunk_b int) ! {
 	println('GGUF GEN')
 	mut drv := cuda_driver_open()!
 	drv.load_module()!
@@ -2882,9 +3100,7 @@ fn run_gguf_gen(path string, ids []int, n int, engram string, ctx int, pin_mb in
 	mut rt := gguf_runtime_open(mut drv, kt, path, engram, 6, ctx, pin_mb, pin_order)!
 	mut last := u32(0)
 	tp0 := C.qw4_now_us()
-	for i, id in ids {
-		last = rt.forward_token(u32(id), f32(0), i == ids.len - 1)!
-	}
+	last = gguf_prefill_range(mut rt, ids, chunk_b)!
 	if ids.len > 0 {
 		dtp := f64(C.qw4_now_us() - tp0) / 1e6
 		println('PREFILL tokens=${ids.len} dt=${dtp:.3f} tok_per_s=${f64(ids.len) / if dtp > 0 { dtp } else { 1.0 }:.2f}')
@@ -2906,22 +3122,23 @@ fn run_gguf_gen(path string, ids []int, n int, engram string, ctx int, pin_mb in
 }
 
 pub fn cmd_gguf_profile(rest []string) {
-	pos, pin_mb, pin_order := gguf_extract_pin(rest)
+	rest2, chunk_b := gguf_strip_chunk(rest)
+	pos, pin_mb, pin_order := gguf_extract_pin(rest2)
 	if pos.len < 3 {
-		println('usage: --gguf-profile <model.gguf> <id,id,...> <n> [engram| -] [ctx] [--gguf-pin-mb N]')
+		println('usage: --gguf-profile <model.gguf> <id,id,...> <n> [engram| -] [ctx] [--gguf-prefill-chunk B] [--gguf-pin-mb N]')
 		exit(2)
 	}
 	engram := if pos.len > 3 { pos[3] } else { '-' }
 	ctx := if pos.len > 4 { pos[4].int() } else { 64 }
 	run_gguf_profile(pos[0], gguf_parse_ids(pos[1]), pos[2].int(), engram, ctx, pin_mb,
-		pin_order) or {
+		pin_order, chunk_b) or {
 		eprintln('GGUF PROFILE FAIL: ${err}')
 		exit(1)
 	}
 }
 
 fn run_gguf_profile(path string, ids []int, n int, engram string, ctx int, pin_mb int,
-	pin_order string) ! {
+	pin_order string, chunk_b int) ! {
 	println('GGUF PROFILE')
 	mut drv := cuda_driver_open()!
 	drv.load_module()!
@@ -2929,9 +3146,7 @@ fn run_gguf_profile(path string, ids []int, n int, engram string, ctx int, pin_m
 	kt.resolve(&drv)!
 	mut rt := gguf_runtime_open(mut drv, kt, path, engram, 6, ctx, pin_mb, pin_order)!
 	mut last := u32(0)
-	for i, id in ids {
-		last = rt.forward_token(u32(id), f32(0), i == ids.len - 1)!
-	}
+	last = gguf_prefill_range(mut rt, ids, chunk_b)!
 	rt.prof.prof_on = true
 	rt.prof.track_on = true
 	mut t0 := C.qw4_now_us()

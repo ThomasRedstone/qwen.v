@@ -1898,7 +1898,7 @@ def test_gguf_cli_smoke(vbin, tmp_path):
     if skippable(r3):
         pytest.skip(out3.strip().splitlines()[-1])
     assert r3.returncode == 0, out3
-    assert "READY engram=false" in out3, out3
+    assert "READY" in out3 and "engram=false" in out3, out3
     assert "OK RESET pos=0" in out3, out3
     assert out3.count("TOK ") >= 2, out3
 
@@ -2024,3 +2024,29 @@ def test_gguf_prefix_cache(vbin, tmp_path):
     assert r.returncode == 0, out
     assert "GGUF PREFIX CHECK PASS" in out, out
     assert out.count("IDENTICAL") == 3, out
+
+
+@pytest.mark.parametrize("chunk", [4, 16])
+def test_gguf_prefill_batch(vbin, tmp_path, chunk):
+    """--gguf-prefill-chunk produces bit-identical greedy tokens vs chunk=1."""
+    rng = np.random.default_rng(151)
+    model = tmp_path / "pb.gguf"
+    _fs_model(rng, model, V=16, NTOK=16)
+    toks = "1,2,3,4,5,6,7,8,9,10,11,12"
+
+    def skippable(r):
+        txt = r.stdout + r.stderr
+        return r.returncode != 0 and ("CUDA" in txt or "cuInit" in txt or "cuMemAlloc" in txt
+                                      or "cuMemGetInfo" in txt or "O_DIRECT" in txt)
+
+    def gen(c):
+        r = _run(vbin, "--gguf-gen", str(model), toks, "8", "-", "64",
+                 "--gguf-pin-mb", "0", "--gguf-prefill-chunk", str(c))
+        if skippable(r):
+            pytest.skip((r.stdout + r.stderr).strip().splitlines()[-1])
+        assert r.returncode == 0, (r.stdout + r.stderr)
+        return [ln for ln in (r.stdout + r.stderr).splitlines() if ln.startswith("TOK ")]
+
+    base = gen(1)
+    assert len(base) == 8, base
+    assert gen(chunk) == base

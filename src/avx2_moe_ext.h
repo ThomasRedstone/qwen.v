@@ -47,6 +47,14 @@ int avx2_moe_copy(avx2_moe_pool_t *pool, void *dst, const void *src,
 int avx2_moe_chunk(avx2_moe_pool_t *pool, int quant, const void *layer_experts,
                    const void *pkts, int n_tok, float *y_out);
 
+// Batched split-projection GGUF MoE (Phase 6a): buckets tokens by expert so each
+// expert's IQ* blocks are decoded once across the bucket; bit-identical to looping
+// avx2_moe_layer_gguf and 1T == 6T.
+int avx2_moe_chunk_gguf(avx2_moe_pool_t *pool, const void *pkts, int n_tok,
+                        const void *gate, int gate_t,
+                        const void *up, int up_t,
+                        const void *down, int down_t, float *y_out);
+
 #ifdef __cplusplus
 }
 #endif

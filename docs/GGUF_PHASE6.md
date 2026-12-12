@@ -1,6 +1,9 @@
-# Phase 6 — batched GGUF prefill (scoping)
+# Phase 6 — batched GGUF prefill
 
-Status: **scope only, no code**. Owner decisions needed at the end.
+Status: **6a implemented and measured → NO-GO.** The grouped-MoE kernel works and is
+bit-identical, but the layer-major chunk driver is ~7–10 % *slower* than the serial
+path on real `IQ3_XXS`, so chunked prefill stays **opt-in** (`--gguf-prefill-chunk`,
+default `1` = today's path) and **6b is not greenlit**. See §12 for the numbers.
 
 ## 1. Problem
 
@@ -151,6 +154,8 @@ lists are ~B·8 entries (8 KiB at B=256). No multi-GB allocations.
 
 ## 9. Effort & risk
 
+> Outcome: 6a landed (kernel + chunk driver, opt-in) and **failed its gate** — see §12.
+
 - 6a: medium (one CPU kernel + grouping + router batch); highest ROI.
 - 6b: large (7 GEMM variants + 7 batched quant/plumbing).
 - 6c/6d: medium each. 6e: research.
@@ -172,8 +177,74 @@ lists are ~B·8 entries (8 KiB at B=256). No multi-GB allocations.
 Not a llama.cpp-class batched prefill (that needs GPU-resident experts), but a
 2–9× prefill improvement at **zero extra VRAM** and **no new quant formats**.
 
+*(Measured reality: 0× — see §12.)*
+
+## 12. Phase 6a result — grouped MoE + layer-major chunk driver (NO-GO)
+
+### What was built
+
+- `csrc/avx2_moe.c::avx2_moe_chunk_gguf` — buckets the `8 × B` routed entries by
+expert, decodes each expert's blocks **once** across its bucket, for **all six**
+routed `IQ*` types. Validated in isolation: chunk == per-token **bit-identical**,
+`1T == 6T` **bit-identical**, 27/27 CPU suite (`--chunkgguf` mode,
+`test_gguf_chunk_gguf`).
+- `src/gguf_model.v::forward_prefill_chunk` + `gguf_prefill_range` — layer-major
+chunk driver. Per-token GPU dense/GDN/QSA/HC/shared-expert kernels stay as-is;
+only routed MoE is grouped. PLE (`submit`/`inject`) stays strictly sequential at
+layer 1; final head runs only on the last token (A1).
+- `--gguf-prefill-chunk <B>`, wired into `--gguf-gen` and `--gguf-profile`.
+**Default `B = 1` reproduces the serial path exactly** (not wired into
+`--gguf-serve`/UDS).
+- `tools/tests/test_gguf.py::test_gguf_prefill_batch` (`B=4/16` == `B=1`).
+
+### Real `IQ3_XXS`, 512-token prompt (`holdprose.ids` + `holdmath.ids`), ctx 4096
+
+| config | prefill tok/s | ms/token |
+|---|---|---|
+| pin ON, chunk 1 (default) | 10.09 | 99.1 |
+| pin ON, chunk 128 | 8.00 | 125.0 |
+| pin ON, chunk 256 | 7.91 | 126.4 |
+| **pin OFF, chunk 1** (fair isolation) | 9.58 *(re-confirmed 8.81 @ load 5)* | 104.4 |
+| **pin OFF, chunk 256** (fair isolation) | 8.94 *(re-confirmed 7.94 @ load 5)* | 111.9 |
+
+- Greedy tokens are **bit-identical** across chunk 1 / 128 / 256.
+- Peak VRAM: 3,650 / 3,654 / 3,658 MiB (chunk 128/256 overshoot the 3,650 target
+by ~4–8 MiB because of the chunk scratch).
+- Synthetic model with no pinned MoE: chunk 16 is ~**2× faster** (110 vs 55 tok/s)
+— the grouped kernel does amortize when nothing is given up.
+
+### Why it loses
+
+1. **The chunk path gives up GPU-pinned experts.** `B = 1` decode runs pinned
+`IQ3_S` hits on `compute_stream` concurrently behind CPU misses; grouped prefill
+routes all 8 experts to the CPU pool by design. In fair isolation (pin off both)
+the chunk path is still ~10 % slower, so this is not the whole story — but it is
+what makes the *default* A/B (10.09 → 7.91) look worse than the isolated one.
+2. **Per-token sync + D2H inside the layer-major loop.** Router + shared expert
+still run per token with a stream sync and two host copies per token per layer,
+so the chunk driver adds overhead without removing the serialization.
+3. **Amortization saturates at M ≈ 8**, exactly as §3 predicted. `B = 256` gives
+`B·8/256 = 8` tokens/expert, where `IQ3_S` decode is already compute-bound on
+AVX2; larger B buys nothing.
+
+### Gates (green)
+
+`test_gguf.py` 22/22 · `make gate0` **170 passed** · `make driver` G1.1 clean ·
+`./build/gpu_parity all` PASS · `make determinism` bit-identical.
+
+### Consequence
+
+- Keep the kernel + driver as **opt-in**; no default-path change, no VRAM cost when
+  `B = 1` (`chunk_h`/pinned scratch are lazily allocated only when `B > 1`).
+- Do **not** build 6b on this result. A real prefill win needs GPU-resident
+  experts (`llama.cpp`-class) or A2 warm-prefix reuse, not CPU grouping.
+
 ## 11. Decision needed
 
 Implement 6a first (de-risk grouped MoE) and re-measure before committing to the
 6b kernel surface? Or defer Phase 6 and rely on A2 warm-prefix reuse for the
 gateway workload?
+
+**Answered by measurement:** 6a was implemented first, and the measured result
+(§12) is that grouping does not pay on this hardware/runtime. Phase 6b is **not**
+greenlit. A2 warm-prefix reuse remains the effective prefill lever.
