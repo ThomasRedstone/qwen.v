@@ -1391,7 +1391,7 @@ def _fold(rng, n, centre=0.0):
     return wf.tobytes(), wf.astype(np.float64)
 
 
-def _fs_model(rng, path, V=16, NTOK=8, kinds=("gdn", "gdn", "qsa")):
+def _fs_model(rng, path, V=16, NTOK=8, kinds=("gdn", "gdn", "qsa"), exps_iq3s=False):
     from test_avx2_moe import _finite_iq, IQ_BB
     D, DFF, HCN, LR = 2048, 512, 4 * 2048, 256
     NEX = 256
@@ -1464,7 +1464,8 @@ def _fs_model(rng, path, V=16, NTOK=8, kinds=("gdn", "gdn", "qsa")):
                "ush": q8(f"blk.{l}.ffn_up_shexp.weight", D, DFF),
                "dsh": q8(f"blk.{l}.ffn_down_shexp.weight", DFF, D)}
         exps = {}
-        for nm, gid, nbi in (("gate", 16, 8), ("up", 16, 8), ("down", 22, 2)):
+        gtg, gtu, gtd = (21, 21, 21) if exps_iq3s else (16, 16, 22)
+        for nm, gid, nbi in (("gate", gtg, 8), ("up", gtu, 8), ("down", gtd, 2)):
             bb = IQ_BB[gid]
             rows = DFF if nm != "down" else D
             per_exp_blocks = rows * nbi
@@ -1816,6 +1817,53 @@ def test_gguf_full_forward(vbin, tmp_path):
         assert min(cs) >= 0.9999, (tag, cs)
 
 
+def test_gguf_moe_pin_parity(vbin, tmp_path):
+    """GPU-pinned IQ3_S routed experts (--gguf-pin-mb) match the CPU path.
+
+    Builds the multi-layer GDN/QSA model with all three routed projections at
+    IQ3_S (so every layer is a full-IQ3_S pin candidate), routes to experts 0..7
+    deterministically, and compares logits with pinning off vs. an explicit small
+    pin budget that covers those experts. The pinned copy runs on the GPU IQ3_S
+    kernel; the reference run is the AVX2 CPU path. They must agree closely.
+    """
+    rng = np.random.default_rng(91)
+    V, NTOK = 16, 16
+    toks = [0, 1, 5, 2, 3]
+    model = tmp_path / "pin.gguf"
+    _fs_model(rng, model, V=V, NTOK=NTOK, exps_iq3s=True)
+    tokstr = ",".join(map(str, toks))
+
+    outs = {}
+    for tag, args in (("cpu", ["--gguf-pin-mb", "0"]),
+                      ("gpu", ["--gguf-pin-mb", "40",
+                               "--gguf-pin-order", "/nonexistent/iq3_router_freq.txt"])):
+        out = tmp_path / f"pin_{tag}"
+        r = _run(vbin, "--gguf-logits", str(model), tokstr, str(out), "-", "64", *args)
+        txt = r.stdout + r.stderr
+        if r.returncode != 0 and ("CUDA" in txt or "cuInit" in txt or "cuMemAlloc" in txt
+                                  or "cuMemGetInfo" in txt or "O_DIRECT" in txt):
+            pytest.skip(txt.strip().splitlines()[-1] if txt.strip() else "skip")
+        assert r.returncode == 0, txt
+        assert "GGUF LOGITS PASS" in txt, txt
+        if tag == "gpu":
+            # The pin must actually engage, otherwise the test proves nothing.
+            assert "pin: experts=" in txt, txt
+        outs[tag] = out
+
+    for i in range(len(toks)):
+        a = np.fromfile(outs["cpu"] / f"logits_{i}.f32", dtype=np.float32)
+        b = np.fromfile(outs["gpu"] / f"logits_{i}.f32", dtype=np.float32)
+        assert a.size == V and b.size == V, (i, a.size, b.size)
+        c = _cos(a, b)
+        print(f"  pin parity step {i} cos={c:.7f}")
+        # The GPU pinned run uses the packet's Q8_1 activation directly; the CPU
+        # path re-quantises Q8_1 -> float -> Q8_K. Both are independently within
+        # ~1e-4 of the float reference (test_gguf_full_forward gates 0.9999 vs
+        # float), so their mutual cos is ~1e-4; the real-model greedy stream is
+        # identical. 0.9998 is the mutual-equivalence bound.
+        assert c >= 0.9998, (i, c)
+
+
 def test_gguf_cli_smoke(vbin, tmp_path):
     """--gguf-gen is deterministic and --gguf-serve speaks the .q4e protocol."""
     rng = np.random.default_rng(71)
@@ -1853,3 +1901,103 @@ def test_gguf_cli_smoke(vbin, tmp_path):
     assert "READY engram=false" in out3, out3
     assert "OK RESET pos=0" in out3, out3
     assert out3.count("TOK ") >= 2, out3
+
+
+def test_gguf_eval_nll(vbin, tmp_path):
+    """--gguf-eval-nll: deterministic, finite per-token NLL that matches a manual
+    logsumexp over the --gguf-logits dumps (< 1e-4), with a valid top-1 id."""
+    rng = np.random.default_rng(83)
+    V, NTOK = 16, 16
+    toks = [0, 1, 5, 2, 3]
+    model = tmp_path / "nll.gguf"
+    _fs_model(rng, model, V=V, NTOK=NTOK)
+    tokstr = ",".join(map(str, toks))
+
+    def skippable(r):
+        txt = r.stdout + r.stderr
+        return r.returncode != 0 and ("CUDA" in txt or "cuInit" in txt or "cuMemAlloc" in txt
+                                      or "cuMemGetInfo" in txt or "O_DIRECT" in txt)
+
+    # Per-prefix logits: logits_{s} is the distribution after consuming tokens[0..s],
+    # i.e. the prediction for tokens[s+1]. CPU-only for determinism.
+    outl = tmp_path / "lg"
+    rl = _run(vbin, "--gguf-logits", str(model), tokstr, str(outl), "-", "64",
+              "--gguf-pin-mb", "0")
+    if skippable(rl):
+        pytest.skip((rl.stdout + rl.stderr).strip().splitlines()[-1])
+    assert rl.returncode == 0, (rl.stdout + rl.stderr)
+    assert "GGUF LOGITS PASS" in (rl.stdout + rl.stderr)
+
+    def run_nll():
+        r = _run(vbin, "--gguf-eval-nll", str(model), tokstr, "-", "64", "--gguf-pin-mb", "0")
+        if skippable(r):
+            pytest.skip((r.stdout + r.stderr).strip().splitlines()[-1])
+        assert r.returncode == 0, (r.stdout + r.stderr)
+        rows = {}
+        for ln in (r.stdout + r.stderr).splitlines():
+            m = re.match(r"NLL (\d+) (\d+) (\d+) ([0-9.]+)$", ln)
+            if m:
+                rows[int(m.group(1))] = (int(m.group(2)), int(m.group(3)), float(m.group(4)))
+        return rows, (r.stdout + r.stderr)
+
+    n1, out1 = run_nll()
+    n2, _ = run_nll()
+    assert n1 == n2, "eval-nll is not deterministic across runs"
+    assert len(n1) == len(toks) - 1, n1
+    assert "NLLSUM" in out1 and "ppl=" in out1
+
+    for pos, (tgt, top1, nll) in n1.items():
+        assert tgt == toks[pos], (pos, tgt)
+        assert 0 <= top1 < V, (pos, top1)
+        assert np.isfinite(nll) and nll >= 0.0, (pos, nll)
+        lg = np.fromfile(outl / f"logits_{pos - 1}.f32", dtype=np.float32)
+        assert lg.size == V, (pos, lg.size)
+        lg64 = lg.astype(np.float64)
+        mx = lg64.max()
+        lse = mx + np.log(np.exp(lg64 - mx).sum())
+        manual = float(lse - lg64[tgt])
+        assert abs(manual - nll) < 1e-4, (pos, manual, nll)
+        assert int(lg.argmax()) == top1, (pos, int(lg.argmax()), top1)
+
+
+def test_serve_emits_first_token(vbin, tmp_path):
+    """--gguf-serve GEN must emit the same first post-prompt token as --gguf-gen.
+
+    Locks in the off-by-one fix (88eb997): the first predicted token (g0) is
+    emitted, not consumed-then-dropped."""
+    rng = np.random.default_rng(97)
+    V, NTOK = 16, 16
+    toks = [0, 1, 5, 2, 3]
+    tokstr = ",".join(map(str, toks))
+    model = tmp_path / "first.gguf"
+    _fs_model(rng, model, V=V, NTOK=NTOK)
+
+    def skippable(r):
+        txt = r.stdout + r.stderr
+        return r.returncode != 0 and ("CUDA" in txt or "cuInit" in txt or "cuMemAlloc" in txt
+                                      or "cuMemGetInfo" in txt or "O_DIRECT" in txt)
+
+    def first_tok(out):
+        for ln in out.splitlines():
+            if ln.startswith("TOK "):
+                return int(ln[4:])
+        return None
+
+    rg = _run(vbin, "--gguf-gen", str(model), tokstr, "4", "-", "64")
+    if skippable(rg):
+        pytest.skip((rg.stdout + rg.stderr).strip().splitlines()[-1])
+    assert rg.returncode == 0, (rg.stdout + rg.stderr)
+    gen_toks = [int(ln[4:]) for ln in (rg.stdout + rg.stderr).splitlines() if ln.startswith("TOK ")]
+    assert len(gen_toks) == 4, gen_toks
+
+    stdin = f"RESET\nGEN 4 0 0 0 {tokstr}\nQUIT\n"
+    rs = subprocess.run([str(vbin), "--gguf-serve", str(model), "-", "6", "64"],
+                        input=stdin, capture_output=True, text=True, timeout=300)
+    out = rs.stdout + rs.stderr
+    if skippable(rs):
+        pytest.skip(out.strip().splitlines()[-1])
+    assert rs.returncode == 0, out
+    serve_toks = [int(ln[4:]) for ln in out.splitlines() if ln.startswith("TOK ")]
+    assert len(serve_toks) == 4, serve_toks
+    assert serve_toks[0] == gen_toks[0], (serve_toks[:2], gen_toks[:2])
+    assert serve_toks == gen_toks, (serve_toks, gen_toks)  # whole stream matches

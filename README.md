@@ -74,6 +74,29 @@ pre-folded norms at load. It is a separate reader and forward path (`src/gguf.v`
 python3 tools/chat.py --gguf --core model.gguf --engram ngram.gguf
 ```
 
+### Choosing an engine
+
+`tools/chat.py` picks the engine from the `--core` extension: pass a `.gguf` and it
+routes to `--gguf-gen`/`--gguf-serve` (defaulting `--engram` to a sibling
+`qwen4_engram.bin`); `--gguf` still forces it for an unusual path. On this machine,
+identical Engram/tokenizer and greedy decoding:
+
+| metric | IQ3_XXS (GGUF) | `.q4e` |
+| --- | ---: | ---: |
+| teacher-forced PPL (overall) | **2.276** | 2.519 |
+| PPL — prose / code / math | **4.47** / 1.33 / **1.99** | 5.48 / **1.34** / 2.17 |
+| hard-task battery | 7/8 | 7/8 |
+| decode | ~13 tok/s | **~25 tok/s** |
+| peak VRAM | 3650 MiB | 3644 MiB |
+| peak host RSS | **2.7 GiB** | 13.3 GiB |
+
+**Keep both:** `.q4e` is the fast path (~1.9× decode); IQ3_XXS is the quality /
+low-host-RAM path (~10% lower PPL, ~5× less RSS) at equal VRAM. The gateway/HUD
+selects the engine by **artifact**: its Engine Control card lists the `.q4e` and
+`.gguf` files found on the host, and `bin/qwen4_serve --serve-uds` infers the engine
+from the extension — so pointing `QWEN4_CORE` at a `.gguf` serves IQ3_XXS over the
+same socket. Full CLI examples: `docs/GGUF_USAGE.md`.
+
 ## Run
 
 The engine must be running before the gateway can serve completions. It loads the weights,
@@ -140,14 +163,15 @@ Set `QWEN4_CONTROL=0` to disable this.
 Built and gated: `.q4e` repacker, Q4_0/Q3_K codecs, VRAM ladder, `sm_61` kernels, AVX2 expert
 path, `io_uring` Engram streaming, UDS server, gateway, HUD.
 
-GGUF GSQ RCO: streaming reader, dual-format Engram, and the full 40-layer forward
-(`--gguf-gen`, `--gguf-serve`, `--gguf-profile`) are implemented and tested against synthetic
-mixed-type models (`cos >= 0.9999`). The real 37 GB checkpoint has not been run here.
+GGUF GSQ RCO: streaming reader, dual-format Engram, the full 40-layer forward
+(`--gguf-gen`, `--gguf-serve`, `--gguf-profile`), static hot-expert VRAM pinning, and
+teacher-forced `--gguf-eval-nll` are implemented. Verified on the real 15.5 GB IQ3_XXS
+shard: teacher-forced PPL 2.276 vs 2.519 for `.q4e` (−9.65%, −18.5% on prose) at 2.7 GiB
+host RSS, ~13 tok/s. Synthetic mixed-type parity holds at `cos >= 0.9999`.
 
-Remaining: `.q4e` FP32 parity (`G5.1`), a real-weight GGUF run, cross-turn prefix reuse, release
-packaging.
+Remaining: `.q4e` FP32 parity (`G5.1`), cross-turn prefix reuse, release packaging.
 
 ## Docs
 
-`BLUEPRINT.md` · `CONTEXT_CONTRACT.md` · `docs/GGUF_PHASE0.md` · `docs/GGUF_PHASE1.md` ·
-`docs/GGUF_PHASE4.md` · `harness/docs/PROTOCOL.md`
+`BLUEPRINT.md` · `CONTEXT_CONTRACT.md` · `docs/GGUF_USAGE.md` · `docs/GGUF_PHASE0.md` ·
+`docs/GGUF_PHASE1.md` · `docs/GGUF_PHASE4.md` · `harness/docs/PROTOCOL.md`

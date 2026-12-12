@@ -227,6 +227,11 @@ pub mut:
 	stat_engram_lat_us u64 // submit -> completion latency (stall + hidding time)
 	stat_gpu_us        u64
 
+	// --profile: pinned-expert hit accounting (reset in clear_profile).
+	pin_hits   u64
+	pin_total  u64
+	ncpu_hist  [9]u64
+
 	// prefill stage totals (wall clock, incl. any blocking syncs in the group)
 	pf_stat_hc_us   u64
 	pf_stat_attn_us u64
@@ -1094,6 +1099,10 @@ fn (mut m Model) run_moe(l int, x_in u64) ! {
 
 	if m.n_pinned == 0 {
 		// ---- untouched CPU-only path (n_pinned == 0) ----
+		if m.profile {
+			m.pin_total += u64(top_k)
+			m.ncpu_hist[top_k] += 1
+		}
 		t_cpu0 := C.qw4_now_us()
 		rc := C.avx2_moe_layer(m.cpu_pool, a.expert_quant, layer_exp, a.h_moe_pkt,
 			unsafe { &f32(a.h_y_delta) })
@@ -1133,6 +1142,11 @@ fn (mut m Model) run_moe(l int, x_in u64) ! {
 			miss_w[mm] = rws[e]
 			mm++
 		}
+	}
+	if m.profile {
+		m.pin_total += u64(top_k)
+		m.pin_hits += u64(kk)
+		m.ncpu_hist[mm] += 1
 	}
 	t_add := C.qw4_now_us()
 	if kk == 0 {
@@ -2758,6 +2772,9 @@ fn (mut m Model) clear_profile() {
 	m.prof_gdn_ng_us = 0
 	m.prof_gdn_step_us = 0
 	m.prof_gdn_out_us = 0
+	m.pin_hits = 0
+	m.pin_total = 0
+	m.ncpu_hist = [9]u64{}
 }
 
 fn (mut m Model) print_profile(nf f64) {
@@ -2791,6 +2808,16 @@ fn (mut m Model) print_profile(nf f64) {
 		}
 	}
 	println('  ${pad('sum', 15)} ${f64(sum) / 1e3 / nf:8.2f} ms')
+	if m.pin_total > 0 {
+		hitp := f64(m.pin_hits) / f64(m.pin_total) * 100.0
+		mut hist := ''
+		for b in 0 .. m.ncpu_hist.len {
+			if m.ncpu_hist[b] > 0 {
+				hist += ' ${b}:${m.ncpu_hist[b]}'
+			}
+		}
+		println('  ${pad('pin', 15)} hits=${m.pin_hits}/${m.pin_total} (${hitp:.1f}%) n_pinned=${m.n_pinned} n_cpu hist:${hist}')
+	}
 }
 
 fn (mut m Model) gen_streamed(n int, temp f32, seed u64, stop bool, ids []u32) !int {
@@ -2820,9 +2847,10 @@ fn (mut m Model) gen_streamed(n int, temp f32, seed u64, stop bool, ids []u32) !
 	mut stop_id := u32(0)
 	mut emitted := 0
 	mut timed := 0
+	// `last` already holds the first predicted token (computed from the last
+	// prompt token). Emit it, then advance: emitting before forwarding keeps the
+	// emitted stream and the recurrent state aligned (and does not drop g0).
 	for _ in 0 .. n {
-		last = m.forward_token(last, temp)!
-		timed++
 		if stop && (last == gen_eos_token || last == gen_im_end_token) {
 			stop_id = last
 			break
@@ -2841,6 +2869,8 @@ fn (mut m Model) gen_streamed(n int, temp f32, seed u64, stop bool, ids []u32) !
 			t0 = C.qw4_now_us()
 			warm = 4
 		}
+		last = m.forward_token(last, temp)!
+		timed++
 	}
 	dt := f64(C.qw4_now_us() - t0) / 1e6
 	steady := emitted - warm
@@ -3191,6 +3221,76 @@ pub fn cmd_gen(rest []string) {
 	}
 	println('pos=${m.pos}')
 
+	m.destroy()
+	arena_free(mut arena, &drv)
+	eng.close()
+}
+
+// --eval-nll <core.q4e> <id,id,...|@file> [engram| -]
+// Teacher-forced NLL/PPL over a raw token stream (no chat template). Mirrors the
+// `--gen` open sequence; per-token `NLL <pos> <target> <top1> <nll>` lines plus a
+// final `NLLSUM` line, so two engines can be compared position-by-position.
+pub fn cmd_eval_nll(rest []string) {
+	if rest.len < 2 {
+		println('usage: --eval-nll <core.q4e> <id,id,...|@file> [engram| -]')
+		exit(2)
+	}
+	ids := nll_ids_arg(rest[1]) or {
+		eprintln('ids: ${err}')
+		exit(1)
+	}
+	core := rest[0]
+	engram := if rest.len > 2 {
+		rest[2]
+	} else {
+		core.replace('qwen4_core.q4e', 'qwen4_engram.bin')
+	}
+	run_eval_nll_q4e(core, ids, engram) or {
+		eprintln('EVAL-NLL FAIL: ${err}')
+		exit(1)
+	}
+}
+
+fn run_eval_nll_q4e(core string, ids []int, engram string) ! {
+	println('EVAL-NLL')
+	if ids.len < 2 {
+		return error('need >= 2 tokens')
+	}
+	hdr := read_core_header(core)!
+	theta := if hdr.rope_theta_bits != 0 {
+		f64(C.qw4_bits_to_f32(hdr.rope_theta_bits))
+	} else {
+		default_rope_theta
+	}
+	mut drv := cuda_driver_open()!
+	drv.load_module()!
+	mut arena := arena_init(mut drv, hdr.sec_experts_len, u64(hdr.expert_bytes),
+		u64(hdr.expert_stride))!
+	load_artifact(mut drv, arena, core)!
+	reset_state(drv, &arena)!
+	mut eng := engram_io_open(engram, arena.h_engram_ring) or { EngramIo{} }
+	has_engram := eng.fd >= 0
+	mut m := model_init(&drv, &arena, &eng, has_engram, theta, 6)!
+	m.setup_pinning(core) or {}
+	lg := unsafe { &f32(m.arena.h_logits) }
+	_ = m.forward_token(u32(ids[0]), f32(1.0))!
+	mut nsum := f64(0)
+	mut agree := 0
+	for i in 1 .. ids.len {
+		tgt := ids[i]
+		nll, top := nll_of_logits(lg, vocab, tgt)
+		println('NLL ${i} ${tgt} ${top} ${nll:.6f}')
+		nsum += nll
+		if top == tgt {
+			agree++
+		}
+		if i < ids.len - 1 {
+			_ = m.forward_token(u32(tgt), f32(1.0))!
+		}
+	}
+	cnt := ids.len - 1
+	mean := nsum / f64(cnt)
+	println('NLLSUM n=${cnt} mean=${mean:.6f} ppl=${math.exp(mean):.6f} top1=${agree} top1_pct=${f64(agree) / f64(cnt) * 100:.2f}')
 	m.destroy()
 	arena_free(mut arena, &drv)
 	eng.close()

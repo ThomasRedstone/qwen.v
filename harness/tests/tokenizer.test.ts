@@ -57,7 +57,7 @@ describe("Qwen4 BPE encoder", () => {
     );
     const thinkingIds = tokenizer!.encode(thinking.prompt);
     expect(thinkingIds).toEqual([
-      248045, 846, 198, 12675, 248046, 198, 248045, 74455, 198,
+      248045, 846, 198, 12675, 248046, 198, 248045, 74455, 198, 248068,
     ]);
 
     const nonThinking = prepareChatRequest(
@@ -68,8 +68,8 @@ describe("Qwen4 BPE encoder", () => {
       },
       { modelId: "qwen4-test" },
     );
-    expect(tokenizer!.encode(nonThinking.prompt).slice(-7)).toEqual([
-      248045, 74455, 198, 248068, 271, 248069, 271,
+    expect(tokenizer!.encode(nonThinking.prompt).slice(-5)).toEqual([
+      248045, 74455, 198, 248068, 248069,
     ]);
   });
 

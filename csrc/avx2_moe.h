@@ -189,6 +189,13 @@ int avx2_moe_layer_gguf(avx2_moe_pool_t *pool, const MoeDispatchPacket *pkt,
                         const void *up, int up_t,
                         const void *down, int down_t, float *y);
 
+/* Subset variant: evaluate only pkt->expert_id[0..n_active-1] (0 zeroes y and
+ * does not wake the pool). n_active <= QWEN4_TOP_K; 1T == 6T bit-identical. */
+int avx2_moe_layer_gguf_n(avx2_moe_pool_t *pool, const MoeDispatchPacket *pkt, int n_active,
+                          const void *gate, int gate_t,
+                          const void *up, int up_t,
+                          const void *down, int down_t, float *y);
+
 /* Q8_K quantiser used by the Q3_K path (n a multiple of 256). */
 void avx2_moe_quantize_q8_k(const float *x, int n, block_q8_K *out);
 

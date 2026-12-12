@@ -53,6 +53,7 @@ pub mut:
 	fn_qwen4_shared_expert_gate voidptr
 	fn_qwen4_shared_expert_gate_f32 voidptr
 	fn_qwen4_add_residual voidptr
+	fn_qwen4_axpy_f32 voidptr
 	fn_qwen4_swiglu_f32 voidptr
 	fn_qwen4_silu_scale voidptr
 	fn_qwen4_sigmoid_scale voidptr
@@ -109,6 +110,7 @@ pub fn (mut kt KernelTable) resolve(drv &CudaDriver) ! {
 	kt.fn_qwen4_shared_expert_gate = drv.get_func('qwen4_shared_expert_gate')!
 	kt.fn_qwen4_shared_expert_gate_f32 = drv.get_func('qwen4_shared_expert_gate_f32')!
 	kt.fn_qwen4_add_residual = drv.get_func('qwen4_add_residual')!
+	kt.fn_qwen4_axpy_f32 = drv.get_func('qwen4_axpy_f32')!
 	kt.fn_qwen4_swiglu_f32 = drv.get_func('qwen4_swiglu_f32')!
 	kt.fn_qwen4_silu_scale = drv.get_func('qwen4_silu_scale')!
 	kt.fn_qwen4_sigmoid_scale = drv.get_func('qwen4_sigmoid_scale')!
@@ -1027,6 +1029,22 @@ pub fn (kt &KernelTable) qwen4_add_residual(drv &CudaDriver, gx u32, gy u32, gz 
 		kernel_params[3] = voidptr(&a3)
 	}
 	drv.launch_kernel(kt.fn_qwen4_add_residual, gx, gy, gz, bx, by, bz, smem, stream, unsafe { voidptr(&kernel_params[0]) })!
+}
+
+// qwen4_axpy_f32(y, x, w, n)
+pub fn (kt &KernelTable) qwen4_axpy_f32(drv &CudaDriver, gx u32, gy u32, gz u32, bx u32, by u32, bz u32, smem u32, stream voidptr, y u64, x u64, w f32, n i32) ! {
+	mut a0 := y
+	mut a1 := x
+	mut a2 := w
+	mut a3 := n
+	mut kernel_params := unsafe { [4]voidptr{} }
+	unsafe {
+		kernel_params[0] = voidptr(&a0)
+		kernel_params[1] = voidptr(&a1)
+		kernel_params[2] = voidptr(&a2)
+		kernel_params[3] = voidptr(&a3)
+	}
+	drv.launch_kernel(kt.fn_qwen4_axpy_f32, gx, gy, gz, bx, by, bz, smem, stream, unsafe { voidptr(&kernel_params[0]) })!
 }
 
 // qwen4_swiglu_f32(g, u, y, n)

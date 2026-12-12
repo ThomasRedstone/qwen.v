@@ -4,6 +4,12 @@ PY  ?= python3
 CU  ?= nvcc
 CC  ?= gcc
 
+# Artifact directory: qwen4_core.q4e, qwen4_engram.bin, tokenizer.json, *.gguf.
+# Loaded from .env when present; override via the environment or `make VAR=...`.
+-include .env
+QWEN4_HOME ?= $(HOME)/qwen4
+export QWEN4_HOME
+
 CSRC_OBJ := src/avx2_moe.o
 
 CU_SRCS := csrc/kernels_all.cu csrc/gemv_sm61.cu csrc/hc_mix_sm61.cu \
@@ -103,7 +109,10 @@ test-gguf-kernels: build/gpu_parity
 	./build/gpu_parity ggufk build/gguf_parity.bin
 
 # G4.4 / G5.1 / G5.2 — need the Option-2 artifacts (and, for parity, oracle dumps).
-CORE_BIN   ?= build/full/qwen4_core.q4e
+# Default to the canonical running artifact, not the build/full duplicate (an
+# earlier, pre-fix repack whose decode is degenerate). Override for synthetic/
+# checkpoint workflows: make determinism CORE_BIN=build/full/qwen4_core.q4e
+CORE_BIN   ?= $(QWEN4_HOME)/qwen4_core.q4e
 ENGRAM_BIN ?= build/full/qwen4_engram.bin
 IDS        ?= 1,2,3,4,5,6,7,8
 CKPT       ?= build/checkpoint
@@ -161,12 +170,12 @@ test-engram: bin/qwen4_gp107
 	./bin/qwen4_gp107 --test-engram build
 
 # Agentic harness (harness/): binary detokenizer + UDS engine.
-TOKENIZER_JSON ?= $(HOME)/qwen4/tokenizer.json
+TOKENIZER_JSON ?= $(QWEN4_HOME)/tokenizer.json
 HARNESS_SOCKET ?= /tmp/engine.sock
 
 # Prefer the real packed core, then a deliberately small full-dim core, then
 # the synthetic build/full artifact (zero weights: the logits gate will refuse).
-PREFIX_CORE ?= $(firstword $(wildcard $(HOME)/qwen4/qwen4_core.q4e build/prefix/*.q4e build/tiny*.q4e build/tiny/*.q4e) $(CORE_BIN))
+PREFIX_CORE ?= $(firstword $(wildcard $(QWEN4_HOME)/qwen4_core.q4e build/prefix/*.q4e build/tiny*.q4e build/tiny/*.q4e) $(CORE_BIN))
 PREFIX_ALLOW_SWAP ?= 0
 # 1 = use the existing bin/qwen4_serve without rebuilding (useful while an
 # unrelated source file is mid-edit). Default is a normal rebuild.

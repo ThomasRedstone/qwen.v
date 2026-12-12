@@ -35,6 +35,12 @@ int avx2_moe_layer_gguf(avx2_moe_pool_t *pool, const void *pkt,
                         const void *up, int up_t,
                         const void *down, int down_t, float *y);
 
+// Subset variant: only the first `n_active` (expert_id, weight) pairs.
+int avx2_moe_layer_gguf_n(avx2_moe_pool_t *pool, const void *pkt, int n_active,
+                          const void *gate, int gate_t,
+                          const void *up, int up_t,
+                          const void *down, int down_t, float *y);
+
 int avx2_moe_copy(avx2_moe_pool_t *pool, void *dst, const void *src,
                   size_t n, int use_nt_stores, int max_threads);
 

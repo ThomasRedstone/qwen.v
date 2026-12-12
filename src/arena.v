@@ -447,7 +447,27 @@ pub fn arena_init(mut drv CudaDriver, experts_len u64, hdr_expert_bytes u64,
 	}
 
 	info := drv.mem_get_info()!
-	plan := plan_kv(f64(info.free) / 1048576.0)!
+	mut plan := plan_kv(f64(info.free) / 1048576.0)!
+	// Optional ctx pin for measurement/A-B: QWEN4_KV_CTX={4096,8192,16384,32768}.
+	// Honoured only when it fits; otherwise the auto ladder picks the largest.
+	ctx_env := os.getenv_opt('QWEN4_KV_CTX') or { '' }
+	if ctx_env != '' {
+		c := ctx_env.int()
+		if c in [4096, 8192, 16384, 32768] {
+			q4 := c == 4096
+			total := u64(fixed_at(c, q4))
+			if f64(info.free) >= f64(total) / 1048576.0 + 64.0 {
+				plan = KvPlan{
+					ctx:         c
+					kv_q4:       q4
+					kv_bytes:    u64(kv_size(c, q4))
+					idx_k_bytes: u64(idx_k_size(c))
+					total_bytes: total
+					fixed_mib:   f64(total) / 1048576.0
+				}
+			}
+		}
+	}
 	a.plan = plan
 	a.slab_bytes = plan.total_bytes
 	a.slab_base = drv.mem_alloc(a.slab_bytes)!

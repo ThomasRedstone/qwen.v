@@ -213,12 +213,19 @@ int avx2_moe_iq_block_bytes(int type) { return iq_block_bytes(type); }
 static void run_slice(avx2_moe_pool_t *p, int tid, uint64_t gen);
 static int wait_ge(atomic_uint_fast64_t *a, uint64_t target, atomic_int *fatal);
 
-int avx2_moe_layer_gguf(avx2_moe_pool_t *pool, const MoeDispatchPacket *pkt,
-                        const void *gate, int gate_t,
-                        const void *up, int up_t,
-                        const void *down, int down_t, float *y) {
+int avx2_moe_layer_gguf_n(avx2_moe_pool_t *pool, const MoeDispatchPacket *pkt, int n_active,
+                          const void *gate, int gate_t,
+                          const void *up, int up_t,
+                          const void *down, int down_t, float *y) {
     avx2_moe_pool_t *p = pool;
-    if (!p) return QWEN4_MOE_E_ARG;
+    if (!p || !y) return QWEN4_MOE_E_ARG;
+    if (n_active < 0) n_active = 0;
+    if (n_active > QWEN4_TOP_K) n_active = QWEN4_TOP_K;
+    /* Subset with no CPU experts: zero y and do not wake the pool. */
+    if (n_active == 0) {
+        for (int i = 0; i < QWEN4_D_MODEL; i++) y[i] = 0.0f;
+        return QWEN4_MOE_OK;
+    }
     if (iq_block_bytes(gate_t) <= 0 || iq_block_bytes(up_t) <= 0 || iq_block_bytes(down_t) <= 0)
         return QWEN4_MOE_E_ARG;
 
@@ -230,7 +237,7 @@ int avx2_moe_layer_gguf(avx2_moe_pool_t *pool, const MoeDispatchPacket *pkt,
     p->job_kind = 3;
     p->job.pkt = pkt;
     p->job.y_delta = y;
-    p->job.n_active = QWEN4_TOP_K;
+    p->job.n_active = n_active;
     p->job.iq_gate = gate; p->job.iq_gt = gate_t;
     p->job.iq_up = up;     p->job.iq_ut = up_t;
     p->job.iq_down = down; p->job.iq_dt = down_t;
@@ -250,6 +257,13 @@ int avx2_moe_layer_gguf(avx2_moe_pool_t *pool, const MoeDispatchPacket *pkt,
         return QWEN4_MOE_E_TIMEOUT;
     }
     return QWEN4_MOE_OK;
+}
+
+int avx2_moe_layer_gguf(avx2_moe_pool_t *pool, const MoeDispatchPacket *pkt,
+                        const void *gate, int gate_t,
+                        const void *up, int up_t,
+                        const void *down, int down_t, float *y) {
+    return avx2_moe_layer_gguf_n(pool, pkt, QWEN4_TOP_K, gate, gate_t, up, up_t, down, down_t, y);
 }
 
 static inline int32_t hsum_epi32_256(__m256i v) {

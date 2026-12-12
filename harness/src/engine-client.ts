@@ -12,6 +12,7 @@ import {
   type EngineMeta,
   type ErrorFrame,
   type GenerateFrame,
+  type ProgressFrame,
   type TokenFrame,
 } from "./protocol";
 
@@ -29,6 +30,7 @@ export interface GenerateParams {
 
 export interface GenerateHandlers {
   onToken?: (frame: TokenFrame) => void;
+  onProgress?: (frame: ProgressFrame) => void;
   onDone?: (frame: DoneFrame) => void;
   onError?: (frame: ErrorFrame) => void;
 }
@@ -300,6 +302,10 @@ export class EngineClient implements InferenceEngine {
       }
       case "tok": {
         this.inflight.get(value.req_id)?.onToken?.(value);
+        return;
+      }
+      case "progress": {
+        this.inflight.get(value.req_id)?.onProgress?.(value);
         return;
       }
       case "done": {

@@ -17,6 +17,10 @@ export interface SessionSnapshot {
   kv_used: number | null;
   kv_hit_pct: number | null;
   prompt_tokens: number | null;
+  prefill_done: number;
+  prefill_total: number;
+  /** Prompt tokens per second during the most recent prefill. */
+  prefill_tok_s: number | null;
   max_tokens: number;
   done: boolean;
   finish_reason: string | null;
@@ -51,6 +55,9 @@ interface SessionRecord {
   tokenTimes: number[];
   kvUsed: number | null;
   kvHitPct: number | null;
+  prefillDone: number;
+  prefillTotal: number;
+  prefillRate: number | null;
   done: boolean;
   finishReason: string | null;
   errorCode: string | null;
@@ -100,6 +107,9 @@ export class TelemetryHub {
       tokenTimes: [],
       kvUsed: null,
       kvHitPct: null,
+      prefillDone: 0,
+      prefillTotal: options.promptTokens ?? 0,
+      prefillRate: null,
       done: false,
       finishReason: null,
       errorCode: null,
@@ -126,6 +136,12 @@ export class TelemetryHub {
     // flag are treated as post-prefill, which is the common case.
     if (options.prefillDone !== false && record.firstTokenAtPerf === null) {
       record.firstTokenAtPerf = now;
+      const elapsedS = (now - record.startedAtPerf) / 1000;
+      const total = record.prefillTotal > 0 ? record.prefillTotal : (record.promptTokens ?? 0);
+      if (elapsedS > 0 && total > 0) {
+        record.prefillRate = total / elapsedS;
+        record.prefillDone = total;
+      }
     }
 
     record.tokens += n;
@@ -145,6 +161,16 @@ export class TelemetryHub {
   phase(reqId: string, phase: SessionPhase): void {
     const record = this.active.get(reqId);
     if (record !== undefined) record.phase = phase;
+  }
+
+  /** Live prefill progress from the engine (`done`/`total` prompt tokens). */
+  progress(reqId: string, done: number, total: number): void {
+    const record = this.active.get(reqId);
+    if (record === undefined) return;
+    if (total > 0) record.prefillTotal = total;
+    if (done >= 0) record.prefillDone = done;
+    const elapsedS = (nowMs() - record.startedAtPerf) / 1000;
+    if (elapsedS > 0.001 && done > 0) record.prefillRate = done / elapsedS;
   }
 
   finish(
@@ -227,6 +253,9 @@ export class TelemetryHub {
       kv_used: record.kvUsed,
       kv_hit_pct: record.kvHitPct,
       prompt_tokens: record.promptTokens,
+      prefill_done: record.prefillDone,
+      prefill_total: record.prefillTotal,
+      prefill_tok_s: record.prefillRate,
       max_tokens: record.maxTokens,
       done: record.done,
       finish_reason: record.finishReason,

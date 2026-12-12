@@ -160,6 +160,13 @@ qwen4_add_residual(const float *__restrict__ a, const float *__restrict__ b,
     if (i < n) y[i] = a[i] + b[i];
 }
 
+// y += w * x  (weighted accumulator for GPU-pinned experts).
+extern "C" __global__ void __launch_bounds__(256, 4)
+qwen4_axpy_f32(float *__restrict__ y, const float *__restrict__ x, float w, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] += w * x[i];
+}
+
 extern "C" __global__ void __launch_bounds__(256, 4)
 qwen4_zero_f32(float *__restrict__ y, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;

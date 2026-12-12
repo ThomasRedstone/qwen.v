@@ -12,8 +12,8 @@ routed experts each token selects. From that we answer three questions:
 
 Nothing here touches the artifact or the kernels; the engine only reads weights.
 
-  tools/bench_router_skew.py --core /home/john/qwen4/qwen4_core.q4e \
-      --tokenizer /home/john/qwen4/tokenizer.json \
+  tools/bench_router_skew.py --core "$QWEN4_HOME/qwen4_core.q4e" \
+      --tokenizer "$QWEN4_HOME/tokenizer.json" \
       --cal build/route_cal.json --eval build/route_eval.json
 
 The tokenizer + chat template path is borrowed from tools/chat.py.
@@ -31,6 +31,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "tools"))
 import chat as ch  # noqa: E402
+from qwen4_home import qwen4_path  # noqa: E402
 
 Q3K_EXPERT_BYTES = 1_351_680
 N_LAYERS, N_EXPERTS, TOP_K = 40, 256, 8
@@ -278,8 +279,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine", default=str(REPO / "bin" / "qwen4_gp107"))
-    ap.add_argument("--core", default="/home/john/qwen4/qwen4_core.q4e")
-    ap.add_argument("--tokenizer", default="/home/john/qwen4/tokenizer.json")
+    ap.add_argument("--core", default=qwen4_path("qwen4_core.q4e"))
+    ap.add_argument("--tokenizer", default=qwen4_path("tokenizer.json"))
     ap.add_argument("--template", default=None)
     ap.add_argument("--threads", type=int, default=None)
     ap.add_argument("--cal-gen", type=int, default=170,

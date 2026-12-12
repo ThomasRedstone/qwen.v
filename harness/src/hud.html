@@ -123,6 +123,10 @@
     background: var(--ink);
     border-color: var(--ink);
   }
+  .pill.err {
+    border-color: #7a2a2a;
+    color: #ff9d9d;
+  }
   #spark {
     width: 100%;
     height: 88px;
@@ -143,6 +147,78 @@
   }
   .muted { color: var(--dim); }
   .mono-num { font-variant-numeric: tabular-nums; }
+  .debug-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 10px;
+    flex-wrap: wrap;
+  }
+  .debug-head h2 { margin: 0; }
+  .debug-actions { display: flex; align-items: center; gap: 8px; }
+  .debug-actions button {
+    font: 10px/1 var(--mono);
+    letter-spacing: 0.12em;
+    color: var(--ink);
+    background: transparent;
+    border: 1px solid var(--line);
+    padding: 5px 9px;
+    cursor: pointer;
+    text-transform: uppercase;
+  }
+  .debug-actions button:hover { border-color: var(--faint); }
+  .debug-actions button:disabled { color: var(--faint); cursor: default; }
+  .debug-log {
+    max-height: 460px;
+    overflow: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .debug-entry { border: 1px solid var(--line); padding: 8px 10px; }
+  .debug-entry .reqline {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .debug-entry .status {
+    padding: 0 6px;
+    border: 1px solid var(--faint);
+    font-variant-numeric: tabular-nums;
+  }
+  .debug-entry .status.ok { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+  .debug-entry .status.bad { border-color: #7a2a2a; color: #ff9d9d; }
+  .debug-entry .lbl {
+    color: var(--faint);
+    font-size: 10px;
+    letter-spacing: 0.14em;
+    margin-top: 8px;
+  }
+  .debug-entry pre {
+    margin: 4px 0 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: var(--dim);
+    font-size: 11px;
+    max-height: 240px;
+    overflow: auto;
+  }
+  .debug-entry pre.error { color: #ff9d9d; }
+  .ctrl-log {
+    margin: 8px 0 0;
+    padding: 8px 10px;
+    border: 1px solid var(--line);
+    background: #070707;
+    color: var(--dim);
+    font-size: 11px;
+    line-height: 1.5;
+    max-height: 180px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
   footer {
     color: var(--faint);
     font-size: 10px;
@@ -162,6 +238,23 @@
     <div id="conn"><i id="dot"></i><span id="connText">CONNECTING</span></div>
   </header>
 
+  <article class="card" id="controlCard">
+    <div class="debug-head">
+      <h2>Engine Control <span class="muted" id="ctrlMeta"></span></h2>
+      <div class="debug-actions">
+        <select id="ctrlArtifact" title="engine artifact (.q4e or .gguf)" style="max-width:24rem"></select>
+        <span class="pill" id="ctrlState">—</span>
+        <button id="ctrlStart" type="button">START</button>
+        <button id="ctrlStop" type="button">STOP</button>
+        <button id="ctrlRestart" type="button">RESTART</button>
+      </div>
+    </div>
+    <div class="row"><span class="k">PID</span><span class="v" id="ctrlPid">—</span></div>
+    <div class="row"><span class="k">CONTEXT</span><span class="v" id="ctrlCtx">—</span></div>
+    <div class="row"><span class="k">DETAIL</span><span class="v" id="ctrlDetail">—</span></div>
+    <pre id="ctrlLog" class="ctrl-log">engine not started</pre>
+  </article>
+
   <section class="grid">
     <article class="card wide">
       <h2>Decode</h2>
@@ -174,6 +267,7 @@
             <span class="pill" data-phase="GEN">GEN</span>
             <span class="pill" data-phase="TOOL">TOOL</span>
           </div>
+          <div class="k" id="prefillInfo" style="margin-top:6px"></div>
         </div>
         <div style="text-align:right">
           <div class="k">TOKENS</div>
@@ -193,6 +287,9 @@
       <div class="row"><span class="k">ELAPSED</span><span class="v" id="elapsed">—</span></div>
       <div class="row"><span class="k">KV USED</span><span class="v" id="kv">—</span></div>
       <div class="row"><span class="k">KV HIT</span><span class="v" id="kvhit">—</span></div>
+      <div class="row"><span class="k">PROMPT</span><span class="v" id="promptTok">—</span></div>
+      <div class="row"><span class="k">PREFILL</span><span class="v" id="prefillRate">—</span></div>
+      <div class="bar"><i id="prefillBar"></i></div>
     </article>
 
     <article class="card half">
@@ -219,6 +316,20 @@
     </article>
   </section>
 
+  <article class="card full" id="debugCard">
+    <div class="debug-head">
+      <h2>API Request Log <span class="muted" id="debugCount"></span></h2>
+      <div class="debug-actions">
+        <span class="pill" id="debugState">OFF</span>
+        <button id="debugToggle" type="button">ENABLE DEBUG</button>
+        <button id="debugClear" type="button">CLEAR</button>
+      </div>
+    </div>
+    <div class="debug-log" id="debugLog">
+      <div class="muted" id="debugEmpty">DEBUG OFF — enable to capture raw API requests.</div>
+    </div>
+  </article>
+
   <footer>
     <span id="foot">NO TELEMETRY YET</span>
     <span id="uptime">UPTIME —</span>
@@ -236,6 +347,28 @@
   let retry = 0;
   let timer = null;
   let last = null;
+
+  const debugLog = $("debugLog");
+  const debugEmpty = $("debugEmpty");
+  const debugState = $("debugState");
+  const debugToggle = $("debugToggle");
+  const debugCount = $("debugCount");
+  let debugEnabled = false;
+  let debugSince = 0;
+  const debugNodes = new Map();
+
+  const ctrlState = $("ctrlState");
+  const ctrlStart = $("ctrlStart");
+  const ctrlStop = $("ctrlStop");
+  const ctrlRestart = $("ctrlRestart");
+  const ctrlPid = $("ctrlPid");
+  const ctrlCtx = $("ctrlCtx");
+  const ctrlDetail = $("ctrlDetail");
+  const ctrlLog = $("ctrlLog");
+  const ctrlMeta = $("ctrlMeta");
+  const ctrlArtifact = $("ctrlArtifact");
+  let lastCtrlLog = "";
+  let lastArtifactSig = "";
 
   function fmt(value, digits) {
     if (value === null || value === undefined || Number.isNaN(value)) return "—";
@@ -317,8 +450,249 @@
     ctx.fillText(Math.round(max) + " tok/s", 6, 11);
   }
 
+  function apiUrl(pathname) {
+    const url = new URL(pathname, location.origin);
+    if (token) url.searchParams.set("token", token);
+    return url;
+  }
+
+  function prettyBody(text) {
+    if (!text) return "";
+    const trimmed = text.trim();
+    if (!(trimmed.startsWith("{") || trimmed.startsWith("["))) return text;
+    try { return JSON.stringify(JSON.parse(trimmed), null, 2); } catch { return text; }
+  }
+
+  function applyDebugState(enabled) {
+    debugEnabled = enabled;
+    debugState.textContent = enabled ? "ON" : "OFF";
+    debugState.classList.toggle("on", enabled);
+    debugToggle.textContent = enabled ? "DISABLE DEBUG" : "ENABLE DEBUG";
+    if (!enabled) {
+      debugEmpty.hidden = false;
+      debugEmpty.textContent = "DEBUG OFF \u2014 enable to capture raw API requests.";
+    } else if (debugLog.querySelector(".debug-entry") === null) {
+      debugEmpty.hidden = false;
+      debugEmpty.textContent = "DEBUG ON \u2014 waiting for requests\u2026";
+    } else {
+      debugEmpty.hidden = true;
+    }
+  }
+
+  async function setDebug(enabled) {
+    try {
+      const res = await fetch(apiUrl("/debug/enable"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled }),
+      });
+      const data = await res.json();
+      applyDebugState(Boolean(data.enabled));
+    } catch { /* ignore */ }
+  }
+
+  function metaText(entry) {
+    const bits = ["#" + entry.seq, entry.ts, entry.duration_ms + "ms", entry.bytes_out + "B"];
+    if (entry.sse) bits.push(entry.finished ? "SSE done" : "SSE live");
+    if (entry.truncated) bits.push("truncated");
+    return bits.join(" · ");
+  }
+
+  function clipped(body, truncated) {
+    const text = prettyBody(body);
+    return truncated ? text + "\n… [truncated at debug cap]" : text;
+  }
+
+  function buildEntry(entry) {
+    const el = document.createElement("div");
+    el.className = "debug-entry";
+    el.dataset.seq = String(entry.seq);
+    const ok = entry.status >= 200 && entry.status < 400;
+    const line = document.createElement("div");
+    line.className = "reqline";
+    const status = document.createElement("span");
+    status.className = "status " + (ok ? "ok" : "bad");
+    status.textContent = String(entry.status || "—");
+    const method = document.createElement("strong");
+    method.textContent = entry.method || "?";
+    const path = document.createElement("span");
+    path.textContent = (entry.path || "?") + (entry.query ? "?" + entry.query : "");
+    const meta = document.createElement("span");
+    meta.className = "muted meta";
+    meta.textContent = metaText(entry);
+    line.append(status, method, path, meta);
+    el.append(line);
+
+    if (entry.error) {
+      const pre = document.createElement("pre");
+      pre.className = "error";
+      pre.textContent = "ERROR: " + entry.error;
+      el.append(pre);
+    }
+
+    const headers = entry.request_headers && Object.keys(entry.request_headers).length
+      ? Object.entries(entry.request_headers).map(([k, v]) => k + ": " + v).join("\n")
+      : "";
+    if (headers) {
+      const lbl = document.createElement("div");
+      lbl.className = "lbl";
+      lbl.textContent = "REQUEST HEADERS";
+      const pre = document.createElement("pre");
+      pre.textContent = headers;
+      el.append(lbl, pre);
+    }
+    if (entry.request_body) {
+      const lbl = document.createElement("div");
+      lbl.className = "lbl";
+      lbl.textContent = "REQUEST BODY";
+      const pre = document.createElement("pre");
+      pre.className = "reqbody";
+      pre.textContent = clipped(entry.request_body, entry.request_truncated);
+      el.append(lbl, pre);
+    }
+    if (entry.response_body) {
+      const lbl = document.createElement("div");
+      lbl.className = "lbl";
+      lbl.textContent = entry.sse ? "RESPONSE (SSE)" : "RESPONSE";
+      const pre = document.createElement("pre");
+      pre.className = "resp";
+      pre.textContent = clipped(entry.response_body, entry.response_truncated);
+      el.append(lbl, pre);
+    }
+    return el;
+  }
+
+  function updateEntry(el, entry) {
+    const meta = el.querySelector(".meta");
+    if (meta) meta.textContent = metaText(entry);
+    const req = el.querySelector("pre.reqbody");
+    if (req) {
+      const text = clipped(entry.request_body, entry.request_truncated);
+      if (req.textContent !== text) req.textContent = text;
+    }
+    let resp = el.querySelector("pre.resp");
+    if (entry.response_body) {
+      if (!resp) {
+        const lbl = document.createElement("div");
+        lbl.className = "lbl";
+        lbl.textContent = entry.sse ? "RESPONSE (SSE)" : "RESPONSE";
+        resp = document.createElement("pre");
+        resp.className = "resp";
+        el.append(lbl, resp);
+      }
+      const text = clipped(entry.response_body, entry.response_truncated);
+      if (resp.textContent !== text) resp.textContent = text;
+    }
+  }
+
+  function renderDebugEntries(entries) {
+    if (!Array.isArray(entries) || entries.length === 0) return;
+    const nearBottom = debugLog.scrollTop + debugLog.clientHeight >= debugLog.scrollHeight - 48;
+    for (const entry of entries) {
+      if (entry.seq > debugSince) debugSince = entry.seq;
+      const existing = debugNodes.get(entry.seq);
+      if (existing) {
+        updateEntry(existing, entry);
+      } else {
+        const el = buildEntry(entry);
+        debugNodes.set(entry.seq, el);
+        debugLog.append(el);
+      }
+    }
+    const shown = debugLog.querySelectorAll(".debug-entry");
+    for (let i = 0; i < shown.length - 40; i++) {
+      const node = shown[i];
+      const seq = Number(node.dataset.seq);
+      if (Number.isFinite(seq)) debugNodes.delete(seq);
+      node.remove();
+    }
+    debugEmpty.hidden = true;
+    debugCount.textContent = "(" + debugLog.querySelectorAll(".debug-entry").length + ")";
+    if (nearBottom) debugLog.scrollTop = debugLog.scrollHeight;
+  }
+
+  async function pollDebug() {
+    if (!debugEnabled) return;
+    try {
+      const url = apiUrl("/debug/requests");
+      if (debugSince > 0) url.searchParams.set("since", String(debugSince));
+      const res = await fetch(url);
+      const data = await res.json();
+      if (!data.enabled) { applyDebugState(false); return; }
+      renderDebugEntries(data.entries);
+    } catch { /* ignore */ }
+  }
+
+  function renderControl(control) {
+    if (!control || !control.supported) {
+      ctrlState.textContent = "EXTERNAL";
+      ctrlState.classList.remove("on", "err");
+      ctrlStart.disabled = true;
+      ctrlStop.disabled = true;
+      ctrlRestart.disabled = true;
+      ctrlMeta.textContent = "control unavailable";
+      return;
+    }
+    ctrlMeta.textContent = control.socket ? String(control.socket) : "";
+    const state = control.state || "stopped";
+    ctrlState.textContent = state.toUpperCase();
+    ctrlState.classList.toggle("on", state === "running");
+    ctrlState.classList.toggle("err", state === "error");
+    ctrlPid.textContent = control.pid === null || control.pid === undefined ? "—" : String(control.pid);
+    ctrlCtx.textContent = control.ctx
+      ? formatter.format(control.ctx)
+      : (state === "starting" ? "loading…" : "—");
+    const detail = [];
+    if (control.uptime_s !== null && control.uptime_s !== undefined) detail.push(control.uptime_s + "s");
+    if (control.error) detail.push(control.error);
+    else if (control.last_line) detail.push(control.last_line);
+    ctrlDetail.textContent = detail.join(" · ") || "—";
+    ctrlStart.disabled = state === "starting" || state === "running" || state === "stopping";
+    ctrlStop.disabled = state === "stopped" || state === "stopping";
+    ctrlRestart.disabled = state === "starting" || state === "stopping";
+    if (ctrlArtifact && Array.isArray(control.artifacts)) {
+      const arts = control.artifacts;
+      const sig = arts.join("|");
+      if (sig !== lastArtifactSig) {
+        ctrlArtifact.textContent = "";
+        for (const a of arts) {
+          const opt = document.createElement("option");
+          opt.value = a;
+          opt.textContent = a;
+          ctrlArtifact.appendChild(opt);
+        }
+        lastArtifactSig = sig;
+      }
+      if (control.core && arts.includes(control.core)) ctrlArtifact.value = control.core;
+      ctrlArtifact.disabled = state === "starting" || state === "running" || state === "stopping";
+    }
+    const lines = Array.isArray(control.log) ? control.log : [];
+    const text = lines.length ? lines.join("\n") : "engine not started";
+    if (text !== lastCtrlLog) {
+      const nearBottom = ctrlLog.scrollTop + ctrlLog.clientHeight >= ctrlLog.scrollHeight - 24;
+      ctrlLog.textContent = text;
+      lastCtrlLog = text;
+      if (nearBottom) ctrlLog.scrollTop = ctrlLog.scrollHeight;
+    }
+  }
+
+  async function controlAction(action) {
+    try {
+      const opts = { method: "POST" };
+      if (action === "start" && ctrlArtifact && ctrlArtifact.value) {
+        opts.headers = { "content-type": "application/json" };
+        opts.body = JSON.stringify({ core: ctrlArtifact.value });
+      }
+      const res = await fetch(apiUrl("/control/engine/" + action), opts);
+      const data = await res.json();
+      if (data && data.supported !== undefined) renderControl(data);
+    } catch { /* ignore */ }
+  }
+
   function render(frame) {
     last = frame;
+    if (frame.debug) applyDebugState(Boolean(frame.debug.enabled));
+    renderControl(frame.control);
     const engine = frame.engine || {};
     const session = frame.session || {};
     const hw = frame.hw || {};
@@ -333,7 +707,14 @@
     $("ctx").textContent = engine.max_ctx ? formatter.format(engine.max_ctx) : "—";
 
     if (session && session.tokens !== undefined) {
-      $("tps").innerHTML = fmt(session.tok_per_s, 1) + '<span class="unit">tok/s</span>';
+      const phase = session.phase || "PREFILL";
+      const prefillDone = Number(session.prefill_done || 0);
+      const prefillTotal = Number(session.prefill_total || 0);
+      const prefillPct = prefillTotal > 0 ? Math.min(100, (prefillDone / prefillTotal) * 100) : 0;
+      const decoding = phase !== "PREFILL";
+      const rate = decoding ? session.tok_per_s : session.prefill_tok_s;
+      $("tps").innerHTML =
+        (rate === null || rate === undefined ? "—" : fmt(rate, 1)) + '<span class="unit">tok/s</span>';
       $("tokens").textContent = formatter.format(session.tokens || 0);
       $("ttft").textContent = session.ttft_ms === null || session.ttft_ms === undefined
         ? "—" : formatter.format(session.ttft_ms) + " ms";
@@ -343,7 +724,16 @@
         ? "—" : formatter.format(session.kv_used) + " tok";
       $("kvhit").textContent = session.kv_hit_pct === null || session.kv_hit_pct === undefined
         ? "—" : Number(session.kv_hit_pct).toFixed(1) + " %";
-      setPhase(session.done && !session.phase ? "GEN" : session.phase || "PREFILL");
+      $("promptTok").textContent = session.prompt_tokens
+        ? formatter.format(session.prompt_tokens) : "—";
+      $("prefillRate").textContent = session.prefill_tok_s === null || session.prefill_tok_s === undefined
+        ? "—" : fmt(session.prefill_tok_s, 1) + " tok/s";
+      setBar("prefillBar", prefillPct);
+      $("prefillInfo").textContent = prefillTotal > 0
+        ? "PREFILL " + formatter.format(prefillDone) + " / " + formatter.format(prefillTotal) +
+          " tok \u00b7 " + prefillPct.toFixed(0) + "%"
+        : "";
+      setPhase(decoding ? phase : "PREFILL");
       $("foot").textContent = (session.req_id || "REQUEST") +
         (session.done ? " // " + (session.finish_reason || "done") : " // streaming");
     } else {
@@ -353,19 +743,26 @@
       $("elapsed").textContent = "—";
       $("kv").textContent = "—";
       $("kvhit").textContent = "—";
+      $("promptTok").textContent = "—";
+      $("prefillRate").textContent = "—";
+      $("prefillInfo").textContent = "";
+      setBar("prefillBar", 0);
       setPhase(null);
       $("foot").textContent = "IDLE — WAITING FOR A ZED TURN";
     }
 
     if (gpu) {
-      $("gpuUtil").textContent = fmt(gpu.util_pct) + " %";
-      setBar("gpuBar", gpu.util_pct);
-      $("gpuMem").textContent = formatter.format(gpu.mem_used_mib) + " / " +
-        formatter.format(gpu.mem_total_mib) + " MiB";
-      setBar("vramBar", gpu.mem_total_mib > 0 ? (gpu.mem_used_mib / gpu.mem_total_mib) * 100 : 0);
-      $("gpuTemp").textContent = fmt(gpu.temp_c) + " °C";
-      $("gpuPower").textContent = fmt(gpu.power_w) + " W";
-      $("gpuClock").textContent = fmt(gpu.clock_mhz) + " MHz";
+      const has = (v) => v !== null && v !== undefined;
+      $("gpuUtil").textContent = has(gpu.util_pct) ? fmt(gpu.util_pct) + " %" : "—";
+      setBar("gpuBar", has(gpu.util_pct) ? gpu.util_pct : 0);
+      $("gpuMem").textContent =
+        (has(gpu.mem_used_mib) ? formatter.format(gpu.mem_used_mib) : "—") + " / " +
+        (has(gpu.mem_total_mib) ? formatter.format(gpu.mem_total_mib) : "—") + " MiB";
+      setBar("vramBar", has(gpu.mem_used_mib) && has(gpu.mem_total_mib) && gpu.mem_total_mib > 0
+        ? (gpu.mem_used_mib / gpu.mem_total_mib) * 100 : 0);
+      $("gpuTemp").textContent = has(gpu.temp_c) ? fmt(gpu.temp_c) + " °C" : "—";
+      $("gpuPower").textContent = has(gpu.power_w) ? fmt(gpu.power_w) + " W" : "—";
+      $("gpuClock").textContent = has(gpu.clock_mhz) ? fmt(gpu.clock_mhz) + " MHz" : "—";
     } else {
       for (const id of ["gpuUtil", "gpuMem", "gpuTemp", "gpuPower", "gpuClock"]) $(id).textContent = "—";
       setBar("gpuBar", 0);
@@ -437,6 +834,24 @@
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && (socket === null || socket.readyState > 1)) connect();
   });
+
+  debugToggle.addEventListener("click", () => { void setDebug(!debugEnabled); });
+  debugClear.addEventListener("click", async () => {
+    try { await fetch(apiUrl("/debug/clear"), { method: "POST" }); } catch { /* ignore */ }
+    debugLog.querySelectorAll(".debug-entry").forEach((node) => node.remove());
+    debugSince = 0;
+    debugCount.textContent = "";
+    debugEmpty.hidden = false;
+    debugEmpty.textContent = debugEnabled
+      ? "DEBUG ON \u2014 waiting for requests\u2026"
+      : "DEBUG OFF \u2014 enable to capture raw API requests.";
+  });
+  setInterval(() => { void pollDebug(); }, 1000);
+  applyDebugState(false);
+
+  ctrlStart.addEventListener("click", () => { void controlAction("start"); });
+  ctrlStop.addEventListener("click", () => { void controlAction("stop"); });
+  ctrlRestart.addEventListener("click", () => { void controlAction("restart"); });
 
   connect();
   setInterval(() => {

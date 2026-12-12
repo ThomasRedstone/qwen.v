@@ -129,7 +129,7 @@ describe("T1 template rendering", () => {
     expect(prepared.prompt).toBe(
       "<|im_start|>system\nYou are terse.<|im_end|>\n" +
         "<|im_start|>user\nHi<|im_end|>\n" +
-        "<|im_start|>assistant\n",
+        "<|im_start|>assistant\n<think>",
     );
     expect(prepared.systemPrefix).toBe("<|im_start|>system\nYou are terse.<|im_end|>\n");
     expect(prepared.stop).toContain("<|im_end|>");
@@ -164,7 +164,7 @@ describe("T1 template rendering", () => {
     expect(prepared.prompt).toContain("<parameter>\n<name>path</name>");
     expect(prepared.prompt).toContain("<type>string</type>");
     expect(prepared.prompt).toContain("<required>[\"path\"]</required>");
-    expect(prepared.prompt.endsWith("<|im_start|>assistant\n")).toBe(true);
+    expect(prepared.prompt.endsWith("<|im_start|>assistant\n<think>")).toBe(true);
   });
 
   it("renders an assistant turn with a structured tool call", () => {
@@ -195,7 +195,7 @@ describe("T1 template rendering", () => {
       [],
     );
     expect(prompt).toContain(
-      "<|im_start|>assistant\nCalling the tool.\n\n<tool_call>\n<function=fs:read>\n" +
+      "<|im_start|>assistant\n<think></think>\nCalling the tool.\n\n<tool_call>\n<function=fs:read>\n" +
         "<parameter=path>\na.txt\n</parameter>\n</function>\n</tool_call><|im_end|>\n",
     );
   });
@@ -210,14 +210,45 @@ describe("T1 template rendering", () => {
       { modelId: "qwen4-test" },
     );
     expect(prepared.thinking).toBe(false);
-    expect(prepared.prompt.endsWith("<|im_start|>assistant\n<think>\n\n</think>\n\n")).toBe(true);
+    expect(prepared.prompt.endsWith("<|im_start|>assistant\n<think></think>")).toBe(true);
 
     const thinking = prepareChatRequest(
       { model: "qwen4-test", messages: [{ role: "user", content: "Hi" }] },
       { modelId: "qwen4-test" },
     );
     expect(thinking.thinking).toBe(true);
-    expect(thinking.prompt.endsWith("<|im_start|>assistant\n")).toBe(true);
+    expect(thinking.prompt.endsWith("<|im_start|>assistant\n<think>")).toBe(true);
+  });
+
+  it("renders history so a generated reply is an exact prefix of the next turn", () => {
+    const opts = { thinking: false };
+    const turn1 = renderQwen4Prompt([{ role: "user", content: "Hi" }], [], opts);
+    const reply = "Hello!";
+    const turn2 = renderQwen4Prompt(
+      [
+        { role: "user", content: "Hi" },
+        { role: "assistant", content: reply },
+        { role: "user", content: "Again" },
+      ],
+      [],
+      opts,
+    );
+    expect(turn2.startsWith(turn1 + reply)).toBe(true);
+
+    const think1 = renderQwen4Prompt([{ role: "user", content: "Hi" }], [], {
+      thinking: true,
+    });
+    const generated = "reason</think>Hello!";
+    const think2 = renderQwen4Prompt(
+      [
+        { role: "user", content: "Hi" },
+        { role: "assistant", content: "Hello!", reasoning: "reason" },
+        { role: "user", content: "Again" },
+      ],
+      [],
+      { thinking: true },
+    );
+    expect(think2.startsWith(think1 + generated)).toBe(true);
   });
 
   it("clamps temperature, samples and normalises stop sequences", () => {

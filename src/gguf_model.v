@@ -815,6 +815,9 @@ fn gguf_qsa_step(drv &CudaDriver, kt &KernelTable, g &GgufQsa, attn_q &GpuTensor
 fn C.avx2_moe_layer_gguf(pool voidptr, pkt voidptr, gate voidptr, gate_t i32, up voidptr,
 	up_t i32, down voidptr, down_t i32, y voidptr) i32
 
+fn C.avx2_moe_layer_gguf_n(pool voidptr, pkt voidptr, n_active i32, gate voidptr, gate_t i32,
+	up voidptr, up_t i32, down voidptr, down_t i32, y voidptr) i32
+
 pub fn (m &GgufModel) free_host() {
 	m.embed.munmap()
 	for r in m.routed {
@@ -1174,6 +1177,12 @@ fn (mut g GgufPle) inject(drv &CudaDriver, kt &KernelTable, key_t &GpuTensor, va
 // `ffn_{gate,up,down}_exps` mmaps, each with its own ggml_type.
 
 const gguf_moe_packet_bytes = 2624
+const gguf_moe_weight_off = 2560 // MoeDispatchPacket.weight[8]
+const gguf_moe_expert_off = 2592 // MoeDispatchPacket.expert_id[8]
+// A full-IQ3_S routed expert is gate|up|down, each d_ff*(d_model/256)*110 B =
+// 450,560 B, so 1,351,680 B per expert slot in the pin slab.
+const gguf_pin_proj_bytes = 450560
+const gguf_pin_expert_bytes = 1351680
 
 pub struct GgufMoe {
 pub mut:
@@ -1194,6 +1203,23 @@ pub mut:
 	q8     u64 // d_ff i8
 	d8     u64 // d_ff/32 f32
 	s8     u64 // d_ff/32 f32
+
+	// Phase 5b: GPU-pinned IQ3_S experts (pin_slab == 0 -> disabled, CPU-only).
+	pin_slab      u64
+	pin_count     int
+	pin_per_layer int
+	pin_slot      [10240]i32 // flat [layer*256+expert]: -1 = CPU, >=0 = device slot
+	h_pkt_cpu     voidptr // compacted CPU-miss packet
+	g_gate        u64 // d_ff f32
+	g_up          u64 // d_ff f32
+	g_mid         u64 // d_ff f32
+	g_q8          u64 // d_ff i8
+	g_d8          u64 // d_ff/32 f32
+	g_s8          u64 // d_ff/32 f32
+	g_dn          u64 // d_model f32
+	y_gpu         u64 // d_model f32 (pinned-expert sum)
+	trace_on      bool
+	h_trace       voidptr // [10240] i64 router-selection counts (layer*256+expert)
 }
 
 fn gguf_moe_alloc(drv &CudaDriver, threads int) !GgufMoe {
@@ -1202,39 +1228,55 @@ fn gguf_moe_alloc(drv &CudaDriver, threads int) !GgufMoe {
 		return error('avx2_moe_pool_create(${threads}) failed')
 	}
 	return GgufMoe{
-		h_pkt:  drv.host_alloc(u64(gguf_moe_packet_bytes), 0)!
-		h_y:    drv.host_alloc(u64(d_model) * 4, 0)!
-		pool:   pool
-		ev0:    drv.event_create()!
-		ev1:    drv.event_create()!
-		d_pkt:  drv.mem_alloc(u64(gguf_moe_packet_bytes))!
-		logits: drv.mem_alloc(256 * 4)!
-		x_in:   drv.mem_alloc(u64(d_model) * 4)!
-		sg:     drv.mem_alloc(u64(d_ff) * 4)!
-		su:     drv.mem_alloc(u64(d_ff) * 4)!
-		smid:   drv.mem_alloc(u64(d_ff) * 4)!
-		sdown:  drv.mem_alloc(u64(d_model) * 4)!
-		d_y:    drv.mem_alloc(u64(d_model) * 4)!
-		out:    drv.mem_alloc(u64(d_model) * 4)!
-		q8:     drv.mem_alloc(u64(d_ff))!
-		d8:     drv.mem_alloc(u64(cdiv(d_ff, 32)) * 4)!
-		s8:     drv.mem_alloc(u64(cdiv(d_ff, 32)) * 4)!
+		h_pkt:      drv.host_alloc(u64(gguf_moe_packet_bytes), 0)!
+		h_pkt_cpu:  drv.host_alloc(u64(gguf_moe_packet_bytes), 0)!
+		h_y:        drv.host_alloc(u64(d_model) * 4, 0)!
+		pool:       pool
+		ev0:        drv.event_create()!
+		ev1:        drv.event_create()!
+		d_pkt:      drv.mem_alloc(u64(gguf_moe_packet_bytes))!
+		logits:     drv.mem_alloc(256 * 4)!
+		x_in:       drv.mem_alloc(u64(d_model) * 4)!
+		sg:         drv.mem_alloc(u64(d_ff) * 4)!
+		su:         drv.mem_alloc(u64(d_ff) * 4)!
+		smid:       drv.mem_alloc(u64(d_ff) * 4)!
+		sdown:      drv.mem_alloc(u64(d_model) * 4)!
+		d_y:        drv.mem_alloc(u64(d_model) * 4)!
+		out:        drv.mem_alloc(u64(d_model) * 4)!
+		q8:         drv.mem_alloc(u64(d_ff))!
+		d8:         drv.mem_alloc(u64(cdiv(d_ff, 32)) * 4)!
+		s8:         drv.mem_alloc(u64(cdiv(d_ff, 32)) * 4)!
+		pin_slot:   [10240]i32{init: -1}
+		g_gate:     drv.mem_alloc(u64(d_ff) * 4)!
+		g_up:       drv.mem_alloc(u64(d_ff) * 4)!
+		g_mid:      drv.mem_alloc(u64(d_ff) * 4)!
+		g_q8:       drv.mem_alloc(u64(d_ff))!
+		g_d8:       drv.mem_alloc(u64(cdiv(d_ff, 32)) * 4)!
+		g_s8:       drv.mem_alloc(u64(cdiv(d_ff, 32)) * 4)!
+		g_dn:       drv.mem_alloc(u64(d_model) * 4)!
+		y_gpu:      drv.mem_alloc(u64(d_model) * 4)!
+		h_trace:    drv.host_alloc(10240 * 8, 0)!
 	}
 }
 
 fn gguf_moe_free(drv &CudaDriver, g &GgufMoe) {
 	drv.host_free(g.h_pkt)
+	drv.host_free(g.h_pkt_cpu)
 	drv.host_free(g.h_y)
+	drv.host_free(g.h_trace)
 	if g.pool != voidptr(0) {
 		C.avx2_moe_pool_destroy(g.pool)
 	}
+	if g.pin_slab != 0 {
+		drv.mem_free(g.pin_slab)
+	}
 	for p in [g.d_pkt, g.logits, g.x_in, g.sg, g.su, g.smid, g.sdown, g.d_y, g.out, g.q8, g.d8,
-		g.s8] {
+		g.s8, g.g_gate, g.g_up, g.g_mid, g.g_q8, g.g_d8, g.g_s8, g.g_dn, g.y_gpu] {
 		drv.mem_free(p)
 	}
 }
 
-fn gguf_moe_step(drv &CudaDriver, kt &KernelTable, g &GgufMoe, gate_inp &GpuTensor,
+fn gguf_moe_step(drv &CudaDriver, kt &KernelTable, g &GgufMoe, layer int, gate_inp &GpuTensor,
 	gate_inp_shexp &GpuTensor, gate_sh &GpuTensor, up_sh &GpuTensor, down_sh &GpuTensor,
 	gp voidptr, gt GgmlType, up voidptr, ut GgmlType, dp voidptr, dt GgmlType, x_ptr u64,
 	out_ptr u64, stream voidptr, dma voidptr, prof &GgufProf) ! {
@@ -1264,20 +1306,106 @@ fn gguf_moe_step(drv &CudaDriver, kt &KernelTable, g &GgufMoe, gate_inp &GpuTens
 	kt.qwen4_shared_expert_gate_f32(drv, 1, 1, 1, 256, 1, 1, 0, stream, gate_inp_shexp.d_ptr,
 		x_ptr, g.sdown, i32(d_model))!
 
-	// Routed experts on the 6-thread pool; the packet is already on the host.
+	// Wait for the packet, then split the 8 routed experts into GPU-pinned hits
+	// and CPU misses. The misses are compacted into h_pkt_cpu (same activation).
 	drv.stream_sync(dma)!
 	t_c0 := if prof.prof_on { C.qw4_now_us() } else { u64(0) }
-	rc := C.avx2_moe_layer_gguf(g.pool, g.h_pkt, gp, i32(gt.id()), up, i32(ut.id()), dp,
-		i32(dt.id()), g.h_y)
+	mut n_cpu := 0
+	mut n_gpu := 0
+	mut gpu_slot := [top_k]i32{init: 0}
+	mut gpu_w := [top_k]f32{init: 0.0}
+	unsafe {
+		C.memcpy(g.h_pkt_cpu, g.h_pkt, gguf_moe_packet_bytes)
+		hp := u64(g.h_pkt)
+		cp := u64(g.h_pkt_cpu)
+		for e in 0 .. top_k {
+			id := *(&u16(hp + u64(gguf_moe_expert_off) + u64(e * 2)))
+			wv := *(&f32(hp + u64(gguf_moe_weight_off) + u64(e * 4)))
+			if g.trace_on {
+				tr := &i64(u64(g.h_trace))
+				idx := layer * 256 + int(id)
+				tr[idx] = tr[idx] + 1
+			}
+			sl := if g.pin_slab != 0 { g.pin_slot[layer * 256 + int(id)] } else { i32(-1) }
+			if sl >= 0 {
+				gpu_slot[n_gpu] = sl
+				gpu_w[n_gpu] = wv
+				n_gpu++
+			} else {
+				*(&u16(cp + u64(gguf_moe_expert_off) + u64(n_cpu * 2))) = id
+				*(&f32(cp + u64(gguf_moe_weight_off) + u64(n_cpu * 4))) = wv
+				n_cpu++
+			}
+		}
+	}
+	if prof.track_on {
+		pinnable := gt == .iq3_s && ut == .iq3_s && dt == .iq3_s
+		unsafe {
+			prof.moe_total += u64(top_k)
+			if pinnable {
+				prof.moe_pinnable += u64(top_k)
+			}
+			prof.moe_hits += u64(n_gpu)
+			prof.ncpu_hist[n_cpu] += 1
+		}
+	}
+
+	// GPU-pinned experts (all IQ3_S): gate/up -> SiLU -> down -> weighted sum.
+	// Enqueued on compute before the CPU pool call so the two run concurrently.
+	if n_gpu > 0 {
+		kt.qwen4_zero_f32(drv, u32(cdiv(d_model, 256)), 1, 1, 256, 1, 1, 0, stream, g.y_gpu,
+			i32(d_model))!
+		for k in 0 .. n_gpu {
+			base := g.pin_slab + u64(gpu_slot[k]) * u64(gguf_pin_expert_bytes)
+			gt0 := GpuTensor{
+				d_ptr:  base
+				n_in:   d_model
+				n_out:  d_ff
+				gtype:  .iq3_s
+				nbytes: gguf_pin_proj_bytes
+			}
+			ut0 := GpuTensor{
+				d_ptr:  base + gguf_pin_proj_bytes
+				n_in:   d_model
+				n_out:  d_ff
+				gtype:  .iq3_s
+				nbytes: gguf_pin_proj_bytes
+			}
+			dt0 := GpuTensor{
+				d_ptr:  base + 2 * gguf_pin_proj_bytes
+				n_in:   d_ff
+				n_out:  d_model
+				gtype:  .iq3_s
+				nbytes: gguf_pin_proj_bytes
+			}
+			gguf_gemv(drv, kt, &gt0, 0, q8, d8, s8, g.g_gate, stream)!
+			gguf_gemv(drv, kt, &ut0, 0, q8, d8, s8, g.g_up, stream)!
+			kt.qwen4_swiglu_f32(drv, u32(cdiv(d_ff, 256)), 1, 1, 256, 1, 1, 0, stream, g.g_gate,
+				g.g_up, g.g_mid, d_ff)!
+			kt.qwen4_quant_q8_1(drv, 1, 1, 1, 256, 1, 1, 0, stream, g.g_mid, g.g_q8, g.g_d8,
+				g.g_s8, i32(d_ff))!
+			gguf_gemv(drv, kt, &dt0, 0, g.g_q8, g.g_d8, g.g_s8, g.g_dn, stream)!
+			kt.qwen4_axpy_f32(drv, u32(cdiv(d_model, 256)), 1, 1, 256, 1, 1, 0, stream, g.y_gpu,
+				g.g_dn, gpu_w[k], i32(d_model))!
+		}
+	}
+
+	// Routed CPU misses on the 6-thread pool (runs while the GPU works above).
+	rc := C.avx2_moe_layer_gguf_n(g.pool, g.h_pkt_cpu, n_cpu, gp, i32(gt.id()), up, i32(ut.id()),
+		dp, i32(dt.id()), g.h_y)
 	t_c1 := if prof.prof_on { C.qw4_now_us() } else { u64(0) }
 	if rc != 0 {
-		return error('avx2_moe_layer_gguf rc=${rc}')
+		return error('avx2_moe_layer_gguf_n rc=${rc}')
 	}
 	drv.memcpy_htod_async(g.d_y, g.h_y, u64(d_model) * 4, dma)!
 	drv.event_record(g.ev1, dma)!
 	drv.stream_wait_event(stream, g.ev1)!
 	kt.qwen4_add_residual(drv, u32(cdiv(d_model, 256)), 1, 1, 256, 1, 1, 0, stream, g.sdown,
 		g.d_y, out_ptr, d_model)!
+	if n_gpu > 0 {
+		kt.qwen4_add_residual(drv, u32(cdiv(d_model, 256)), 1, 1, 256, 1, 1, 0, stream, out_ptr,
+			g.y_gpu, out_ptr, d_model)!
+	}
 	t_g1 := if prof.prof_on { C.qw4_now_us() } else { u64(0) }
 	if prof.prof_on {
 		unsafe {
@@ -1636,7 +1764,7 @@ fn run_gguf_moe_cli(path string, toks []int, out_dir string, threads int) ! {
 	for step, _ in toks {
 		drv.memcpy_htod_async(moe.x_in, unsafe { voidptr(u64(h_xs) + u64(step * d_model) * 4) },
 			u64(d_model) * 4, stream)!
-		gguf_moe_step(&drv, &kt, &moe, &gate_inp, &gate_inp_shexp, &gate_sh, &up_sh,
+		gguf_moe_step(&drv, &kt, &moe, 0, &gate_inp, &gate_inp_shexp, &gate_sh, &up_sh,
 			&down_sh, gp, gt, up, ut, dp, dt, moe.x_in, moe.out, stream, dma, &moe_prof)!
 		drv.memcpy_dtoh_async(unsafe { voidptr(u64(h_outs) + u64(step * d_model) * 4) },
 			moe.out, u64(d_model) * 4, stream)!
@@ -1680,6 +1808,12 @@ pub mut:
 	moe_gpu u64
 	moe_cpu u64
 	head    u64
+	// Pinned-expert hit accounting (--gguf-profile), decode steps only.
+	track_on     bool
+	moe_hits     u64
+	moe_pinnable u64 // routed calls on full-IQ3_S (pinnable) layers
+	moe_total    u64 // routed calls on all 40 layers
+	ncpu_hist    [9]u64
 }
 
 struct GgufLayer {
@@ -1768,8 +1902,193 @@ fn gguf_layer_is_gdn(m &GgufModel, l int) bool {
 	return 'blk.${l}.attn_qkv_gate.weight' in m.by_name
 }
 
+struct GgufPin {
+mut:
+	layer  int
+	expert int
+	count  int
+}
+
+// Locate a router-frequency table when the user did not pass --gguf-pin-order:
+// a sibling of the model file first, then the repo's committed tools/data copy.
+fn gguf_pin_discover(model_path string) string {
+	mut cands := []string{}
+	if model_path != '' {
+		cands << os.join_path(os.dir(model_path), 'iq3_router_freq.txt')
+	}
+	cands << 'tools/data/iq3_router_freq.txt'
+	exe := os.executable()
+	if exe != '' {
+		cands << os.join_path(os.dir(os.dir(exe)), 'tools/data/iq3_router_freq.txt')
+	}
+	for c in cands {
+		if os.exists(c) {
+			return c
+		}
+	}
+	return ''
+}
+
+// Pin full-IQ3_S routed experts into spare VRAM so `gguf_moe_step` can run them
+// on the GPU alongside the shared expert, concurrently with the CPU misses.
+// `pin_mb < 0` auto-sizes from free VRAM minus a 384 MiB driver/desktop reserve;
+// `pin_mb == 0` disables pinning. When `order_path` is empty we auto-discover a
+// `layer expert [count]` frequency table (sibling of the model, or
+// `tools/data/iq3_router_freq.txt`), and fall back to the first K experts of
+// every full-IQ3_S layer only when an explicit `--gguf-pin-mb N>0` was given.
+fn gguf_moe_pin(mut g GgufMoe, m &GgufModel, layers []GgufLayer, drv &CudaDriver,
+	pin_mb int, order_path string) ! {
+	if pin_mb == 0 {
+		return
+	}
+	mut op := order_path
+	if op == '' {
+		op = gguf_pin_discover(m.path)
+	}
+	// Default auto with no frequency table: do not spend VRAM on a ~0%-hit-rate
+	// uniform fallback. An explicit --gguf-pin-mb N>0 still opts into uniform.
+	if op == '' && pin_mb < 0 {
+		println('  pin: no router-frequency table and no explicit --gguf-pin-mb; pinning off')
+		return
+	}
+	mut full := []int{}
+	for l, ly in layers {
+		if ly.gt == .iq3_s && ly.ut == .iq3_s && ly.dt == .iq3_s {
+			full << l
+		}
+	}
+	if full.len == 0 {
+		println('  pin: no full-IQ3_S layers; skipping')
+		return
+	}
+	mi := drv.mem_get_info()!
+	reserve := u64(384) * 1024 * 1024
+	mut budget := if pin_mb > 0 { u64(pin_mb) * 1024 * 1024 } else { u64(0) }
+	if pin_mb <= 0 || budget + reserve > mi.free {
+		budget = if mi.free > reserve { mi.free - reserve } else { u64(0) }
+	}
+	n_slots := int(budget / u64(gguf_pin_expert_bytes))
+	if n_slots <= 0 {
+		println('  pin: budget too small (free=${f64(mi.free) / 1048576.0:.0f} MiB); skipping')
+		return
+	}
+	mut pins := []GgufPin{}
+	if op != '' && os.exists(op) {
+		mut seen := map[string]bool{}
+		for line in os.read_lines(op)! {
+			t := line.trim_space()
+			if t == '' || t.starts_with('#') {
+				continue
+			}
+			parts := t.split_by_space()
+			if parts.len < 2 {
+				continue
+			}
+			l := parts[0].int()
+			e := parts[1].int()
+			c := if parts.len >= 3 { parts[2].int() } else { 1 }
+			if l < 0 || l >= layers.len || e < 0 || e >= n_experts {
+				continue
+			}
+			ly := layers[l]
+			if !(ly.gt == .iq3_s && ly.ut == .iq3_s && ly.dt == .iq3_s) {
+				continue
+			}
+			key := '${l}:${e}'
+			if key in seen {
+				continue
+			}
+			seen[key] = true
+			pins << GgufPin{
+				layer:  l
+				expert: e
+				count:  c
+			}
+		}
+		// Selection sort by descending frequency (avoid a std sort dependency).
+		for i in 0 .. pins.len {
+			mut bi := i
+			for j in i + 1 .. pins.len {
+				if pins[j].count > pins[bi].count {
+					bi = j
+				}
+			}
+			if bi != i {
+				tmp := pins[i]
+				pins[i] = pins[bi]
+				pins[bi] = tmp
+			}
+		}
+	}
+	if pins.len == 0 {
+		mut per := n_slots / full.len
+		if per > n_experts {
+			per = n_experts
+		}
+		rem := n_slots - per * full.len
+		for idx, l in full {
+			k := per + if idx < rem { 1 } else { 0 }
+			for e in 0 .. k {
+				pins << GgufPin{
+					layer:  l
+					expert: e
+				}
+			}
+		}
+	}
+	if pins.len > n_slots {
+		pins = pins[..n_slots]
+	}
+	if pins.len == 0 {
+		println('  pin: 0 experts selected; skipping')
+		return
+	}
+
+	g.pin_slab = drv.mem_alloc(u64(pins.len) * u64(gguf_pin_expert_bytes))!
+	g_stride := u64(d_ff) * u64(d_model / 256) * 110
+	u_stride := g_stride
+	d_stride := u64(d_model) * u64(d_ff / 256) * 110
+	for slot, ps in pins {
+		gp := m.routed_ptr('blk.${ps.layer}.ffn_gate_exps.weight')!
+		up := m.routed_ptr('blk.${ps.layer}.ffn_up_exps.weight')!
+		dp := m.routed_ptr('blk.${ps.layer}.ffn_down_exps.weight')!
+		dst := g.pin_slab + u64(slot) * u64(gguf_pin_expert_bytes)
+		drv.memcpy_htod(dst, unsafe { voidptr(u64(gp) + u64(ps.expert) * g_stride) },
+			g_stride)!
+		drv.memcpy_htod(dst + g_stride, unsafe { voidptr(u64(up) + u64(ps.expert) * u_stride) },
+			u_stride)!
+		drv.memcpy_htod(dst + g_stride + u_stride, unsafe {
+			voidptr(u64(dp) + u64(ps.expert) * d_stride)
+		}, d_stride)!
+		g.pin_slot[ps.layer * 256 + ps.expert] = i32(slot)
+	}
+	g.pin_count = pins.len
+	g.pin_per_layer = pins.len / full.len
+	println('  pin: experts=${pins.len} layers=${full.len} (~${g.pin_per_layer}/layer) slab=${f64(u64(pins.len) * u64(gguf_pin_expert_bytes)) / 1048576.0:.1f} MiB order=${op}')
+}
+
+fn gguf_extract_pin(rest []string) ([]string, int, string) {
+	mut out := []string{}
+	mut pm := -1 // default: auto-size from free VRAM (0 disables for A/B)
+	mut po := ''
+	mut i := 0
+	for i < rest.len {
+		if rest[i] == '--gguf-pin-mb' && i + 1 < rest.len {
+			pm = rest[i + 1].int()
+			i += 2
+		} else if rest[i] == '--gguf-pin-order' && i + 1 < rest.len {
+			po = rest[i + 1]
+			i += 2
+		} else {
+			out << rest[i]
+			i++
+		}
+	}
+	return out, pm, po
+}
+
 fn gguf_runtime_open(mut drv CudaDriver, kt KernelTable, path string, engram_path string,
-	threads int, ctx_cap int) !GgufRuntime {
+	threads int, ctx_cap int, pin_mb int, pin_order string) !GgufRuntime {
 	gf := gguf_open(path)!
 	mut m := gguf_model_open(path, &drv, &kt)!
 	ei := gf.find('token_embd.weight')
@@ -1858,7 +2177,7 @@ fn gguf_runtime_open(mut drv CudaDriver, kt KernelTable, path string, engram_pat
 	hc := gguf_scratch_alloc(&drv, vsize)!
 	gdn := gguf_gdn_alloc(&drv)!
 	qsa := gguf_qsa_alloc(&drv, 1)!
-	moe := gguf_moe_alloc(&drv, threads)!
+	mut moe := gguf_moe_alloc(&drv, threads)!
 	mut ple := gguf_ple_alloc(&drv, 1)!
 
 	ple.mult[0] = u64(ple_layer_multipliers[0])
@@ -1910,6 +2229,8 @@ fn gguf_runtime_open(mut drv CudaDriver, kt KernelTable, path string, engram_pat
 	h_logits := drv.host_alloc(u64(vsize) * 4, 0)!
 	stream := drv.stream_create()!
 	dma := drv.stream_create()!
+
+	gguf_moe_pin(mut moe, &m, layers, &drv, pin_mb, pin_order)!
 
 	mut rt := GgufRuntime{
 		m:          m
@@ -2086,7 +2407,7 @@ fn (mut rt GgufRuntime) forward_token(tok u32, temp f32) !u32 {
 			drv.stream_sync(stream)!
 			rt.prof.hc += C.qw4_now_us() - th3
 		}
-		gguf_moe_step(&drv, &kt, &rt.moe, &ly.ginp, &ly.gins, &ly.gsh, &ly.ush, &ly.dsh, ly.gp,
+		gguf_moe_step(&drv, &kt, &rt.moe, l, &ly.ginp, &ly.gins, &ly.gsh, &ly.ush, &ly.dsh, ly.gp,
 			ly.gt, ly.up, ly.ut, ly.dp, ly.dt, rt.hc.mixed, rt.moe.out, stream, dma, &rt.prof)!
 		th4 := C.qw4_now_us()
 		gguf_hc_post(&drv, &kt, &rt.hc, rt.hc.h, rt.moe.out, stream)!
@@ -2121,6 +2442,21 @@ fn (mut rt GgufRuntime) forward_token(tok u32, temp f32) !u32 {
 fn (mut rt GgufRuntime) profile_report(n int) {
 	nf := if n > 0 { f64(n) } else { 1.0 }
 	println('  hc=${f64(rt.prof.hc) / 1e3 / nf:.2f} gdn=${f64(rt.prof.gdn) / 1e3 / nf:.2f} qsa=${f64(rt.prof.qsa) / 1e3 / nf:.2f} ple=${f64(rt.prof.ple) / 1e3 / nf:.2f} moe_cpu=${f64(rt.prof.moe_cpu) / 1e3 / nf:.2f} moe_gpu=${f64(rt.prof.moe_gpu) / 1e3 / nf:.2f} head=${f64(rt.prof.head) / 1e3 / nf:.2f} ms/token')
+	if rt.prof.moe_total > 0 {
+		hitp := if rt.prof.moe_pinnable > 0 {
+			f64(rt.prof.moe_hits) / f64(rt.prof.moe_pinnable) * 100.0
+		} else {
+			f64(0)
+		}
+		cov := f64(rt.prof.moe_hits) / f64(rt.prof.moe_total) * 100.0
+		mut hist := ''
+		for b in 0 .. rt.prof.ncpu_hist.len {
+			if rt.prof.ncpu_hist[b] > 0 {
+				hist += ' ${b}:${rt.prof.ncpu_hist[b]}'
+			}
+		}
+		println('  pin hits=${rt.prof.moe_hits}/${rt.prof.moe_pinnable} pinnable_calls (${hitp:.1f}%) coverage=${cov:.1f}% of ${rt.prof.moe_total} n_pinned=${rt.moe.pin_count} n_cpu hist:${hist}')
+	}
 }
 
 fn gguf_vmswap_kb() int {
@@ -2149,19 +2485,21 @@ fn gguf_parse_ids(s string) []int {
 // ------------------------------------------------------------------ logits CLI
 
 pub fn cmd_gguf_logits(rest []string) {
-	if rest.len < 3 {
-		println('usage: --gguf-logits <model.gguf> <id,id,...> <out_dir> [engram| -] [ctx]')
+	pos, pin_mb, pin_order := gguf_extract_pin(rest)
+	if pos.len < 3 {
+		println('usage: --gguf-logits <model.gguf> <id,id,...> <out_dir> [engram| -] [ctx] [--gguf-pin-mb N]')
 		exit(2)
 	}
-	engram := if rest.len > 3 { rest[3] } else { '-' }
-	ctx := if rest.len > 4 { rest[4].int() } else { 64 }
-	run_gguf_logits(rest[0], gguf_parse_ids(rest[1]), rest[2], engram, ctx) or {
+	engram := if pos.len > 3 { pos[3] } else { '-' }
+	ctx := if pos.len > 4 { pos[4].int() } else { 64 }
+	run_gguf_logits(pos[0], gguf_parse_ids(pos[1]), pos[2], engram, ctx, pin_mb, pin_order) or {
 		eprintln('GGUF LOGITS FAIL: ${err}')
 		exit(1)
 	}
 }
 
-fn run_gguf_logits(path string, ids []int, out_dir string, engram string, ctx int) ! {
+fn run_gguf_logits(path string, ids []int, out_dir string, engram string, ctx int, pin_mb int,
+	pin_order string) ! {
 	if ids.len == 0 {
 		return error('gguf-logits: empty ids')
 	}
@@ -2170,7 +2508,7 @@ fn run_gguf_logits(path string, ids []int, out_dir string, engram string, ctx in
 	drv.load_module()!
 	mut kt := KernelTable{}
 	kt.resolve(&drv)!
-	mut rt := gguf_runtime_open(mut drv, kt, path, engram, 6, ctx)!
+	mut rt := gguf_runtime_open(mut drv, kt, path, engram, 6, ctx, pin_mb, pin_order)!
 	stream := rt.stream
 	vsize := rt.vsize
 	h := drv.host_alloc(u64(vsize) * 4, 0)!
@@ -2196,36 +2534,40 @@ fn run_gguf_logits(path string, ids []int, out_dir string, engram string, ctx in
 // ------------------------------------------------------------------ gen CLI
 
 pub fn cmd_gguf_gen(rest []string) {
-	if rest.len < 3 {
-		println('usage: --gguf-gen <model.gguf> <id,id,...> <n> [engram| -] [ctx]')
+	pos, pin_mb, pin_order := gguf_extract_pin(rest)
+	if pos.len < 3 {
+		println('usage: --gguf-gen <model.gguf> <id,id,...> <n> [engram| -] [ctx] [--gguf-pin-mb N | --gguf-pin-order file]')
 		exit(2)
 	}
-	engram := if rest.len > 3 { rest[3] } else { '-' }
-	ctx := if rest.len > 4 { rest[4].int() } else { 64 }
-	run_gguf_gen(rest[0], gguf_parse_ids(rest[1]), rest[2].int(), engram, ctx) or {
+	engram := if pos.len > 3 { pos[3] } else { '-' }
+	ctx := if pos.len > 4 { pos[4].int() } else { 64 }
+	run_gguf_gen(pos[0], gguf_parse_ids(pos[1]), pos[2].int(), engram, ctx, pin_mb, pin_order) or {
 		eprintln('GGUF GEN FAIL: ${err}')
 		exit(1)
 	}
 }
 
-fn run_gguf_gen(path string, ids []int, n int, engram string, ctx int) ! {
+fn run_gguf_gen(path string, ids []int, n int, engram string, ctx int, pin_mb int,
+	pin_order string) ! {
 	println('GGUF GEN')
 	mut drv := cuda_driver_open()!
 	drv.load_module()!
 	mut kt := KernelTable{}
 	kt.resolve(&drv)!
-	mut rt := gguf_runtime_open(mut drv, kt, path, engram, 6, ctx)!
+	mut rt := gguf_runtime_open(mut drv, kt, path, engram, 6, ctx, pin_mb, pin_order)!
 	mut last := u32(0)
 	for id in ids {
 		last = rt.forward_token(u32(id), f32(0))!
 	}
 	mut t0 := C.qw4_now_us()
 	mut emitted := 0
+	// `last` is already the first predicted token; emit before advancing so the
+	// first generated token is not dropped (same fix as --gguf-serve).
 	for _ in 0 .. n {
-		last = rt.forward_token(last, f32(0))!
 		println('TOK ${last}')
 		C.qw4_flush_stdout()
 		emitted++
+		last = rt.forward_token(last, f32(0))!
 	}
 	dt := f64(C.qw4_now_us() - t0) / 1e6
 	tps := f64(emitted) / if dt > 0 { dt } else { 1.0 }
@@ -2234,39 +2576,195 @@ fn run_gguf_gen(path string, ids []int, n int, engram string, ctx int) ! {
 }
 
 pub fn cmd_gguf_profile(rest []string) {
-	if rest.len < 3 {
-		println('usage: --gguf-profile <model.gguf> <id,id,...> <n> [engram| -] [ctx]')
+	pos, pin_mb, pin_order := gguf_extract_pin(rest)
+	if pos.len < 3 {
+		println('usage: --gguf-profile <model.gguf> <id,id,...> <n> [engram| -] [ctx] [--gguf-pin-mb N]')
 		exit(2)
 	}
-	engram := if rest.len > 3 { rest[3] } else { '-' }
-	ctx := if rest.len > 4 { rest[4].int() } else { 64 }
-	run_gguf_profile(rest[0], gguf_parse_ids(rest[1]), rest[2].int(), engram, ctx) or {
+	engram := if pos.len > 3 { pos[3] } else { '-' }
+	ctx := if pos.len > 4 { pos[4].int() } else { 64 }
+	run_gguf_profile(pos[0], gguf_parse_ids(pos[1]), pos[2].int(), engram, ctx, pin_mb,
+		pin_order) or {
 		eprintln('GGUF PROFILE FAIL: ${err}')
 		exit(1)
 	}
 }
 
-fn run_gguf_profile(path string, ids []int, n int, engram string, ctx int) ! {
+fn run_gguf_profile(path string, ids []int, n int, engram string, ctx int, pin_mb int,
+	pin_order string) ! {
 	println('GGUF PROFILE')
 	mut drv := cuda_driver_open()!
 	drv.load_module()!
 	mut kt := KernelTable{}
 	kt.resolve(&drv)!
-	mut rt := gguf_runtime_open(mut drv, kt, path, engram, 6, ctx)!
+	mut rt := gguf_runtime_open(mut drv, kt, path, engram, 6, ctx, pin_mb, pin_order)!
 	mut last := u32(0)
 	for id in ids {
 		last = rt.forward_token(u32(id), f32(0))!
 	}
 	rt.prof.prof_on = true
+	rt.prof.track_on = true
 	mut t0 := C.qw4_now_us()
 	for _ in 0 .. n {
-		last = rt.forward_token(last, f32(0))!
 		println('TOK ${last}')
+		last = rt.forward_token(last, f32(0))!
 	}
 	dt := f64(C.qw4_now_us() - t0) / 1e6
 	println('STAT tokens=${n} dt=${dt:.3f} tok_per_s=${f64(n) / if dt > 0 { dt } else { 1.0 }:.2f}')
 	rt.profile_report(n)
 	println('DONE pos=${rt.pos}')
+}
+
+// ------------------------------------------------------------------ trace CLI
+//
+// Run tokens through the real model with pinning disabled, count how often each
+// routed expert is selected on each full-IQ3_S layer, and write a
+// "layer expert count" table for `--gguf-pin-order` (highest first when sorted).
+
+pub fn cmd_gguf_trace_router(rest []string) {
+	if rest.len < 4 {
+		println('usage: --gguf-trace-router <model.gguf> <id,id,...> <n> <out> [engram| -] [ctx]')
+		exit(2)
+	}
+	engram := if rest.len > 4 { rest[4] } else { '-' }
+	ctx := if rest.len > 5 { rest[5].int() } else { 4096 }
+	ids := if rest[1].starts_with('@') {
+		txt := os.read_file(rest[1][1..]) or {
+			eprintln('trace: cannot read ${rest[1][1..]}: ${err}')
+			exit(1)
+		}
+		gguf_parse_ids(txt.trim_space())
+	} else {
+		gguf_parse_ids(rest[1])
+	}
+	run_gguf_trace_router(rest[0], ids, rest[2].int(), rest[3], engram, ctx) or {
+		eprintln('GGUF TRACE FAIL: ${err}')
+		exit(1)
+	}
+}
+
+fn run_gguf_trace_router(path string, ids []int, n int, out string, engram string, ctx int) ! {
+	println('GGUF TRACE ROUTER')
+	mut drv := cuda_driver_open()!
+	drv.load_module()!
+	mut kt := KernelTable{}
+	kt.resolve(&drv)!
+	mut rt := gguf_runtime_open(mut drv, kt, path, engram, 6, ctx, 0, '')!
+	rt.moe.trace_on = true
+	mut last := u32(0)
+	for id in ids {
+		last = rt.forward_token(u32(id), f32(0))!
+	}
+	for _ in 0 .. n {
+		last = rt.forward_token(last, f32(0))!
+	}
+	mut txt := ''
+	mut entries := 0
+	mut total := i64(0)
+	for l, ly in rt.layers {
+		if ly.gt == .iq3_s && ly.ut == .iq3_s && ly.dt == .iq3_s {
+			for e in 0 .. n_experts {
+				c := unsafe { (&i64(u64(rt.moe.h_trace)))[l * 256 + e] }
+				if c > 0 {
+					txt += '${l} ${e} ${c}\n'
+					entries++
+					total += c
+				}
+			}
+		}
+	}
+	os.write_file(out, txt)!
+	println('TRACE entries=${entries} selections=${total} tokens=${ids.len + n} out=${out}')
+}
+
+// ------------------------------------------------------------------ NLL eval
+//
+// Teacher-forced negative log-likelihood. Callers pass the *full* token stream
+// (raw text, no chat template), so position i predicts token i from tokens < i.
+// This is shared by the `.q4e` and GGUF engines.
+
+// Returns (nll, top1) for `tgt` given a host f32 logits vector of length `n`.
+fn nll_of_logits(lg &f32, n int, tgt int) (f64, int) {
+	mut mx := f32(-3.4028235e38)
+	mut top := 0
+	mut bo := f32(-3.4028235e38)
+	for j in 0 .. n {
+		v := unsafe { lg[j] }
+		if v > mx {
+			mx = v
+		}
+		if v > bo {
+			bo = v
+			top = j
+		}
+	}
+	mut se := f64(0)
+	for j in 0 .. n {
+		se += math.exp(f64(unsafe { lg[j] } - mx))
+	}
+	lse := f64(mx) + math.log(se)
+	lp := f64(unsafe { lg[tgt] }) - lse
+	return -lp, top
+}
+
+fn nll_ids_arg(s string) ![]int {
+	if s.starts_with('@') {
+		txt := os.read_file(s[1..])!
+		return gguf_parse_ids(txt.trim_space())
+	}
+	return gguf_parse_ids(s)
+}
+
+pub fn cmd_gguf_eval_nll(rest []string) {
+	pos, pin_mb, pin_order := gguf_extract_pin(rest)
+	if pos.len < 2 {
+		println('usage: --gguf-eval-nll <model.gguf> <id,id,...|@file> [engram| -] [ctx]')
+		exit(2)
+	}
+	ids := nll_ids_arg(pos[1]) or {
+		eprintln('ids: ${err}')
+		exit(1)
+	}
+	engram := if pos.len > 2 { pos[2] } else { '-' }
+	ctx := if pos.len > 3 { pos[3].int() } else { 4096 }
+	run_gguf_eval_nll(pos[0], ids, engram, ctx, pin_mb, pin_order) or {
+		eprintln('GGUF EVAL-NLL FAIL: ${err}')
+		exit(1)
+	}
+}
+
+fn run_gguf_eval_nll(path string, ids []int, engram string, ctx int, pin_mb int,
+	pin_order string) ! {
+	println('GGUF EVAL-NLL')
+	if ids.len < 2 {
+		return error('need >= 2 tokens')
+	}
+	mut drv := cuda_driver_open()!
+	drv.load_module()!
+	mut kt := KernelTable{}
+	kt.resolve(&drv)!
+	mut rt := gguf_runtime_open(mut drv, kt, path, engram, 6, ctx, pin_mb, pin_order)!
+	lg := unsafe { &f32(rt.h_logits) }
+	vs := rt.vsize
+	_ = rt.forward_token(u32(ids[0]), f32(1.0))!
+	mut nsum := f64(0)
+	mut agree := 0
+	for i in 1 .. ids.len {
+		tgt := ids[i]
+		nll, top := nll_of_logits(lg, vs, tgt)
+		println('NLL ${i} ${tgt} ${top} ${nll:.6f}')
+		nsum += nll
+		if top == tgt {
+			agree++
+		}
+		if i < ids.len - 1 {
+			_ = rt.forward_token(u32(tgt), f32(1.0))!
+		}
+	}
+	cnt := ids.len - 1
+	mean := nsum / f64(cnt)
+	println('NLLSUM n=${cnt} mean=${mean:.6f} ppl=${math.exp(mean):.6f} top1=${agree} top1_pct=${f64(agree) / f64(cnt) * 100:.2f}')
+	rt.m.free_host()
 }
 
 // ------------------------------------------------------------------ bench CLI
@@ -2384,10 +2882,11 @@ fn run_gguf_bench(path string, iters int) ! {
 // ------------------------------------------------------------------ serve CLI
 
 pub fn cmd_gguf_serve(rest []string) {
-	model := if rest.len > 0 && rest[0] != '' { rest[0] } else { 'qwen4.gguf' }
-	engram := if rest.len > 1 { rest[1] } else { '-' }
-	threads := if rest.len > 2 { rest[2].int() } else { 6 }
-	ctx := if rest.len > 3 { rest[3].int() } else { 4096 }
+	pos, pin_mb, pin_order := gguf_extract_pin(rest)
+	model := if pos.len > 0 && pos[0] != '' { pos[0] } else { 'qwen4.gguf' }
+	engram := if pos.len > 1 { pos[1] } else { '-' }
+	threads := if pos.len > 2 { pos[2].int() } else { 6 }
+	ctx := if pos.len > 3 { pos[3].int() } else { 4096 }
 	mut drv := cuda_driver_open() or {
 		println('CUDA init failed: ${err}')
 		exit(1)
@@ -2401,11 +2900,11 @@ pub fn cmd_gguf_serve(rest []string) {
 		println('kernel resolve failed: ${err}')
 		exit(1)
 	}
-	mut rt := gguf_runtime_open(mut drv, kt, model, engram, threads, ctx) or {
+	mut rt := gguf_runtime_open(mut drv, kt, model, engram, threads, ctx, pin_mb, pin_order) or {
 		println('runtime init failed: ${err}')
 		exit(1)
 	}
-	println('READY engram=${rt.ple.has_engram} layers=${rt.layers.len} gdn=${rt.n_gdn} qsa=${rt.n_qsa}')
+	println('READY engram=${rt.ple.has_engram} layers=${rt.layers.len} gdn=${rt.n_gdn} qsa=${rt.n_qsa} pin=${rt.moe.pin_count}')
 	C.qw4_flush_stdout()
 	for {
 		line := os.get_line()
@@ -2460,11 +2959,9 @@ pub fn cmd_gguf_serve(rest []string) {
 				}
 				mut emitted := 0
 				mut stopped := false
+				// `last` is the first predicted token; emit before advancing so the
+				// first generated token is not dropped (matches the .q4e --serve fix).
 				for _ in 0 .. n {
-					last = rt.forward_token(last, temp) or {
-						println('ERR gen: ${err}')
-						break
-					}
 					if stop && (last == gen_eos_token || last == gen_im_end_token) {
 						println('DONE emitted=${emitted} pos=${rt.pos} stop=${last} wall_s=0')
 						stopped = true
@@ -2473,6 +2970,10 @@ pub fn cmd_gguf_serve(rest []string) {
 					println('TOK ${last}')
 					C.qw4_flush_stdout()
 					emitted++
+					last = rt.forward_token(last, temp) or {
+						println('ERR gen: ${err}')
+						break
+					}
 				}
 				if !stopped {
 					println('DONE emitted=${emitted} pos=${rt.pos} stop=0 wall_s=0')

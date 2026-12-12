@@ -52,14 +52,13 @@ export const DEFAULT_THINK_CLOSE = "</think>";
 export const DEFAULT_THINK_OPEN = ["<think>"];
 
 /**
- * Qwen's non-thinking generation prompt closes an empty reasoning block:
- *
- *   <|im_start|>assistant\n<think>\n\n</think>\n\n
- *
- * Emitting it keeps the model from opening a fresh reasoning trace when
- * `enable_thinking=false`.
+ * Qwen's chat template always emits a think block. With reasoning off the
+ * generation prompt ends `<|im_start|>assistant\n<think></think>`, which is the
+ * same shape as a historical assistant turn rendered with empty reasoning
+ * (`<think>{reasoning}</think>`). Keeping them identical is what lets the
+ * prefix cache reuse a generated turn on the next request.
  */
-export const NON_THINKING_PREFILL = "<think>\n\n</think>\n\n";
+export const NON_THINKING_PREFILL = "<think></think>";
 
 /**
  * MCP tool names routinely contain `:`, `/` and `.` (e.g. `filesystem:read`).
@@ -95,6 +94,8 @@ export interface ChatMessage {
   name?: string;
   tool_call_id?: string;
   tool_calls?: ToolCall[];
+  reasoning_content?: unknown;
+  reasoning?: unknown;
 }
 
 export interface ToolDefinition {
@@ -121,6 +122,8 @@ export interface NormalizedMessage {
   name?: string;
   tool_call_id?: string;
   tool_calls?: NormalizedToolCall[];
+  /** Preserved reasoning so historical assistant turns round-trip for the KV cache. */
+  reasoning?: string;
 }
 
 export interface NormalizedToolCall {
@@ -299,6 +302,10 @@ function normalizeMessages(
     }
 
     const msg: NormalizedMessage = { role, content };
+    if (role === "assistant") {
+      const reasoning = m["reasoning_content"] ?? m["reasoning"];
+      if (typeof reasoning === "string" && reasoning !== "") msg.reasoning = reasoning;
+    }
     if (typeof m["name"] === "string" && m["name"] !== "") msg.name = m["name"];
     if (role === "tool") {
       if (typeof m["tool_call_id"] !== "string" || m["tool_call_id"] === "") {
@@ -541,11 +548,13 @@ export function renderQwen4PromptParts(
     prompt += systemPrefix;
   }
 
+  const thinkBlock = (reasoning: string | undefined): string => `<think>${reasoning ?? ""}</think>`;
+
   for (let i = 0; i < rest.length; i++) {
     const msg = rest[i]!;
     const next = rest[i + 1];
     if (msg.role === "assistant" && msg.tool_calls !== undefined && msg.tool_calls.length > 0) {
-      prompt += `<|im_start|>assistant`;
+      prompt += `<|im_start|>assistant\n${thinkBlock(msg.reasoning)}`;
       const trimmed = msg.content.trim();
       if (trimmed.length > 0) prompt += `\n${trimmed}\n`;
       for (const tc of msg.tool_calls) {
@@ -565,12 +574,16 @@ export function renderQwen4PromptParts(
       continue;
     }
     const role = msg.role === "developer" ? "system" : msg.role;
-    prompt += `<|im_start|>${role}\n${msg.content}<|im_end|>\n`;
+    if (role === "assistant") {
+      prompt += `<|im_start|>assistant\n${thinkBlock(msg.reasoning)}${msg.content}<|im_end|>\n`;
+    } else {
+      prompt += `<|im_start|>${role}\n${msg.content}<|im_end|>\n`;
+    }
   }
 
   if (opts.addGenerationPrompt !== false) {
     prompt += `<|im_start|>assistant\n`;
-    if (opts.thinking === false) prompt += NON_THINKING_PREFILL;
+    prompt += opts.thinking === false ? NON_THINKING_PREFILL : "<think>";
   }
   return { prompt, systemPrefix };
 }
@@ -606,15 +619,9 @@ function normalizeMaxTokens(value: unknown, maxCtx: number): number {
       param: "max_tokens",
     });
   }
-  if (value > maxCtx) {
-    throw new HttpError(
-      400,
-      "invalid_max_tokens",
-      `max_tokens ${value} exceeds the model context ${maxCtx}`,
-      { param: "max_tokens" },
-    );
-  }
-  return value;
+  // Clients commonly send a generation budget equal to (or above) the whole
+  // context. Clamp it here; the remaining-room check below tightens it again.
+  return Math.min(value, maxCtx);
 }
 
 export function normalizeStop(value: unknown): string[] {
@@ -726,6 +733,9 @@ export function prepareChatRequest(
   const topP = normalizeNumber(req["top_p"], "top_p", DEFAULT_TOP_P, 0.01, 1);
   const topK = Math.round(normalizeNumber(req["top_k"], "top_k", DEFAULT_TOP_K, 1, 200));
   const maxTokens = normalizeMaxTokens(req["max_tokens"], maxCtx);
+  if (typeof req["max_tokens"] === "number" && req["max_tokens"] > maxCtx) {
+    warn(`max_tokens ${req["max_tokens"]} exceeds context ${maxCtx}; clamped`);
+  }
   const preserveThinking = req["preserve_thinking"] !== false;
   if (!preserveThinking) {
     warn("preserve_thinking=false invalidates the KV prefix cache on every new user message");
@@ -743,12 +753,21 @@ export function prepareChatRequest(
   const stop = normalizeStop(req["stop"]);
   const promptTokensEstimate = estimateTokens(prompt);
 
-  if (promptTokensEstimate + maxTokens > maxCtx) {
+  // A prompt that cannot fit is a hard error; a merely optimistic max_tokens is
+  // clamped so clients that always ask for a large budget (e.g. agent tools)
+  // still work instead of failing every turn with 413.
+  if (promptTokensEstimate >= maxCtx) {
     throw new HttpError(
       413,
       "context_length_exceeded",
-      `prompt (~${promptTokensEstimate} tokens) + max_tokens (${maxTokens}) exceeds context ${maxCtx}`,
+      `prompt (~${promptTokensEstimate} tokens) leaves no room in engine context ${maxCtx}; ` +
+        "restart the engine with the GPU free (startup log shows 'arena: ctx=') to get 16k/32k",
     );
+  }
+  let effectiveMaxTokens = maxTokens;
+  if (promptTokensEstimate + maxTokens > maxCtx) {
+    effectiveMaxTokens = Math.max(1, maxCtx - promptTokensEstimate);
+    warn(`max_tokens clamped to ${effectiveMaxTokens} to fit context ${maxCtx}`);
   }
 
   const toolSchemas: Record<string, JSONSchema> = {};
@@ -762,7 +781,7 @@ export function prepareChatRequest(
     temperature,
     top_p: topP,
     top_k: topK,
-    max_tokens: maxTokens,
+    max_tokens: effectiveMaxTokens,
     preserve_thinking: preserveThinking,
     thinking,
     toolSchemas,
