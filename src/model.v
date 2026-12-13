@@ -288,9 +288,9 @@ pub mut:
 	d_pin_pool u64
 	// pin_slot[l][e] = pinned slot index, or -1 when the expert stays in host RAM.
 	pin_slot  [n_layers][n_experts]i32
-	// ---- C2 dynamic async cache (opt-in via QWEN4_PIN_DYNAMIC=1) ----
+	// ---- C2 dynamic async cache (default on; QWEN4_PIN_DYNAMIC=0 opts out) ----
 	dyn_on      bool
-	dyn_stg     voidptr // pinned staging, 2 rings x dyn_k x expert_stride
+	dyn_stg     voidptr // pinned staging, 2 rings x dyn_batch x expert_stride
 	dyn_stg2    voidptr // second ring (alternates per token, avoids copy/h2d races)
 	dyn_par     int    // current staging ring
 	dyn_dsw     voidptr // dedicated swap stream (keeps packet DtoH off this traffic)
@@ -311,7 +311,8 @@ pub mut:
 	dyn_pe      [dyn_k]i32
 	dyn_ps      [dyn_k]i32
 	dyn_pn      int
-	dyn_kcap    int // swaps/token cap (QWEN4_DYN_K, default dyn_k)
+	dyn_kcap    int // swaps/token cap (QWEN4_DYN_K, default 2)
+	dyn_batch   int // staging ring depth = max(1, dyn_kcap)
 	dyn_prop_l  [n_layers]i32 // per-token proposal (-1 = none)
 	dyn_prop_e  [n_layers]i32
 	dyn_prop_s  [n_layers]i32
@@ -395,7 +396,8 @@ const pin_headroom_bytes = u64(384) * 1024 * 1024
 const pin_tail_bytes = u64(65536)
 const pin_default_max = 1440
 
-// C2 dynamic cache (QWEN4_PIN_DYNAMIC=1): K swaps/token, W-token window, 2-hit
+// C2 dynamic cache (default on; QWEN4_PIN_DYNAMIC=0 opts out): K swaps/token,
+// W-token window, 2-hit
 // promotion, 160-expert warm burst after a long cold prefill.
 const dyn_k = 8
 const dyn_w = 32
@@ -496,9 +498,9 @@ fn pin_assign(hist []u64) []int {
 // experts are not Q3_K, the env disables it, or spare VRAM is insufficient.
 // ------------------------------------------------- C2 dynamic expert cache
 //
-// Opt-in (QWEN4_PIN_DYNAMIC=1). Deterministic sliding-window promotion: an
+// Default on (QWEN4_PIN_DYNAMIC=0 opts out). Deterministic sliding-window promotion: an
 // expert becomes a candidate after >= 2 hits inside the last dyn_w tokens; at
-// the end of each token at most dyn_k proposals (one per layer) are staged into
+// the end of each token at most dyn_kcap proposals (one per layer) are staged into
 // pinned host memory and copied asynchronously into the victim VRAM slots on
 // dma_stream. The swap schedule depends only on routing ids and the token index
 // — never on wall-clock event status — so two runs are bit-identical.
@@ -529,8 +531,14 @@ fn (mut m Model) dyn_init_cache() ! {
 			}
 		}
 	}
-	m.dyn_stg = m.drv.host_alloc(u64(2 * dyn_k) * u64(m.arena.expert_stride), 0)!
-	m.dyn_stg2 = unsafe { voidptr(u64(m.dyn_stg) + u64(dyn_k) * u64(m.arena.expert_stride)) }
+	// Staging is sized by the effective swaps/token cap (default 2), not the
+	// compile-time maximum: 2 rings x K -> 5.2 MiB at K=2 instead of 20.6 MiB.
+	// A cap of 0 still needs one slot per ring for RESET / restore batches.
+	m.dyn_batch = if m.dyn_kcap > 0 { m.dyn_kcap } else { 1 }
+	m.dyn_stg = m.drv.host_alloc(u64(2 * m.dyn_batch) * u64(m.arena.expert_stride), 0)!
+	m.dyn_stg2 = unsafe {
+		voidptr(u64(m.dyn_stg) + u64(m.dyn_batch) * u64(m.arena.expert_stride))
+	}
 	m.dyn_par = 0
 	m.dyn_dsw = m.drv.stream_create()!
 	m.dyn_ev_moe = m.drv.event_create()!
@@ -541,6 +549,7 @@ fn (mut m Model) dyn_init_cache() ! {
 	// are always valid and return immediately on the first two tokens.
 	m.drv.event_record(m.dyn_ev_ring[0], m.dyn_dsw)!
 	m.drv.event_record(m.dyn_ev_ring[1], m.dyn_dsw)!
+	m.dyn_on = true
 }
 
 // Commit the previous token's swaps (stream-ordered, no polling).
@@ -836,7 +845,7 @@ fn (mut m Model) dyn_apply_warm() ! {
 		es << e
 		ss << vslot
 		promoted++
-		if ls.len == dyn_k {
+		if ls.len == m.dyn_batch {
 			m.dyn_upload_batch(mut ls, mut es, mut ss)!
 		}
 	}
@@ -875,7 +884,7 @@ fn (mut m Model) dyn_reset() ! {
 			ls << l
 			es << ini
 			ss << s
-			if ls.len == dyn_k {
+			if ls.len == m.dyn_batch {
 				m.dyn_upload_batch(mut ls, mut es, mut ss)!
 			}
 		}
@@ -941,7 +950,7 @@ fn (mut m Model) dyn_restore_from(snap &PrefixSnapshot) ! {
 			ls << l
 			es << want
 			ss << s
-			if ls.len == dyn_k {
+			if ls.len == m.dyn_batch {
 				m.dyn_upload_batch(mut ls, mut es, mut ss)!
 			}
 		}
@@ -970,7 +979,10 @@ fn (mut m Model) dyn_restore_from(snap &PrefixSnapshot) ! {
 
 pub fn (mut m Model) setup_pinning(core string) ! {
 	a := m.arena
-	m.dyn_on = os.getenv('QWEN4_PIN_DYNAMIC') == '1'
+	// C2 dynamic cache is the default; QWEN4_PIN_DYNAMIC=0 opts out. It is only
+	// armed by dyn_init_cache() once the pin slab exists, so disabling pinning
+	// (QWEN4_PIN_EXPERTS=0 / no free VRAM) leaves every dyn_* hook inert.
+	dyn_req := os.getenv('QWEN4_PIN_DYNAMIC') != '0'
 	for l in 0 .. n_layers {
 		for e in 0 .. n_experts {
 			m.pin_slot[l][e] = -1
@@ -1067,10 +1079,10 @@ pub fn (mut m Model) setup_pinning(core string) ! {
 		m.pin_slot[l][e] = i32(s)
 	}
 	m.n_pinned = n_pin
-	if m.dyn_on {
+	if dyn_req {
 		// QWEN4_DYN_K caps swaps/token (0 disables swapping but keeps the
-		// machinery warm for A/B; default is dyn_k=8).
-		mut kc := dyn_k
+		// machinery warm for A/B; default 2 balances CPU/GPU on a quiet host).
+		mut kc := 2
 		kv := os.getenv('QWEN4_DYN_K')
 		if kv != '' {
 			n := kv.int()
