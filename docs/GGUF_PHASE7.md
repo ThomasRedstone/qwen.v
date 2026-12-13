@@ -293,3 +293,61 @@ bit-identical real greedy tokens (`2640, 421, 279, 1324`), `test_avx2_moe.py`,
 `.q4e make determinism`; A/B with `--bench-iq` per type **and** real
 `--gguf-profile` `moe_cpu` only at `loadavg < 1`, interleaving old/new binaries
 (the same technique used for 7b).
+
+## 8. Final scorecard — GGUF `IQ3_XXS` vs `qwen4_core.q4e` (quiet window)
+
+Method: one binary (committed HEAD `735565d`, i.e. Phase 7a+7b), models taken from
+`$QWEN4_HOME` (`/home/john/qwen4`) only — never the sparse `build/full` fixture.
+Shared workload: a 512-token **held-out 1:1:1 prose/code/math** prompt
+(`build/eval/p512_mixed.ids`, 171/171/170 from `holdprose`/`holdcode`/`holdmath`,
+disjoint from both router traces), greedy, `ctx=4096`, default auto-pinning
+(`build/route_cal.json` for `.q4e`, `tools/data/iq3_router_freq.txt` for GGUF).
+Runs strictly sequential; one warm-up per engine discarded (post-suspend cold page
+cache); then **median of 3 alternating rounds**, each gated on `loadavg 1m < 1.0`
+and `MemAvailable ≥ 18 GiB`.
+
+Load at measurement: **1m 0.84–0.97 before each round, 5m 1.51–1.92** (the 5m
+average carries our own previous runs). After each run 1m rises to 4.0–4.7 — that
+is the engine's own six threads, identical for both. Profiled split run at
+1m 0.69. UDS warm-restore runs at 1m ≈ 5.8 (two engine loads per run).
+
+| metric | GGUF `IQ3_XXS` | `qwen4_core.q4e` (Q3_K) |
+|---|---|---|
+| **Decode tok/s @4k** (64 tok, unprofiled, median of 3) | **11.73** (85.2 ms/tok) | **20.05** (49.9 ms/tok) |
+| Decode tok/s @32k ctx | 11.52 (8 tok) | n/a — `--gen` has no ctx flag; arena plan fixes 16384 |
+| GPU side ms/tok | 37.5 total: hc 7.35 · gdn 14.66 · qsa 4.53 · moe_gpu 2.80 · head 7.30 · ple 0.55 · sync 0.28 | `gpu_ms` 3.3 + gdn 3.71 · qsa 2.52 · shared 1.88 · router 1.24 · head 3.01 · hc_post 0.49 · ple 0.20 |
+| CPU MoE ms/tok | `moe_cpu` **36.67** (profiled, 1m 0.69) | `cpu_moe` **25.1** (unprofiled `--gen`) |
+| Pin hit / coverage (8-tok probe) | 313/1088 pinnable = **28.8 %**; coverage **12.2 %** of 2560; n_pinned **1281** | 295/2560 = **11.5 %**; n_pinned **1440** |
+| **Cold 512-tok TTFT** | **41.77 s** (12.26 tok/s prefill) | **13.82 s** (37.0 tok/s prefill) |
+| **Warm restore TTFT** (256 shared + 32 divergent) | **6.13 s** vs 37.49 s cold (6.1×), `restored=true hit=256 diverge_at=256` | **2.44 s** vs 8.87 s cold (3.6×), same flags |
+| Warm-vs-cold text | **identical** | **identical** |
+| Peak VRAM | **3,646 MiB** (same at 32k ctx — pin slab auto-shrinks) | **3,640 MiB** |
+| `VmHWM` peak / `RssAnon` / `RssFile` | **10.26 GB** / 44 MB / 9.96 GB (weights mmap'd) | **13.94 GB** / 13.82 GB / 104 MB |
+| `VmSwap` | **0 kB** (all runs) | **0 kB** in the 4096 run and rounds 2–3; round 1 transiently reached 4.1 GiB while the previous GGUF page cache was still resident, then returned to 0 |
+| PPL (earlier teacher-forced A/B) | **2.276** | 2.519 |
+
+### Reading
+
+- **`.q4e` is 1.7× faster at decode and 3.0× faster at cold prefill** (batched
+  prefill + SoA Q4_0/Q3_K GPU core reads less per token than the untouched GGUF
+  AoS formats). GGUF's GPU-side stages alone (37.5 ms) exceed `.q4e`'s entire
+  per-token budget.
+- **GGUF wins on memory**: 10.3 GB peak RSS vs 13.9 GB, and only 44 MB of that is
+  anonymous — the weights are reclaimable mmap page cache, so the engine leaves
+  the rest of the box usable. That is the whole point of the GGUF path.
+- **Quality is the GGUF win**: PPL 2.276 vs 2.519 (−9.65 %), at 4 GB VRAM for both.
+- **Prefix restore is engine-agnostic**: both show the same ~1.1 s restore step
+  (shared `PrefixCache` code, snapshot copy + state reload) and both cut TTFT
+  3.6–6.1×, with byte-identical text vs a cold run of the same divergent branch.
+- **Both fit the 4 GB card** (3,646 / 3,640 MiB) with 0 swap in steady state.
+
+Caveats: numbers are for a 6-core i7-8750H with the engine's own load in the 5m
+average; `.q4e` round 1 is an outlier (its `VmSwap` briefly hit 4.1 GiB while the
+previous GGUF page cache was still resident) and measured 18.09 tok/s against
+20.05/20.12 in rounds 2–3 — the reported 20.05 is the median of all three steady
+windows. `.q4e` has no `--gen` ctx switch, so its 32k column is n/a by construction
+rather than by omission.
+
+Throwaway harness (gitignored): `build/eval/bench_run.py`, `build/eval/bench_final.py`,
+`build/eval/uds_bench.py`, raw data in `build/eval/final_rounds.json`,
+`build/eval/uds_{gguf,q4e}.json`.
