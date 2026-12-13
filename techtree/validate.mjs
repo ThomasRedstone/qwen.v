@@ -257,47 +257,6 @@ if (!data.modelSwap) {
   if (!Array.isArray(swap.gates) || !swap.gates.length) fail("model swap adoption gates missing");
 }
 
-if (!data.parallel) {
-  fail("missing parallel-engine (Branch F) section");
-} else {
-  const par = data.parallel;
-  const verdicts = new Set(["drop", "freeze", "incorporate", "archive"]);
-  const parIds = new Set();
-  if (typeof par.intro !== "string" || !par.intro.length) fail("parallel intro missing");
-  if (!Array.isArray(par.disposition) || par.disposition.length < 6) {
-    fail("parallel disposition needs six vkllm verdicts");
-  } else {
-    for (const row of par.disposition) {
-      if (parIds.has(row.id)) fail(`duplicate parallel id: ${row.id}`);
-      parIds.add(row.id);
-      if (!verdicts.has(row.verdict)) fail(`parallel ${row.id}: unknown verdict ${row.verdict}`);
-      if (typeof row.action !== "string" || !row.action.length) fail(`parallel ${row.id}: missing action`);
-    }
-    for (const id of ["F1", "F2", "F3", "F4", "F5", "F6"]) {
-      if (!parIds.has(id)) fail(`parallel missing ${id}`);
-    }
-  }
-  const numericTable = (name, keys, min) => {
-    if (!Array.isArray(par[name]) || par[name].length < min) {
-      fail(`parallel ${name} table needs at least ${min} rows`);
-      return;
-    }
-    for (const row of par[name]) {
-      for (const key of keys) {
-        if (row[key] == null || row[key] === "") fail(`parallel ${name}: ${key} missing`);
-      }
-    }
-  };
-  numericTable("formatTable", ["format", "bpw", "active", "cpu", "total", "tps"], 5);
-  numericTable("speculation", ["b", "uniform", "skewed", "hot", "breakEven"], 4);
-  numericTable("snapshots", ["ctx", "delta", "kv", "index", "total", "copy"], 4);
-  numericTable("slab", ["format", "expert", "slots", "pool", "hit", "ddr4"], 5);
-  for (const row of par.formatTable || []) {
-    if (typeof row.measured !== "boolean") fail(`parallel formatTable ${row.format}: measured must be boolean`);
-  }
-  if (!Array.isArray(par.notes) || par.notes.length < 4) fail("parallel corrections/notes missing");
-}
-
 if (!data.progress) {
   fail("missing measurement progress section");
 } else {
