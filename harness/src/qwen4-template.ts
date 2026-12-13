@@ -276,15 +276,78 @@ function normalizeToolCalls(value: unknown, where: string): NormalizedToolCall[]
   return out;
 }
 
+function escapedControlToken(token: string): string {
+  return token === "" ? "" : `${token[0]}\u200c${token.slice(1)}`;
+}
+
 function escapeControlTokensIn(text: string, tokens: readonly string[] = CONTROL_TOKENS): string {
   // A zero-width non-joiner after the first character keeps the text readable
   // but prevents the tokenizer's added-token matcher from emitting the real id.
   let out = text;
   for (const token of tokens) {
     if (token === "") continue;
-    out = out.split(token).join(`${token[0]}\u200c${token.slice(1)}`);
+    out = out.split(token).join(escapedControlToken(token));
   }
   return out;
+}
+
+/** Reverses {@link escapeControlTokensIn}; tokens must be longest-first. */
+export function unescapeControlTokensIn(text: string, tokens: readonly string[]): string {
+  let out = text;
+  for (const token of tokens) {
+    if (token === "") continue;
+    out = out.split(escapedControlToken(token)).join(token);
+  }
+  return out;
+}
+
+/**
+ * Streaming inverse of the prompt escape. Only a suffix that could still grow
+ * into a known escaped marker is held back, so SSE deltas stay immediate and a
+ * marker split across engine frames is restored as one unit. Apply after the
+ * parser has classified the text, so a quoted `<tool_call>` cannot become one.
+ */
+export class ControlTokenUnescaper {
+  private pending = "";
+  private readonly markers: string[];
+
+  constructor(private readonly tokens: readonly string[]) {
+    this.markers = tokens.map(escapedControlToken).filter((marker) => marker !== "");
+  }
+
+  push(text: string): string {
+    this.pending += text;
+    const hold = this.ambiguousSuffix();
+    if (hold === 0) {
+      const out = unescapeControlTokensIn(this.pending, this.tokens);
+      this.pending = "";
+      return out;
+    }
+    const cut = this.pending.length - hold;
+    const out = unescapeControlTokensIn(this.pending.slice(0, cut), this.tokens);
+    this.pending = this.pending.slice(cut);
+    return out;
+  }
+
+  flush(): string {
+    const out = unescapeControlTokensIn(this.pending, this.tokens);
+    this.pending = "";
+    return out;
+  }
+
+  private ambiguousSuffix(): number {
+    let hold = 0;
+    for (const marker of this.markers) {
+      const limit = Math.min(marker.length - 1, this.pending.length);
+      for (let length = limit; length > hold; length--) {
+        if (this.pending.endsWith(marker.slice(0, length))) {
+          hold = length;
+          break;
+        }
+      }
+    }
+    return hold;
+  }
 }
 
 /**
@@ -293,7 +356,7 @@ function escapeControlTokensIn(text: string, tokens: readonly string[] = CONTROL
  * half from `tokenizer.json` means new specials (vision/audio/FIM/...) are
  * guarded without editing a hardcoded list.
  */
-function mergeControlTokens(extra: readonly string[] | undefined): string[] {
+export function mergeControlTokens(extra: readonly string[] | undefined): string[] {
   const all = new Set<string>(CONTROL_TOKENS);
   for (const token of extra ?? []) {
     if (token !== "") all.add(token);

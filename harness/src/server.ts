@@ -35,7 +35,13 @@ import {
   type ErrorFrame,
 } from "./protocol";
 import { Qwen4StreamParser, type ParserEvent, type ParsedToolCall } from "./qwen4-parser";
-import { prepareChatRequest, type PreparedRequest } from "./qwen4-template";
+import {
+  ControlTokenUnescaper,
+  mergeControlTokens,
+  prepareChatRequest,
+  unescapeControlTokensIn,
+  type PreparedRequest,
+} from "./qwen4-template";
 import { TelemetryHub, type TelemetryView } from "./telemetry";
 import { Qwen4Tokenizer, type TextTokenizer } from "./tokenizer";
 
@@ -195,6 +201,9 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
   } else {
     tokenizer = null;
   }
+  // The prompt escapes reserved strings with a ZWNJ; the response path reverses
+  // those escapes after parsing. Both sides use the same merged token set.
+  const controlTokens = mergeControlTokens(tokenizer?.addedTokens);
   const hub = new TelemetryHub();
   const debugMaxBytes = Number(process.env["QWEN4_DEBUG_MAX_BYTES"] ?? "");
   const debug = new DebugLog(
@@ -354,7 +363,7 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
       maxCtx,
       allowControlTokens: config.allowControlTokens,
       guardToolResults: config.guardToolResults,
-      controlTokens: tokenizer?.addedTokens,
+      controlTokens,
       defaultThinking,
     };
     const prepared = prepareChatRequest(body, templateOptions);
@@ -443,7 +452,10 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
       toolSchemas: prepared.toolSchemas,
       thinkOpen: activeEngine.meta?.think_open ? [activeEngine.meta.think_open] : thinkOpen,
       thinkClose: activeEngine.meta?.think_close ?? thinkClose,
+      unescapeArgumentStrings: (text) => unescapeControlTokensIn(text, controlTokens),
     });
+    const reasoningOut = new ControlTokenUnescaper(controlTokens);
+    const contentOut = new ControlTokenUnescaper(controlTokens);
     let closed = false;
     let finished = false;
     let toolCallIndex = 0;
@@ -484,16 +496,34 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
           choices: [{ index: 0, delta, finish_reason: finishReason }],
         });
 
+        const flushReasoning = (): void => {
+          const text = reasoningOut.flush();
+          if (text !== "") send(chunk({ reasoning_content: text }));
+        };
+        const flushContent = (): void => {
+          const text = contentOut.flush();
+          if (text !== "") send(chunk({ content: text }));
+        };
+
         const emit = (events: ParserEvent[]): void => {
           for (const event of events) {
             switch (event.type) {
-              case "reasoning":
-                send(chunk({ reasoning_content: event.text }));
+              case "reasoning": {
+                const text = reasoningOut.push(event.text);
+                if (text !== "") send(chunk({ reasoning_content: text }));
                 break;
-              case "content":
-                send(chunk({ content: event.text }));
+              }
+              case "content": {
+                // Content begins after `</think>`: flush reasoning first so a
+                // held-back escape suffix cannot arrive out of order.
+                flushReasoning();
+                const text = contentOut.push(event.text);
+                if (text !== "") send(chunk({ content: text }));
                 break;
+              }
               case "tool_call": {
+                flushReasoning();
+                flushContent();
                 toolCalls.push(event.tool);
                 send(
                   chunk({
@@ -513,9 +543,13 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
                 break;
               }
               case "end":
+                flushReasoning();
+                flushContent();
                 sawEnd = true;
                 break;
               case "error": {
+                flushReasoning();
+                flushContent();
                 sawError = true;
                 send(event.error.toJSON());
                 break;
@@ -528,6 +562,8 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
           if (finished) return;
           finished = true;
           emit(parser.finish());
+          flushReasoning();
+          flushContent();
           const reason = sawError && toolCalls.length === 0 ? "error" : finishReasonFor(done, toolCalls);
           hub.finish(reqId, {
             reason,
@@ -560,6 +596,8 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
         const fail = (frame: ErrorFrame): void => {
           if (finished) return;
           finished = true;
+          flushReasoning();
+          flushContent();
           hub.fail(reqId, frame.code);
           send({
             error: {
@@ -676,6 +714,7 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
       toolSchemas: prepared.toolSchemas,
       thinkOpen: activeEngine.meta?.think_open ? [activeEngine.meta.think_open] : thinkOpen,
       thinkClose: activeEngine.meta?.think_close ?? thinkClose,
+      unescapeArgumentStrings: (text) => unescapeControlTokensIn(text, controlTokens),
     });
 
     const result = await new Promise<
@@ -766,6 +805,8 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
           onPrefix: (frame) => hub.prefix(reqId, frame),
           onDone: (done) => {
             absorb(parser.finish());
+            reasoning = unescapeControlTokensIn(reasoning, controlTokens);
+            content = unescapeControlTokensIn(content, controlTokens);
             hub.finish(reqId, {
               reason: done.reason,
               tokens: done.tokens ?? completionTokens,

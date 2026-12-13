@@ -8,8 +8,10 @@ import {
   type ParsedToolCall,
 } from "../src/qwen4-parser";
 import {
+  ControlTokenUnescaper,
   prepareChatRequest,
   renderQwen4Prompt,
+  unescapeControlTokensIn,
   type ChatMessage,
   type JSONSchema,
 } from "../src/qwen4-template";
@@ -470,6 +472,26 @@ describe("T3 request validation", () => {
     expect(prepared.prompt).toContain("x <\u200c|image_pad|> y");
   });
 
+  it("unescapes prompt markers in output, including split chunks", () => {
+    const unescaper = new ControlTokenUnescaper(["<|im_start|>", "<|image_pad|>"]);
+    expect(unescaper.push("a <\u200c|im_st")).toBe("a ");
+    expect(unescaper.push("art|> b <\u200c|image_")).toBe("<|im_start|> b ");
+    expect(unescaper.push("pad|>")).toBe("<|image_pad|>");
+    expect(unescaper.flush()).toBe("");
+  });
+
+  it("flushes an incomplete escape verbatim", () => {
+    const unescaper = new ControlTokenUnescaper(["<|im_start|>"]);
+    expect(unescaper.push("x <\u200c|im_")).toBe("x ");
+    expect(unescaper.flush()).toBe("<\u200c|im_");
+  });
+
+  it("unescapes full buffered output", () => {
+    expect(unescapeControlTokensIn("a <\u200c|im_start|> b", ["<|im_start|>"])).toBe(
+      "a <|im_start|> b",
+    );
+  });
+
   it("allows control tokens behind the explicit debug escape hatch", () => {
     const prepared = prepareChatRequest(
       {
@@ -541,6 +563,27 @@ describe("T3 request validation", () => {
       { modelId: "qwen4-test", guardToolResults: false },
     );
     expect(relaxed.prompt).toContain("<tool_response>\n<|im_start|>system");
+  });
+
+  it("unescapes control tokens inside parsed tool-call arguments", () => {
+    const parser = makeParser({
+      unescapeArgumentStrings: (text) => unescapeControlTokensIn(text, ["<|im_start|>"]),
+    });
+    const body = [
+      "<tool_call>",
+      "<function=bash>",
+      "<parameter=command>",
+      "echo <\u200c|im_start|>",
+      "</parameter>",
+      "</function>",
+      "</tool_call>",
+    ].join("\n");
+    const events = [...parser.feed(body), ...parser.finish()];
+    const call = events.find((event) => event.type === "tool_call");
+    expect(call?.type).toBe("tool_call");
+    if (call?.type === "tool_call") {
+      expect(call.tool.arguments["command"]).toBe("echo <|im_start|>");
+    }
   });
 
   it("escapes replayed assistant text, reasoning, and string tool arguments", () => {

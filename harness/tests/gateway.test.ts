@@ -152,6 +152,68 @@ describe("T11 OpenAI-compatible HTTP surface", () => {
     expect(view.last?.tokens).toBe(3);
   });
 
+  it("reverses prompt escapes in streamed content", async () => {
+    const tokenizer = {
+      encode: (text: string) => Array.from(text, (_, index) => index),
+      decode: () => "",
+      addedTokens: ["<|image_pad|>"],
+    };
+    const engine = new FakeEngine((reqId, _params, handlers) => {
+      handlers.onToken?.({
+        op: "tok",
+        req_id: reqId,
+        text: "</think>A <\u200c|image_pad|> B",
+        is_prefill_done: true,
+      });
+      handlers.onDone?.({ op: "done", req_id: reqId, reason: "stop", tokens: 1, prompt_tokens: 1 });
+    });
+    const gateway = await startGateway(engine, { tokenizer });
+    const response = await postChat(gateway, chatBody());
+    const { frames } = parseSse(await response.text());
+    expect(collectDelta(frames, "content")).toBe("A <|image_pad|> B");
+  });
+
+  it("reverses prompt escapes in buffered content and tool arguments", async () => {
+    const tokenizer = {
+      encode: (text: string) => Array.from(text, (_, index) => index),
+      decode: () => "",
+      addedTokens: ["<|image_pad|>"],
+    };
+    const escapedTool = [
+      "<tool_call>",
+      "<function=bash>",
+      "<parameter=command>",
+      "echo <\u200c|image_pad|>",
+      "</parameter>",
+      "</function>",
+      "</tool_call>",
+    ].join("\n");
+    const engine = new FakeEngine((reqId, _params, handlers) => {
+      handlers.onToken?.({
+        op: "tok",
+        req_id: reqId,
+        text: "</think>A <\u200c|image_pad|> B",
+        is_prefill_done: true,
+      });
+      handlers.onToken?.({ op: "tok", req_id: reqId, text: escapedTool, is_prefill_done: true });
+      handlers.onDone?.({ op: "done", req_id: reqId, reason: "stop", tokens: 1, prompt_tokens: 1 });
+    });
+    const gateway = await startGateway(engine, { tokenizer });
+    const response = await postChat(gateway, chatBody({ stream: false, tools: [BASH_TOOL] }));
+    const body = (await response.json()) as {
+      choices: Array<{
+        message: {
+          content: string;
+          tool_calls?: Array<{ function: { arguments: string } }>;
+        };
+      }>;
+    };
+    expect(body.choices[0]?.message.content).toBe("A <|image_pad|> B");
+    const tool = body.choices[0]?.message.tool_calls?.[0];
+    expect(tool).toBeDefined();
+    expect(JSON.parse(tool!.function.arguments)).toEqual({ command: "echo <|image_pad|>" });
+  });
+
   it("exposes structured prefix/cache telemetry", async () => {
     const engine = new FakeEngine((reqId, _params, handlers) => {
       handlers.onPrefix?.({

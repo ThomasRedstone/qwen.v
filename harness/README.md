@@ -199,7 +199,9 @@ frame followed by `[DONE]`, because the status line is already committed.
   pass the raw tokens through (trusted debugging only). The guard set is the
   template delimiters plus the loaded tokenizer's `added_tokens`, so
   checkpoint-specific specials (vision, audio, FIM, `file_sep`, ...) are covered
-  without maintaining a second list.
+  without maintaining a second list. On the way out, the gateway reverses those
+  escapes **after** the parser has classified the text, so API output is
+  lossless and an invisible ZWNJ cannot leak into files or patches.
 
 ## Tests (T1–T12)
 

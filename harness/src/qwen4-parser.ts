@@ -54,6 +54,8 @@ export interface Qwen4ParserOptions {
   toolClose?: string;
   endToken?: string;
   toolSchemas?: Record<string, JSONSchema>;
+  /** Restore escaped control tokens inside parsed tool-call argument strings. */
+  unescapeArgumentStrings?: (text: string) => string;
   idFactory?: () => string;
   maxToolCallBytes?: number;
   maxPendingBytes?: number;
@@ -242,6 +244,18 @@ export function parseToolCallBlock(
   return calls;
 }
 
+/** Applies `fn` to every string leaf, preserving arrays and object shapes. */
+function mapStringValues(value: unknown, fn: (text: string) => string): unknown {
+  if (typeof value === "string") return fn(value);
+  if (Array.isArray(value)) return value.map((entry) => mapStringValues(entry, fn));
+  if (typeof value === "object" && value !== null) {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) out[key] = mapStringValues(entry, fn);
+    return out;
+  }
+  return value;
+}
+
 export class Qwen4StreamParser {
   state: ParserState;
   private readonly thinkOpen: string[];
@@ -250,6 +264,7 @@ export class Qwen4StreamParser {
   private readonly toolClose: string;
   private readonly endToken: string;
   private readonly schemas: Record<string, JSONSchema>;
+  private readonly unescapeArgumentStrings?: (text: string) => string;
   private readonly idFactory: () => string;
   private readonly maxToolCallBytes: number;
   private readonly maxPendingBytes: number;
@@ -266,6 +281,7 @@ export class Qwen4StreamParser {
     this.toolClose = options.toolClose ?? TOOL_CLOSE;
     this.endToken = options.endToken ?? IM_END;
     this.schemas = options.toolSchemas ?? {};
+    this.unescapeArgumentStrings = options.unescapeArgumentStrings;
     this.idFactory = options.idFactory ?? defaultIdFactory;
     this.maxToolCallBytes = options.maxToolCallBytes ?? DEFAULT_MAX_TOOL_BYTES;
     this.maxPendingBytes = options.maxPendingBytes ?? DEFAULT_MAX_PENDING_BYTES;
@@ -340,6 +356,13 @@ export class Qwen4StreamParser {
         }
         try {
           for (const tool of parseToolCallBlock(body, this.schemas, this.idFactory)) {
+            if (this.unescapeArgumentStrings !== undefined) {
+              tool.arguments = mapStringValues(
+                tool.arguments,
+                this.unescapeArgumentStrings,
+              ) as Record<string, unknown>;
+              tool.rawArguments = JSON.stringify(tool.arguments);
+            }
             events.push({ type: "tool_call", tool });
           }
         } catch (err) {
