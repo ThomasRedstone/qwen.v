@@ -50,7 +50,7 @@
   ];
 
   const state = {
-    completed: new Set(["T0", "A1", "A2", "B5"]),
+    completed: new Set(["T0", "A1", "A2", "B5", "C2"]),
     attempted: new Set(),
     selectedId: "T0",
     hoveredId: null,
@@ -1066,7 +1066,7 @@
   }
 
   function resetPath() {
-    state.completed = new Set(["T0", "A1", "A2", "B5"]);
+    state.completed = new Set(["T0", "A1", "A2", "B5", "C2"]);
     state.attempted.clear();
     state.selectedId = "T0";
     state.mode = "coding";

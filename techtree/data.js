@@ -27,7 +27,7 @@
         ppl: 2.276
       },
       canonicalNote:
-        "Decode uses the clean additive model: 75.8 ms base + per-node deltas, plus a +1.5 ms C1 interaction when D1 is also selected. Prefill/TTFT and trap rows are measured or calibrated research figures, not new benchmarks."
+        "Decode uses the clean additive model: 75.8 ms base + per-node deltas. C2 and D1 carry `.q4e` deltas; the HUD is a model, not the held-out scorecard. Prefill/TTFT and trap rows are measured or calibrated research figures, not new benchmarks."
     },
 
     branches: [
@@ -697,15 +697,15 @@
       {
         id: "baseline",
         name: "Current Baseline",
-        nodes: ["T0", "A1", "A2", "B5"],
-        expected: { ms: 72.35, tps: 13.82, days: 4.7 },
-        summary: "A1 + A2 + 7a/7b shipped: decode 13.8 tok/s, prefill 13.8 tok/s (256 tok), warm TTFT 0.133 s."
+        nodes: ["T0", "A1", "A2", "B5", "C2"],
+        expected: { ms: 69.55, tps: 14.38, days: 8.7 },
+        summary: "A1 + A2 + 7a/7b (GGUF) + C2 (`.q4e` opt-in) shipped: model decode 14.4 tok/s, prefill 13.8 tok/s (256 tok), warm TTFT 0.133 s."
       },
       {
         id: "quick",
         name: "Quick-Win Polish",
-        nodes: ["T0", "A1", "A2", "B5", "B1"],
-        expected: { ms: 70.15, tps: 14.26, days: 6.2 },
+        nodes: ["T0", "A1", "A2", "B5", "C2", "B1"],
+        expected: { ms: 67.35, tps: 14.85, days: 10.2 },
         summary:
           "Zero architectural risk. Cached multi-turn TTFT ~0.1 s; RSS and PPL essentially unchanged."
       },

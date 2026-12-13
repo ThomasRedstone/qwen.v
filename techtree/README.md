@@ -75,15 +75,16 @@ decode_ms = 75.8
 `C1` is now a measured dead end: 7c implemented the fusion/unroll and real streaming
 decode was neutral, so the old `-3.0 ms` and the C1/D1 interaction no longer apply.
 `D1` is mutually exclusive with `B3`, `B4`, and `C3`; selecting `D1` removes those
-conflicts. `B5` (Phase 7a/7b) is a **measured** `-3.45 ms` and is included in every
-preset as shipped work.
+conflicts. `B5` (Phase 7a/7b) is a **measured** `-3.45 ms` and is in every preset;
+`C2` (`.q4e`, opt-in) is a measured `-2.80 ms` and is in the baseline, quick, and
+endgame presets, but not the GGUF-only preset.
 
 Preset checks (validated by `validate.mjs`):
 
 | Path | Decode | Effort |
 | --- | ---: | ---: |
-| Baseline + A1 + A2 + 7a/7b | 72.35 ms / 13.8 tok/s | 4.7 d |
-| Quick-Win Polish | 70.15 ms / 14.3 tok/s | 6.2 d |
+| Baseline + 7a/7b + C2 (`.q4e`) | 69.55 ms / 14.4 tok/s | 8.7 d |
+| Quick-Win Polish | 67.35 ms / 14.9 tok/s | 10.2 d |
 | Max Zero-Copy GGUF (decode) | 59.85 ms / 16.7 tok/s | 23.2 d |
 | Linear RCO Endgame (`.q4e`) | 29.25 ms / 34.2 tok/s | 23.7 d |
 
