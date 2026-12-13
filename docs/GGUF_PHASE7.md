@@ -1,7 +1,8 @@
 # Phase 7 — `B=1` decode latency audit
 
 Status: **7a and 7b landed and gated** (small-`n_out` Q8_0 wide GEMV, §5; HC glue
-fusion, §6). C (`moe_cpu`) held until the host is quiet.
+fusion, §6). **C (7c) is in progress as read-only prep** while the host is loaded;
+no code yet (§7).
 
 Phase 6 is closed at `ad79bed` (`docs/GGUF_PHASE6.md` §12: grouped CPU MoE is 5.4 %
 faster in isolation, but the chunked driver is reproducibly ~22% worse with pinning
@@ -87,25 +88,40 @@ So a live `--gguf-profile` says `moe_cpu=106–242 ms/token` and wall decode is
 3.6–8.2 tok/s for *identical* code. Quiet baseline (~13.84 GB/s on Q3_K, ~8 GB/s on
 IQ3_S) remains the number to optimise; any C1 change must be A/B'd on a quiet host.
 
-## 3. Ranked candidates (B landed in 7a; A next)
+## 3. Ranked candidates (A/B landed; C in progress)
 
 | # | change | expected | confidence |
 |---|---|---|---|
 | **B** | **`[8192,260]` small-`n_out` dispatch**: 1 row per warp, 4 rows per 128-thread CTA (`__launch_bounds__(128,12)` → 12 CTAs/SM ≥ 65 CTAs = one wave) | **~1.8 ms** (→ ~70 GB/s) | high — **landed in 7a, see §5** |
 | **A** | **HC glue fusion** (`src/gguf_model.v` + 3 fused kernels in `csrc/hc_mix_sm61.cu`): `rmsnorm+quant` → 1, `sigmoid+silu+quant` → 1, `sigmoid+hc_reduce` → 1. 646 → **325** launches/token | **−1.4 ms measured** under load | high — **landed in 7b, see §6** |
-| **C** | **CPU `IQ*` decode**: `_mm_prefetch` of the next block + single-pass `gate`/`up` activation handling in `csrc/avx2_moe.c` | **2–4.5 ms** (5–10 % of 45) | medium — needs quiet-host A/B; 6 format decoders to touch |
+| **C** | **CPU `IQ*` decode**: `_mm_prefetch` of the next block + single-pass `gate`/`up` activation handling in `csrc/avx2_moe.c` | **2–4.5 ms** (5–10 % of 45) | medium — **7c prep in progress**; needs quiet-host A/B; 6 format decoders |
 | — | GPU-side argmax/sampling | ≤0.4 ms | **dropped** (§2.1) |
 | — | `ssm_beta_alpha` split-K | ~0.1 ms (0.20 ms total) | dropped |
 
-Order: **B → A → C**. B is pure dispatch geometry and load-proof (done); A is the
-largest quiet GPU-side win and also buys load resilience; C is the biggest pool but
-needs a quiet host and touches all six `IQ*` decoders.
+Order: **B → A → C**. B and A are landed (7a/7b); C is the biggest pool but needs
+a quiet host and touches all six `IQ*` decoders, so it is currently read-only prep.
 
 ## 4. Gates for any of the above
 
 `tools/tests/test_gguf.py`, `make gate0` (≥170), `make driver` (G1.1), `./build/gpu_parity all`,
 `.q4e` `make determinism`, plus `cuobjdump -res-usage` (0 spills) for new kernels, and
 bit-identical greedy tokens vs the current build.
+
+### Environment notes (bit us twice; not code bugs)
+
+- **`nvcc` fails with `Failed to preprocess host compiler properties` when the
+  `/tmp` tmpfs is ~80 % full.** The CUDA host-compiler probe writes into `TMPDIR`
+  and the tmpfs has very little headroom on this box; it is not a toolchain
+  problem. `make gate0` then reports ~30–40 phantom failures across
+  `test_kernels.py` and the CUDA parity tests. Workaround:
+  `TMPDIR=$PWD/build/tmp make gate0` (disk-backed, `/home`).
+- **`/home` pytest scratch pressure.** A full `gate0` needs several GB of
+  `pytest-of-<user>` scratch; when `/home` is at ~13 GB free, one or two tests
+  (e.g. `test_gguf_engram_q8_0_roundtrip`) can fail spuriously. Clear the pytest
+  scratch and re-run before believing a single-test failure.
+- **Overnight suspend ⇒ cold page cache.** After a long suspend the first GGUF
+  run can show `moe_cpu` ≈ 158 ms/token (routed tensors faulted back from NVMe);
+  the next run is normal. Discard the first measurement.
 
 ## 5. Phase 7a result — item B landed
 
@@ -185,3 +201,114 @@ Gates: 170 passed, `make driver` G1.1 clean, `gpu_parity all` PASS,
   (325 → 285 launches, ~0.1 ms quiet).
 - The head's `silu_scale` on 256 values is still its own launch.
 - Expect ~0.1–0.2 ms more quiet; the remaining 325 launches are mostly GEMVs.
+
+## 7. Phase 7c prep (in progress, no code)
+
+C is held to read-only work while the host is loaded (loadavg ~12); any CPU A/B now
+would be noise. Two concrete questions are being checked before touching code:
+
+1. **AVX2 codegen.** `objdump -d` the IQ3_S, IQ2_S, and IQ3_XXS decoders in
+   `csrc/avx2_moe.c` to check for hidden register spills, how `gate` and `up` walk
+   `x_q8_k`, and whether `_mm_prefetch` of the next block or a fused dual-row
+   `gate`+`up` traversal reduces stalls versus Coffee Lake's `vpgather` port limit.
+2. **GPU closure.** After 7a/7b, list any remaining small-`n_out` (≤512) dense GEMVs
+   in GDN/QSA — e.g. `ssm_beta_alpha` `[2048,64]` (0.20 ms) and `attn_k/v`
+   `[2048,512]` — plus non-GEMV launch counts per layer, to confirm GPU tuning is
+   genuinely exhausted. Both shapes have `n_in = 2048 < 4096`, so 7a's
+   `n_out ≤512 && n_in ≥4096` dispatch does not cover them; they are small in
+   absolute cost.
+
+No code has been written for 7c. The change lands only when a quiet-host A/B can
+measure it against the current binary.
+
+## 7. Phase 7c read-only prep — `moe_cpu` (design only, no code)
+
+Held until `loadavg < 1` for the A/B. Everything below is measurement + static
+analysis of `csrc/avx2_moe.c` / `csrc/avx2_iq.h` and the `-O3` disassembly.
+
+### 7.1 Measured cost
+
+`--bench-iq --threads 6` (the exact 120-tensor 8-of-256 mix, 378.4 MB/token):
+
+| host | mix ms/token | GB/s |
+|---|---|---|
+| loadavg 1.7 | **30.9** | 12.23 |
+| loadavg 3.5 | 38.0 | 9.96 |
+
+Per type (loadavg 3.5): IQ3_S 11.07, IQ2_S 9.84, IQ3_XXS 11.07, IQ2_XXS 6.95,
+IQ2_XS 7.76, IQ1_M 2.71 GB/s. Real `--gguf-profile` `moe_cpu` = **47.6 ms** at
+loadavg 3.7. (One 158 ms reading right after an overnight suspend was cold page
+cache, not code.)
+
+Byte split across layers 0–39: **gate+up 7,388 MiB (64 %)**, down 4,160 MiB (36 %).
+`gate` and `up` have the **same type in all 40 layers** (18 IQ3_S, 9 IQ2_S,
+5 IQ2_XXS, 4 IQ2_XS, 3 IQ3_XXS, 1 IQ1_M), which matters for candidate 2. The only
+routed `Q4_K` tensors are `blk.40.*`, which the runtime skips.
+
+### 7.2 Static analysis
+
+Path per call: packet Q8_1 → dequant to fp32 → `avx2_moe_quantize_q8_k` (IQ dots
+consume Q8_K) → phase 1 tiles 4 output rows and runs `dot_iq(gate)` +
+`dot_iq(up)` + `silu*u` per row → barrier → per-expert Q8_K quantize of `mid` →
+phase 2 `dot_iq(down)` with weighted `fma`.
+
+- **No register pressure problem.** In the `-O3` object the hot paths are inlined
+  into `run_slice`: 4,208 instructions, 47 gathers, **1 stack move**. Standalone
+  `dot1_iq3_xxs` 102 insns / 1 gather / 0 stack moves; `dot1_iq2_xxs` 1;
+  `dot1_iq1_m` 7 (rare type).
+- **The inner `c` loop is not unrolled** (`cmp $0x8` / `jne`). Body ≈ 40
+  instructions per 32 weights with exactly one `vpgatherdd`, whose result feeds
+  `vpmaddubsw` a few uops later. Gather latency (~22–24 cy) is exposed once per
+  iteration and the ~10 cycles of independent work cannot cover it.
+- That predicts ~30 cycles / 32 weights ≈ 0.46 B/cycle/thread ≈ 1.5 GB/s/thread
+  → 9–11 GB/s on six cores. The measurement lands exactly there.
+- **Gather-port floor:** 30.0M gathers/token, 5 cy each split over 6 cores ≈
+  **8.3 ms/token**. Today is 31–48 ms, so the limiter is *exposed gather
+  latency*, not the gather port, L1, or DRAM. (L1 traffic is high too — 256 B of
+  `x.qs` per 110 B of weights per dot, doubled by the separate gate/up calls —
+  but it is not the binding constraint.)
+
+### 7.3 Candidates, ranked
+
+1. **Unroll the `c` loop 2–4× in the five hot dots** (`iq3_s`, `iq2_s`,
+   `iq3_xxs`, `iq2_xxs`, `iq2_xs`) so several gathers are in flight per
+   iteration. Integer accumulation is associative, so this is **bit-identical**;
+   only the per-block `acc += d·x.d·hsum` stays in `k` order. Est. **25–40 % of
+   `moe_cpu` (8–19 ms/token)**; medium risk only through registers (hold the
+   0-spill line).
+2. **Fused `gate+up` dot** (`dot2_iq3_s`, …): share the `x.qs` load and the sign
+   decode, and get two independent gathers per iteration for free. All 40 layers
+   pair the types, so six variants cover the model. Est. **8–15 % of gate+up**
+   plus synergy with (1).
+3. **`_mm_prefetch` 1–2 blocks ahead** of the weight stream: 0–8 %. Only worth
+   doing after (1)/(2), because a blocking gather owns the load ports anyway.
+4. **SMT does not help**: `--threads 12` measured 9.67 vs 12.23 GB/s at load 1.7.
+   Keep 6 threads.
+5. The per-call Q8_1→Q8_K prologue (2,048 floats + one quantize) is ~5–10 µs,
+   <1 % of `moe_cpu`. Leave it.
+
+Honest target after (1)+(2): **31–48 → 20–30 ms/token**, with unchanged numerics.
+
+### 7.4 GPU closure check (GDN / QSA)
+
+Per-token GPU launches ≈ 40×8 (HC) + 30×9 (GDN) + 10×16 (QSA) + ~10×40 (MoE) +
+5 (head) ≈ **1,100** → ~3.3 ms of launch overhead before any work.
+
+| small-`n_out` / tail case | shape | CTAs | GB/s | ms/token | verdict |
+|---|---|---|---|---|---|
+| `ssm_beta_alpha` ×30 | BF16 2048→64 | 2 | 40.3 | 0.195 | **~0.1 ms recoverable** |
+| `attn_k`, `attn_v` ×20 | BF16 2048→512 | 16 | 81.3 | in 0.774 | fine (single wave) |
+| `indexer.k_proj` ×10 | BF16 2048→128 | 4 | 80.7 | 0.065 | fine |
+| `indexer.q_proj` ×10 | BF16 2048→512 | 16 | 81.3 | in 0.774 | fine |
+
+⇒ **GPU tuning is done.** The only outstanding item is ~0.1 ms from
+`ssm_beta_alpha`'s 2-CTA tail; not worth a new kernel until C lands.
+
+### 7.5 Plan & gates for C
+
+Implement (1), then (2). Requirements each step: `1T == 6T` bit-identical,
+bit-identical real greedy tokens (`2640, 421, 279, 1324`), `test_avx2_moe.py`,
+`test_gguf.py`, `gate0`, `make driver` (G1.1), `gpu_parity all`,
+`.q4e make determinism`; A/B with `--bench-iq` per type **and** real
+`--gguf-profile` `moe_cpu` only at `loadavg < 1`, interleaving old/new binaries
+(the same technique used for 7b).
