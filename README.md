@@ -167,7 +167,7 @@ GGUF GSQ RCO: streaming reader, dual-format Engram, the full 40-layer forward
 (`--gguf-gen`, `--gguf-serve`, `--gguf-profile`), static hot-expert VRAM pinning, and
 teacher-forced `--gguf-eval-nll` are implemented. Verified on the real 15.5 GB IQ3_XXS
 shard: teacher-forced PPL 2.276 vs 2.519 for `.q4e` (−9.65%, −18.5% on prose) at 2.7 GiB
-host RSS, ~13 tok/s. Synthetic mixed-type parity holds at `cos >= 0.9999`.
+host RSS, ~13.8–14.2 tok/s quiet after 7a/7b. Synthetic mixed-type parity holds at `cos >= 0.9999`.
 
 Remaining: `.q4e` FP32 parity (`G5.1`), release packaging.
 
@@ -178,8 +178,10 @@ was measured and is a **NO-GO** (`ad79bed`): with pinning ON, chunking is
 reproducibly ~22% slower (10.09→7.91 tok/s); with pinning OFF it is within noise.
 6b is not greenlit.
 
-Phase 7a/7b GPU decode is in progress in the working tree (7b's small-`n_out` Q8_0
-wide kernel is present; 7a HC glue fusion is pending); nothing is committed or gated.
+Phase 7a/7b GPU decode landed (`9cf2027`, `2a1c22a`): −3.45 ms/tok combined
+(39.6→70.2 GB/s small-`n_out` kernel; HC glue 646→325 launches), quiet decode
+~13.8–14.2 tok/s. Phase 7c (CPU `IQ*` decode) design is done (unroll + fused gate/up;
+GPU tuning closed); no code yet.
 
 ## Docs
 

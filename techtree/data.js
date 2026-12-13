@@ -13,9 +13,9 @@
     meta: {
       title: "Qwen4-35B-A3B // GP107 Research Tech Tree",
       subtitle: "4 GB GTX 1050 Ti + i7-8750H · GGUF IQ3_XXS path",
-      snapshot: "2026-12-12",
+      snapshot: "2026-12-13",
       branch: "main",
-      head: "fb411e8",
+      head: "735565d",
       model: "Qwen4-35B-A3B IQ3_XXS (GGUF, GSQ RCO)",
       baseline: {
         decodeMs: 75.8,
@@ -54,13 +54,13 @@
     ],
 
     progress: {
-      updated: "2026-12-12",
-      head: "fb411e8",
-      gates: "ad79bed: gate0 170/170 · test_gguf 22/22 · G1.1 · parity · determinism · 7a/7b WT in progress",
+      updated: "2026-12-13",
+      head: "735565d",
+      gates: "2a1c22a: gate0 170/170 · G1.1 · gpu_parity PASS · determinism bit-identical · 7c design done (735565d)",
       headline:
-        "A1 + A2 shipped; Phase 6a chunked prefill is a measured NO-GO; Phase 7a/7b GPU decode is in progress.",
+        "A1 + A2 shipped; Phase 6a NO-GO; Phase 7a/7b landed (−3.45 ms/tok); Phase 7c CPU IQ* decode is in progress.",
       summary:
-        "A1 (2f54603) measured prefill 12.76→13.80 tok/s, bit-identical. A2 (7ba35b8) warm TTFT 0.133 s vs 45.49 s cold, hit=99%, VRAM unchanged. A2.1 (8a6ed9c) adds token-keyed snapshots, positional QSA KV + indexer K, longest-prefix eviction, EINTR retries, GGUF ctx auto-size, and HUD pipeline. Phase 6a-1 (20760eb) groups GGUF MoE by expert bit-identically (27/27). Phase 6a (ad79bed) wires layer-major chunk prefill but is a measured NO-GO: on real IQ3_XXS (512-token prompt, ctx 4096) pin-ON chunking is reproducibly ~22% slower (10.09→8.00→7.91 tok/s at chunk 1/128/256), while pin-OFF is within noise (8.81 vs 7.94, 5.62 vs 6.96, 9.58 vs 8.94 across load levels). The isolated grouped kernel is only 5.4% faster at B=256, and amortization saturates at M≈8. Greedy tokens are bit-identical; VRAM 3,650–3,658 MiB. Gates at ad79bed: gate0 170/170, test_gguf 22/22, G1.1, parity, determinism. 6b not greenlit; chunking stays opt-in (default 1). Phase 7a/7b is in progress in the working tree: 7b adds qwen4_gemv_gguf_q8_0_wide for [8192,260] with a parity case; 7a (HC glue fusion) is the paired candidate. Not committed, gated, or measured yet.",
+        "A1 (2f54603) measured prefill 12.76→13.80 tok/s, bit-identical. A2 (7ba35b8) warm TTFT 0.133 s vs 45.49 s cold, hit=99%, VRAM unchanged. A2.1 (8a6ed9c) adds token-keyed snapshots, positional QSA KV + indexer K, longest-prefix eviction, EINTR retries, GGUF ctx auto-size, and HUD pipeline. Phase 6a-1 (20760eb) groups GGUF MoE by expert bit-identically (27/27). Phase 6a (ad79bed) wires layer-major chunk prefill but is a measured NO-GO: on real IQ3_XXS (512-token prompt, ctx 4096) pin-ON chunking is reproducibly ~22% slower (10.09→8.00→7.91 tok/s at chunk 1/128/256), while pin-OFF is within noise (8.81 vs 7.94, 5.62 vs 6.96, 9.58 vs 8.94 across load levels). The isolated grouped kernel is only 5.4% faster at B=256, and amortization saturates at M≈8. Greedy tokens are bit-identical; VRAM 3,650–3,658 MiB. Gates at ad79bed: gate0 170/170, test_gguf 22/22, G1.1, parity, determinism. 6b not greenlit; chunking stays opt-in (default 1). Phase 7a (9cf2027) adds qwen4_gemv_gguf_q8_0_wide for [8192,260]: 39.6→70.2 GB/s, −1.99 ms/tok, 38 regs, 0 spills, cos=1.0000000. Phase 7b (2a1c22a) fuses the HC glue into qwen4_hc_norm_quant/down_split/sig_reduce (646→325 launches, −1.47 ms/tok mean A/B, 56/52/28 regs, 0 spills). Combined −3.45 ms/tok (13.2–13.5 → ~13.8–14.2 tok/s quiet); hc 9.40→~6–7 ms. Gates: gate0 170/170, G1.1 clean, gpu_parity all PASS, make determinism bit-identical. Phase 7c (CPU IQ* decode) design is done: no spills; the limiter is exposed vpgather latency, not the gather port. Plan: unroll the c loop 2–4× in the five hot dots, then fused gate+up (honest target 31–48→20–30 ms/token). GPU tuning is closed (~0.1 ms left). No code yet; needs loadavg <1 A/B.",
       milestones: [
         {
           id: "P1",
@@ -200,11 +200,19 @@
         },
         {
           id: "P18",
-          title: "Phase 7a/7b GPU decode (in progress)",
-          status: "in-progress",
-          evidence: "working tree · csrc/gguf_sm61.cu · src/gguf_model.v",
+          title: "Phase 7a/7b GPU decode (done)",
+          status: "done",
+          evidence: "9cf2027 · 2a1c22a · csrc/gguf_sm61.cu · csrc/hc_mix_sm61.cu",
           detail:
-            "7b is in the working tree: qwen4_gemv_gguf_q8_0_wide (one row per warp, 4 rows per 128-thread CTA) + dispatch for n_out ≤512 & n_in ≥4096 + a [8192,260] parity case; projected ~1.5 ms on the 39.6 GB/s hc_*_down_inject signature. 7a (HC glue fusion: 646→~440 launches) is the paired candidate, projected 2–3 ms, and is not in the tree yet. Not committed, gated, or measured."
+            "7a: qwen4_gemv_gguf_q8_0_wide (1 row/warp, 4 rows per 128-thread CTA, 65 CTAs single wave) lifts [8192,260] 39.6→70.2 GB/s (−1.99 ms/tok; 38 regs, 0 spills, cos=1.0000000). 7b: qwen4_hc_norm_quant/down_split/sig_reduce fuse the HC glue (646→325 launches, −1.47 ms/tok mean A/B; 56/52/28 regs, 0 spills). Combined −3.45 ms/tok; quiet decode 13.2–13.5 → ~13.8–14.2 tok/s. hc 9.40→~6–7 ms; the ple 7.5→0.55 ms profile drop is queued-work sync attribution. Gates: 170/170, G1.1 clean, gpu_parity all PASS, determinism bit-identical."
+        },
+        {
+          id: "P19",
+          title: "Phase 7c CPU IQ* decode (design done)",
+          status: "in-progress",
+          evidence: "735565d · docs/GGUF_PHASE7.md §7 · read-only csrc/avx2_moe.c",
+          detail:
+            "Read-only design while the host is loaded. Static -O3 analysis: hot paths inline into run_slice (4,208 insns, 47 gathers, 1 stack move), no spills. The inner c loop is not unrolled, so one vpgatherdd (~22–24 cy) is exposed per 32 weights → ~9–11 GB/s on six cores (measured 9.96–12.23). Gather-port floor is ~8.3 ms/token, so exposed latency is the limiter. Plan: (1) unroll c 2–4× in iq3_s/iq2_s/iq3_xxs/iq2_xxs/iq2_xs (bit-identical, est 8–19 ms); (2) fused gate+up dot (8–15%); (3) prefetch 0–8%. SMT is worse (9.67 vs 12.23 GB/s). GPU closure: attn_k/v [2048,512] and indexer.* run ~81 GB/s single-wave; only ssm_beta_alpha [2048,64] leaves ~0.1 ms. Honest target 31–48 → 20–30 ms/token. No code yet; needs loadavg <1 A/B."
         }
       ],
       measurements: {
@@ -500,21 +508,20 @@
         branch: "B",
         tier: 3,
         kind: "normal",
-        inProgress: true,
-        prereqs: ["B2"],
-        decodeDelta: -3.5,
-        impactShort: "proj. −3.5–4.5 ms",
+        prereqs: ["T0"],
+        decodeDelta: -3.45,
+        impactShort: "−3.45 ms (measured)",
         prefill: "—",
         ttft: "—",
         vramMiB: 0,
         rssGiB: 0,
         pplDelta: 0,
         effort: 3,
-        rating: "In progress",
-        verdict: "Working tree: 7b (small-n_out Q8_0 wide kernel) is implemented; 7a (HC glue fusion) is the paired candidate. Not committed, gated, or measured yet.",
+        rating: "S-Tier",
+        verdict: "Landed and gated in 9cf2027 + 2a1c22a: −3.45 ms/tok combined (7a −1.99, 7b −1.47); quiet decode ~13.8–14.2 tok/s.",
         mechanism:
-          "7a fuses HC glue (rmsnorm+quant, silu+quant, sigmoid+hc_reduce, hc_post→next hc_pre) to cut 646 non-GEMV launches; projected 2–3 ms. 7b adds qwen4_gemv_gguf_q8_0_wide (one row per warp, 4 rows per 128-thread CTA) for the [8192,260] signature at 39.6 GB/s; projected ~1.5 ms. The working tree adds the wide kernel, dispatch for n_out ≤512 & n_in ≥4096, and a parity case; 7a is not in the tree yet.",
-        source: "docs/GGUF_PHASE7.md · working tree csrc/gguf_sm61.cu · src/gguf_model.v"
+          "7a (9cf2027): qwen4_gemv_gguf_q8_0_wide, 1 row/warp, 4 rows per 128-thread CTA, 65 CTAs single wave; [8192,260] 39.6→70.2 GB/s (−1.99 ms), 38 regs, 0 spills, cos=1.0000000. 7b (2a1c22a): qwen4_hc_norm_quant/down_split/sig_reduce fuse rmsnorm+quant, sigmoid+silu+quant, and sigmoid+hc_reduce; 646→325 non-GEMV launches (−1.47 ms mean A/B), 56/52/28 regs, 0 spills. Combined −3.45 ms/tok (13.2–13.5 → ~13.8–14.2 tok/s quiet); hc 9.40→~6–7 ms. The ple 7.5→0.55 ms profile drop is queued-work sync attribution, not a PLE change.",
+        source: "9cf2027 · 2a1c22a · docs/GGUF_PHASE7.md §5–§6"
       },
 
       {
@@ -584,6 +591,29 @@
         source: "IQ2_S + IQ3_XXS kernels",
         excludes: ["D1"]
       },
+      {
+        id: "C4",
+        name: "Phase 7c CPU IQ* Decode",
+        short: ["Phase 7c", "CPU IQ* Decode"],
+        branch: "C",
+        tier: 2,
+        kind: "normal",
+        inProgress: true,
+        prereqs: ["C1"],
+        decodeDelta: -12,
+        impactShort: "proj. 8–19 ms (unroll)",
+        prefill: "—",
+        ttft: "—",
+        vramMiB: 0,
+        rssGiB: 0,
+        pplDelta: 0,
+        effort: 3,
+        rating: "In progress",
+        verdict: "Design done: no spills; the limiter is exposed vpgather latency, not the gather port. Plan: unroll c 2–4× in five hot dots, then fuse gate+up; prefetch is 0–8%. GPU is closed (~0.1 ms left). No code yet; needs loadavg <1 A/B.",
+        mechanism:
+          "Static -O3 analysis of csrc/avx2_moe.c: hot paths inline into run_slice (4,208 insns, 47 gathers, 1 stack move), no spills. The inner c loop is not unrolled, so one vpgatherdd (~22–24 cy) is exposed per 32 weights → ~9–11 GB/s on six cores (measured 9.96–12.23). Gather-port floor ~8.3 ms/token, so exposed latency is the limiter. Plan: (1) unroll c 2–4× in iq3_s/iq2_s/iq3_xxs/iq2_xxs/iq2_xs (bit-identical, est 8–19 ms); (2) fused gate+up dot (8–15%); (3) prefetch 0–8%. SMT is worse (9.67 vs 12.23 GB/s). GPU closure: attn_k/v [2048,512] and indexer.* run ~81 GB/s single-wave; only ssm_beta_alpha [2048,64] leaves ~0.1 ms. Honest target 31–48 → 20–30 ms/token.",
+        source: "735565d · docs/GGUF_PHASE7.md §7 · read-only csrc/avx2_moe.c"
+      },
 
       {
         id: "D1",
@@ -637,33 +667,33 @@
       {
         id: "baseline",
         name: "Current Baseline",
-        nodes: ["T0", "A1", "A2"],
-        expected: { ms: 75.8, tps: 13.2, days: 1.7 },
-        summary: "A1 + A2 shipped: measured prefill 13.8 tok/s, warm TTFT 0.133 s, decode unchanged."
+        nodes: ["T0", "A1", "A2", "B5"],
+        expected: { ms: 72.35, tps: 13.82, days: 4.7 },
+        summary: "A1 + A2 + 7a/7b shipped: decode 13.8 tok/s, prefill 13.8 tok/s (256 tok), warm TTFT 0.133 s."
       },
       {
         id: "quick",
         name: "Quick-Win Polish",
-        nodes: ["T0", "A1", "A2", "B1", "C1"],
-        expected: { ms: 70.6, tps: 14.2, days: 5.2 },
+        nodes: ["T0", "A1", "A2", "B5", "B1", "C1"],
+        expected: { ms: 67.15, tps: 14.89, days: 8.2 },
         summary:
           "Zero architectural risk. Cached multi-turn TTFT ~0.1 s; RSS and PPL essentially unchanged."
       },
       {
         id: "gguf",
         name: "Max Zero-Copy GGUF",
-        nodes: ["T0", "A1", "A2", "A3", "B1", "B2", "B3", "B4", "C1", "C2"],
-        expected: { ms: 56.8, tps: 17.6, days: 26.2 },
+        nodes: ["T0", "A1", "A2", "B5", "A3", "B1", "B2", "B3", "B4", "C1", "C2"],
+        expected: { ms: 53.35, tps: 18.74, days: 29.2 },
         summary:
-          "Decode-only path; keeps IQ3_XXS and ~3.0 GiB RSS. A4/A5 chunked prefill are withdrawn after the 6a NO-GO; A3 GPU dense batching remains pending, so uncached prefill is not claimed."
+          "Decode path to 18.7 tok/s; keeps IQ3_XXS and ~3.0 GiB RSS. Includes the shipped 7a/7b GPU decode. A4/A5 chunked prefill are withdrawn after the 6a NO-GO; A3 GPU dense batching remains pending, so uncached prefill is not claimed."
       },
       {
         id: "endgame",
         name: "Linear RCO Endgame",
-        nodes: ["T0", "A1", "A2", "B1", "B2", "C1", "C2", "D1", "D2"],
-        expected: { ms: 30.5, tps: 32.8, days: 22.7 },
+        nodes: ["T0", "A1", "A2", "B5", "B1", "B2", "C1", "C2", "D1", "D2"],
+        expected: { ms: 27.05, tps: 36.97, days: 25.7 },
         summary:
-          "Replaces vpgather IQ* with imatrix linear K-quants. ~12.8-13.0 GiB RSS, ~2.35 PPL, ~1.9x the GGUF path."
+          "Replaces vpgather IQ* with imatrix linear K-quants. ~12.8-13.0 GiB RSS, ~2.35 PPL, ~2.0x the GGUF decode path."
       }
     ],
 

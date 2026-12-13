@@ -202,25 +202,6 @@ Gates: 170 passed, `make driver` G1.1 clean, `gpu_parity all` PASS,
 - The head's `silu_scale` on 256 values is still its own launch.
 - Expect ~0.1–0.2 ms more quiet; the remaining 325 launches are mostly GEMVs.
 
-## 7. Phase 7c prep (in progress, no code)
-
-C is held to read-only work while the host is loaded (loadavg ~12); any CPU A/B now
-would be noise. Two concrete questions are being checked before touching code:
-
-1. **AVX2 codegen.** `objdump -d` the IQ3_S, IQ2_S, and IQ3_XXS decoders in
-   `csrc/avx2_moe.c` to check for hidden register spills, how `gate` and `up` walk
-   `x_q8_k`, and whether `_mm_prefetch` of the next block or a fused dual-row
-   `gate`+`up` traversal reduces stalls versus Coffee Lake's `vpgather` port limit.
-2. **GPU closure.** After 7a/7b, list any remaining small-`n_out` (≤512) dense GEMVs
-   in GDN/QSA — e.g. `ssm_beta_alpha` `[2048,64]` (0.20 ms) and `attn_k/v`
-   `[2048,512]` — plus non-GEMV launch counts per layer, to confirm GPU tuning is
-   genuinely exhausted. Both shapes have `n_in = 2048 < 4096`, so 7a's
-   `n_out ≤512 && n_in ≥4096` dispatch does not cover them; they are small in
-   absolute cost.
-
-No code has been written for 7c. The change lands only when a quiet-host A/B can
-measure it against the current binary.
-
 ## 7. Phase 7c read-only prep — `moe_cpu` (design only, no code)
 
 Held until `loadavg < 1` for the A/B. Everything below is measurement + static

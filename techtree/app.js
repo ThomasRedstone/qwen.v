@@ -26,10 +26,11 @@
     B2: { x: 340, y: 216, w: 144, h: 52 },
     B3: { x: 340, y: 280, w: 144, h: 52 },
     B4: { x: 520, y: 280, w: 140, h: 52 },
-    B5: { x: 520, y: 216, w: 140, h: 52 },
+    B5: { x: 160, y: 280, w: 144, h: 52 },
     C1: { x: 160, y: 372, w: 144, h: 52 },
     C2: { x: 340, y: 372, w: 144, h: 52 },
     C3: { x: 340, y: 436, w: 144, h: 52 },
+    C4: { x: 160, y: 436, w: 144, h: 52 },
     D1: { x: 340, y: 532, w: 144, h: 52 },
     D2: { x: 520, y: 532, w: 140, h: 52 }
   };
@@ -49,7 +50,7 @@
   ];
 
   const state = {
-    completed: new Set(["T0", "A1", "A2"]),
+    completed: new Set(["T0", "A1", "A2", "B5"]),
     attempted: new Set(),
     selectedId: "T0",
     hoveredId: null,
@@ -1065,7 +1066,7 @@
   }
 
   function resetPath() {
-    state.completed = new Set(["T0", "A1", "A2"]);
+    state.completed = new Set(["T0", "A1", "A2", "B5"]);
     state.attempted.clear();
     state.selectedId = "T0";
     state.mode = "coding";
