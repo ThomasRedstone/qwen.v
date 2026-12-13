@@ -14,6 +14,9 @@ GTX 1050 Ti 4 GB + i7-8750H host. It shows:
 - **Branch E · model swap** for Swift Qwen4-35B-A3B: accuracy/token benchmarks,
   quant caveats, and the local adoption gates. It is a parallel artifact, not an
   additive node.
+- **Branch F · parallel engine** (`Topurrra/vkllm`): a separate C11 + Vulkan runtime,
+  scored as drop / freeze / incorporate / archive per sub-idea, with the byte-only
+  format, speculation, snapshot, and slab tables. Not a path node.
 
 ## Run
 
@@ -407,6 +410,38 @@ IQ3_XXS path. The release reports 26-54% fewer thinking tokens at xhigh and +0.1
 The swap is a fork: verify tokenizer/Engram/ngram compatibility, run
 `--gguf-check --validate`, measure local PPL/bench and decode tok/s on IQ3_S,
 re-profile the static expert pin set, and keep base IQ3_XXS as a fallback.
+
+## Branch F · parallel engine (vkllm)
+
+`Topurrra/vkllm` is a separate C11 + Vulkan engine for the same Qwen4-35B-A3B, not
+an additive node on this path. The 4 GB / 30 GB box is an unmeasured edge case for
+it, and its `.vklm` files (26.8-32.7 GB) do not fit the 22 GB free disk. Each
+sub-idea gets a verdict:
+
+| ID | Sub-idea | Verdict | Read |
+| --- | --- | --- | --- |
+| `F1` | vkllm 4 GB run | Drop | Use the existing GGUF IQ3_XXS (15.5 GB) + Q4_0 Engram `.bin` (11.5 GB), already on disk |
+| `F2` | Hot-expert cache | Drop | C2 wins: 0 extra VRAM, measured 24.18 -> 26.03 tok/s |
+| `F3` | MTP / DFlash2 | Freeze | Coupon collector: B=4 wakes 3.3-3.9x experts; break-even 3.3-3.9 accepted |
+| `F4` | imatrix Q3 / iq2_mix | Incorporate | Reimplement offline imatrix + per-layer allocation for R2/R3/D1; gate IQ2 on throttled AVX2 |
+| `F5` | Prefix snapshots | Incorporate | Pinned-RAM DeltaNet checkpoints + COW QSA KV; feeds A2 |
+| `F6` | Vulkan backend | Archive | GP107 has no cooperative-matrix; CUDA sm_61 already pulls 93.8 GB/s |
+
+The dashboard's **Branch F** panel shows four tables: byte-only format ceiling,
+fixed-slab Zipf hit rate, speculation expert amplification, and prefix snapshot
+budget. They are design targets and projections, not new local benchmarks.
+Corrections carried in the panel:
+
+- `16.18 GB/s` is the Q4_0/Q3_K shift-and-mask throughput; measured GGUF IQ3_XXS
+  is ~7.5 GB/s, so the IQ3_XXS row is a byte-only lower bound.
+- The C2 hit table is an upper bound; measured C2 is 24.18 -> 25.79 (K=8) / 26.03
+  (K=2) tok/s, and `sync_ms` rises 13.5-14.0 -> 16.0-18.9 ms as pinned work moves
+  onto the GPU critical path.
+- The current C2 slab is 1,440 Q3_K slots (~1,856 MiB), not a 2,430 MiB Q4_0 slab.
+- vkllm's ~3 GB dense footprint is the Q8 dense default (`--dense q4` shrinks it).
+- No LICENSE file: reimplement the public imatrix idea, do not copy code.
+- The snapshot copy (11-60 ms) is not the full warm TTFT (measured 6.13 s `.q4e` /
+  0.133 s GGUF).
 
 ## Validate
 

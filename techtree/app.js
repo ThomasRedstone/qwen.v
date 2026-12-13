@@ -942,6 +942,105 @@
       `</ol>`;
   }
 
+  function parallelVerdictClass(verdict) {
+    return {
+      drop: "verdict-drop",
+      freeze: "verdict-freeze",
+      incorporate: "verdict-incorporate",
+      archive: "verdict-archive"
+    }[verdict] || "";
+  }
+
+  function renderParallel() {
+    const par = data.parallel;
+    if (!par) return;
+    $("#parallelIntro").textContent = par.intro;
+
+    $("#parallelDisposition").innerHTML = par.disposition.map((row) =>
+      `<article class="verdict-card ${parallelVerdictClass(row.verdict)}">` +
+      `<div class="verdict-head">` +
+      `<span class="verdict-id">${esc(row.id)}</span>` +
+      `<span class="verdict-tag">${esc(row.verdict.toUpperCase())}</span>` +
+      `</div>` +
+      `<h3>${esc(row.name)}</h3>` +
+      `<p>${esc(row.action)}</p>` +
+      `</article>`
+    ).join("");
+
+    $("#parallelFormat").innerHTML =
+      `<h3>Byte-only format ceiling (all routed experts active)</h3>` +
+      `<p class="swap-note">active = MB/token, cpu = CPU-read ms at 16.18 GB/s, total adds the ~15 ms GPU term. Measured rows are the shipped engine; the rest are byte-only projections.</p>` +
+      `<div class="table-wrap"><table>` +
+      `<thead><tr><th>format</th><th>bpw</th><th>active MB/tok</th><th>cpu ms</th><th>total ms</th><th>tok/s</th><th>source</th></tr></thead><tbody>` +
+      par.formatTable.map((row) =>
+        `<tr>` +
+        `<td>${esc(row.format)}</td>` +
+        `<td>${esc(row.bpw)}</td>` +
+        `<td>${esc(row.active)}</td>` +
+        `<td>${esc(row.cpu)}</td>` +
+        `<td>${esc(row.total)}</td>` +
+        `<td>${esc(row.tps)}</td>` +
+        `<td class="${row.measured ? "alpha-good" : "muted"}">${row.measured ? "measured" : "projected"}</td>` +
+        `</tr>`
+      ).join("") +
+      `</tbody></table></div>`;
+
+    $("#parallelSlab").innerHTML =
+      `<h3>Fixed-2,430 MiB slab: format × slots × Zipf hit</h3>` +
+      `<p class="swap-note">A design target for R2/R3, not current C2 (1,440 Q3_K slots). Hit assumes Zipf α=0.70.</p>` +
+      `<div class="table-wrap"><table>` +
+      `<thead><tr><th>format</th><th>MiB/expert</th><th>slots</th><th>pool %</th><th>zipf hit</th><th>ddr4 MB/tok</th></tr></thead><tbody>` +
+      par.slab.map((row) =>
+        `<tr>` +
+        `<td>${esc(row.format)}</td>` +
+        `<td>${esc(row.expert)}</td>` +
+        `<td>${esc(row.slots)}</td>` +
+        `<td>${esc(row.pool)}</td>` +
+        `<td>${esc(row.hit)}</td>` +
+        `<td>${esc(row.ddr4)}</td>` +
+        `</tr>`
+      ).join("") +
+      `</tbody></table></div>`;
+
+    $("#parallelSpeculation").innerHTML =
+      `<h3>Speculation expert amplification (coupon collector)</h3>` +
+      `<p class="swap-note">Unique experts/layer for a B-token verify batch, top-8 routing. Break-even is accepted tokens needed to match B=1 DDR4 traffic.</p>` +
+      `<div class="table-wrap"><table>` +
+      `<thead><tr><th>batch B</th><th>uniform</th><th>skewed</th><th>hot</th><th>break-even</th></tr></thead><tbody>` +
+      par.speculation.map((row) =>
+        `<tr>` +
+        `<td>${esc(row.b)}</td>` +
+        `<td>${esc(row.uniform)}</td>` +
+        `<td>${esc(row.skewed)}</td>` +
+        `<td>${esc(row.hot)}</td>` +
+        `<td>${esc(row.breakEven)}</td>` +
+        `</tr>`
+      ).join("") +
+      `</tbody></table></div>`;
+
+    $("#parallelSnapshots").innerHTML =
+      `<h3>Prefix snapshot budget (DeltaNet + QSA)</h3>` +
+      `<p class="swap-note">MiB per cached prefix. DeltaNet/conv is fixed at 62.8 MiB; KV and indexer grow with context. Copy is PCIe transfer time from pinned RAM.</p>` +
+      `<div class="table-wrap"><table>` +
+      `<thead><tr><th>ctx</th><th>DeltaNet</th><th>QSA KV</th><th>indexer</th><th>total MiB</th><th>copy ms</th></tr></thead><tbody>` +
+      par.snapshots.map((row) =>
+        `<tr>` +
+        `<td>${esc(row.ctx)}</td>` +
+        `<td>${esc(row.delta)}</td>` +
+        `<td>${esc(row.kv)}</td>` +
+        `<td>${esc(row.index)}</td>` +
+        `<td>${esc(row.total)}</td>` +
+        `<td>${esc(row.copy)}</td>` +
+        `</tr>`
+      ).join("") +
+      `</tbody></table></div>`;
+
+    $("#parallelNotes").innerHTML =
+      `<h3>Corrections &amp; caveats</h3><ul class="parallel-notes">` +
+      par.notes.map((note) => `<li>${esc(note)}</li>`).join("") +
+      `</ul>`;
+  }
+
   function renderProgress() {
     const progress = data.progress;
     if (!progress) return;
@@ -1040,6 +1139,7 @@
     renderTraps();
     renderRescues();
     renderSwap();
+    renderParallel();
     writeHash();
     notice = "";
   }

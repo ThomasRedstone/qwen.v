@@ -991,6 +991,57 @@
       ]
     },
 
+    parallel: {
+      title: "Branch F · Parallel engine (vkllm)",
+      intro:
+        "Topurrra/vkllm is a separate C11 + Vulkan engine for the same Qwen4-35B-A3B, not an additive node. Verdict on this host: archive F1/F6, drop F2, freeze F3, take only F4 (offline imatrix) and F5 (pinned-RAM snapshots). The 4 GB / 30 GB box is an unmeasured edge case for vkllm, and its 26.8–32.7 GB .vklm files do not fit the 22 GB free disk.",
+      disposition: [
+        { id: "F1", name: "vkllm 4 GB run", verdict: "drop", action: "Use the existing GGUF IQ3_XXS (15.5 GB) + Q4_0 Engram .bin (11.5 GB), already on disk. The .vklm path needs 26.8–32.7 GB and a Heretic model." },
+        { id: "F2", name: "Hot-expert cache", verdict: "drop", action: "C2 wins: 0 extra VRAM and a measured 24.18→26.03 tok/s. vkllm disables its cache at 4 GB because its Q8 dense part leaves no room." },
+        { id: "F3", name: "MTP / DFlash2", verdict: "freeze", action: "MoE coupon-collector: B=4 wakes 3.3–3.9x experts; break-even 3.3–3.9 accepted tokens. vkllm's own Qwen4 DFlash2 on a 4-core laptop is 5.4→5.1 w/s. Revisit only if C2 hits ≥60% on the draft batch." },
+        { id: "F4", name: "imatrix Q3 / iq2_mix", verdict: "incorporate", action: "Reimplement the offline imatrix scorer + per-layer allocation for R2/R3/D1. Target Q3_K; gate IQ2 on throttled AVX2 microbenchmarks. Do not copy code (no LICENSE)." },
+        { id: "F5", name: "Prefix snapshots", verdict: "incorporate", action: "Pinned-RAM DeltaNet checkpoints + COW QSA KV. A2.1 already stores token-keyed snapshots; boundary checkpoints cut host RAM." },
+        { id: "F6", name: "Vulkan backend", verdict: "archive", action: "GP107 has Vulkan 1.2 but no cooperative-matrix tensor cores; the CUDA sm_61 kernels already pull 93.8 GB/s and the 35 ms DDR4 wall is unchanged." }
+      ],
+      formatTable: [
+        { format: "Q4_0", bpw: "4.50", active: "566.2", cpu: "35.0", total: "50.0", tps: "20.0", measured: true },
+        { format: "Q3_K / IQ3_S", bpw: "3.44", active: "432.5", cpu: "26.7", total: "41.7", tps: "24.0", measured: true },
+        { format: "IQ3_XXS", bpw: "3.06", active: "385.4", cpu: "23.8", total: "38.8", tps: "25.8", measured: false },
+        { format: "IQ2_S", bpw: "2.56", active: "322.4", cpu: "19.9", total: "34.9", tps: "28.6", measured: false },
+        { format: "IQ2_XS", bpw: "2.31", active: "291.0", cpu: "18.0", total: "33.0", tps: "30.3", measured: false },
+        { format: "IQ2_XXS", bpw: "2.06", active: "259.5", cpu: "16.0", total: "31.0", tps: "32.2", measured: false }
+      ],
+      speculation: [
+        { b: "1", uniform: "8.0", skewed: "8.0", hot: "8.0", breakEven: "1.00" },
+        { b: "2", uniform: "15.8", skewed: "15.5", hot: "15.0", breakEven: "1.88–1.97" },
+        { b: "4", uniform: "30.5", skewed: "29.1", hot: "26.5", breakEven: "3.31–3.82" },
+        { b: "8", uniform: "57.4", skewed: "51.6", hot: "42.0", breakEven: "5.25–7.18" }
+      ],
+      snapshots: [
+        { ctx: "2,048", delta: "62.8", kv: "21.2", index: "5.0", total: "89.1", copy: "~11" },
+        { ctx: "4,096", delta: "62.8", kv: "42.5", index: "10.0", total: "115.3", copy: "~14" },
+        { ctx: "8,192", delta: "62.8", kv: "85.0", index: "20.0", total: "167.8", copy: "~21" },
+        { ctx: "32,768", delta: "62.8", kv: "340.0", index: "80.0", total: "482.8", copy: "~60" }
+      ],
+      slab: [
+        { format: "Q4_0", expert: "1.688", slots: "1,440", pool: "14.1", hit: "47.4", ddr4: "297.8" },
+        { format: "Q3_K / IQ3_S", expert: "1.289", slots: "1,885", pool: "18.4", hit: "52.9", ddr4: "203.9" },
+        { format: "IQ3_XXS", expert: "1.148", slots: "2,115", pool: "20.7", hit: "55.0", ddr4: "173.3" },
+        { format: "IQ2_S", expert: "0.961", slots: "2,528", pool: "24.7", hit: "59.4", ddr4: "131.0" },
+        { format: "IQ2_XS", expert: "0.867", slots: "2,802", pool: "27.4", hit: "61.9", ddr4: "111.0" }
+      ],
+      notes: [
+        "16.18 GB/s is the Q4_0/Q3_K shift-and-mask throughput. The measured .q4e Q3_K cpu_moe is 25.1 ms (≈17.2 GB/s); GGUF IQ3_XXS is ~36–40 ms (≈7.5 GB/s), so the IQ3_XXS row above is a byte-only lower bound, not the engine.",
+        "The C2 hit table is an upper bound. Measured C2 on .q4e is 24.18→25.79 (K=8)/26.03 (K=2) tok/s, not 30–41 tok/s; sync_ms rises 13.5–14.0→16.0–18.9 ms as pinned work moves onto the GPU critical path.",
+        "The current .q4e C2 slab is 1,440 Q3_K slots (~1,856 MiB), not a 2,430 MiB Q4_0 slab. The 1,885/2,115/2,528 slot counts are a fixed-byte-budget design target for R2/R3, not current C2 behavior.",
+        "vkllm's ~3 GB dense footprint is Q8 dense (converter default); --dense q4 shrinks it. The ~1.55 GB VRAM tax is avoidable only with a re-conversion.",
+        "The repo has no LICENSE file. Do not copy requant.py or kernel code; reimplement the public imatrix idea or ask the author.",
+        "The MTP break-even ignores the draft layer and GPU verify cost. Both the coupon-collector math and vkllm's own Qwen4 DFlash2 result (5.4→5.1 w/s on a 4-core laptop) say freeze.",
+        "The snapshot copy (11–60 ms) is not the full warm TTFT; measured A2 warm restore is 6.13 s (.q4e) / 0.133 s (GGUF), including prefix matching and state reload.",
+        "F1 replacement: the existing GGUF IQ3_XXS + Q4_0 Engram .bin is already on disk and the GGUF engine loads the .bin (dual-format), so it needs no new model or download."
+      ]
+    },
+
     traps: [
       {
         id: "A6",
