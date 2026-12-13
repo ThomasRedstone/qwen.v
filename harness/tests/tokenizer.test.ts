@@ -50,6 +50,13 @@ describe("Qwen4 BPE encoder", () => {
     expect(tokenizer!.decode([248068, 19290, 248069])).toBe("<think>reason</think>");
   });
 
+  it.skipIf(!available)("exposes added tokens for the injection guard", () => {
+    const tokens = tokenizer!.addedTokens;
+    expect(tokens).toContain("<|im_start|>");
+    expect(tokens).toContain("<|image_pad|>");
+    expect(tokens).toContain("<|file_sep|>");
+  });
+
   it.skipIf(!available)("tokenizes the rendered chat prompt and prefill", () => {
     const thinking = prepareChatRequest(
       { model: "qwen4-test", messages: [{ role: "user", content: "Hi" }] },

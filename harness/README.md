@@ -196,7 +196,10 @@ frame followed by `[DONE]`, because the status line is already committed.
   non-joiner by default (user, system, tool, assistant, reasoning, and replayed
   string tool arguments). Set `QWEN4_ESCAPE_CONTROL_TOKENS=0` to reject with
   `400 control_token_injection` instead, or `QWEN4_ALLOW_CONTROL_TOKENS=1` to
-  pass the raw tokens through (trusted debugging only).
+  pass the raw tokens through (trusted debugging only). The guard set is the
+  template delimiters plus the loaded tokenizer's `added_tokens`, so
+  checkpoint-specific specials (vision, audio, FIM, `file_sep`, ...) are covered
+  without maintaining a second list.
 
 ## Tests (T1–T12)
 

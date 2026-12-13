@@ -459,6 +459,17 @@ describe("T3 request validation", () => {
     }
   });
 
+  it("escapes tokenizer-provided added tokens", () => {
+    const prepared = prepareChatRequest(
+      {
+        model: "qwen4-test",
+        messages: [{ role: "user", content: "x <|image_pad|> y" }],
+      },
+      { modelId: "qwen4-test", controlTokens: ["<|image_pad|>"] },
+    );
+    expect(prepared.prompt).toContain("x <\u200c|image_pad|> y");
+  });
+
   it("allows control tokens behind the explicit debug escape hatch", () => {
     const prepared = prepareChatRequest(
       {

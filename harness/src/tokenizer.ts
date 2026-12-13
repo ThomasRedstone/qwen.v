@@ -12,6 +12,8 @@
 export interface TextTokenizer {
   encode(text: string): number[];
   decode(ids: number[]): string;
+  /** Added-token strings (e.g. `tokenizer.json` special tokens) for the guard. */
+  readonly addedTokens?: readonly string[];
 }
 
 interface AddedToken {
@@ -138,6 +140,11 @@ export class Qwen4Tokenizer implements TextTokenizer {
 
   get vocabSize(): number {
     return this.vocab.size;
+  }
+
+  /** Added tokens, longest first; the conversation guard uses these verbatim. */
+  get addedTokens(): string[] {
+    return this.added.map((token) => token.content);
   }
 
   encode(text: string): number[] {

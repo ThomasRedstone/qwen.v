@@ -139,6 +139,8 @@ export interface Qwen4TemplateOptions {
   allowControlTokens?: boolean;
   /** Neutralize reserved tokens in free-form text instead of rejecting it. */
   escapeControlTokens?: boolean;
+  /** Extra reserved strings to escape (e.g. the tokenizer's added tokens). */
+  controlTokens?: readonly string[];
   guardToolResults?: boolean;
   rejectToolSchemaRequired?: boolean;
   addGenerationPrompt?: boolean;
@@ -274,19 +276,35 @@ function normalizeToolCalls(value: unknown, where: string): NormalizedToolCall[]
   return out;
 }
 
-function escapeControlTokensIn(text: string): string {
-  // A zero-width non-joiner after `<` keeps the text readable but prevents the
-  // tokenizer's added-token matcher from emitting the real control id.
+function escapeControlTokensIn(text: string, tokens: readonly string[] = CONTROL_TOKENS): string {
+  // A zero-width non-joiner after the first character keeps the text readable
+  // but prevents the tokenizer's added-token matcher from emitting the real id.
   let out = text;
-  for (const token of CONTROL_TOKENS) {
-    out = out.split(token).join(`<\u200c${token.slice(1)}`);
+  for (const token of tokens) {
+    if (token === "") continue;
+    out = out.split(token).join(`${token[0]}\u200c${token.slice(1)}`);
   }
   return out;
+}
+
+/**
+ * Union of the template delimiters and the checkpoint's added tokens, longest
+ * first so overlapping markers are replaced atomically. Deriving the second
+ * half from `tokenizer.json` means new specials (vision/audio/FIM/...) are
+ * guarded without editing a hardcoded list.
+ */
+function mergeControlTokens(extra: readonly string[] | undefined): string[] {
+  const all = new Set<string>(CONTROL_TOKENS);
+  for (const token of extra ?? []) {
+    if (token !== "") all.add(token);
+  }
+  return [...all].sort((a, b) => b.length - a.length);
 }
 
 interface ControlTokenPolicy {
   allowControlTokens: boolean;
   escapeControlTokens: boolean;
+  controlTokens: readonly string[];
   warn: (message: string) => void;
 }
 
@@ -299,7 +317,7 @@ interface ControlTokenPolicy {
  */
 function sanitizeControlTokens(text: string, where: string, opts: ControlTokenPolicy): string {
   if (opts.allowControlTokens) return text;
-  const hit = CONTROL_TOKENS.find((token) => text.includes(token));
+  const hit = opts.controlTokens.find((token) => text.includes(token));
   if (hit === undefined) return text;
   if (!opts.escapeControlTokens) {
     throw new HttpError(
@@ -311,7 +329,7 @@ function sanitizeControlTokens(text: string, where: string, opts: ControlTokenPo
     );
   }
   opts.warn(`${where}: escaped reserved control token(s) in free-form text`);
-  return escapeControlTokensIn(text);
+  return escapeControlTokensIn(text, opts.controlTokens);
 }
 
 function normalizeMessages(
@@ -320,6 +338,7 @@ function normalizeMessages(
     guardToolResults: boolean
     allowControlTokens: boolean
     escapeControlTokens: boolean
+    controlTokens: readonly string[]
     rejectRequired: boolean
     warn: (message: string) => void
   },
@@ -787,12 +806,14 @@ export function prepareChatRequest(
   // QWEN4_ESCAPE_CONTROL_TOKENS=0 to restore the strict 400.
   const escapeControlTokens =
     options.escapeControlTokens ?? process.env["QWEN4_ESCAPE_CONTROL_TOKENS"] !== "0";
+  const controlTokens = mergeControlTokens(options.controlTokens);
   const guardToolResults = options.guardToolResults ?? true;
 
   const messages = normalizeMessages(req["messages"], {
     guardToolResults,
     allowControlTokens,
     escapeControlTokens,
+    controlTokens,
     rejectRequired: options.rejectToolSchemaRequired ?? false,
     warn,
   });

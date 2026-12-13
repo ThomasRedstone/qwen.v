@@ -354,6 +354,7 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
       maxCtx,
       allowControlTokens: config.allowControlTokens,
       guardToolResults: config.guardToolResults,
+      controlTokens: tokenizer?.addedTokens,
       defaultThinking,
     };
     const prepared = prepareChatRequest(body, templateOptions);
