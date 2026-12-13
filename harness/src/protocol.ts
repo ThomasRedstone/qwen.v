@@ -180,7 +180,15 @@ export interface PrefixFrame {
   budget_bytes: number;
 }
 
-export type CacheAction = "state" | "snap" | "load" | "pin" | "unpin" | "drop" | "clear";
+export type CacheAction =
+  | "state"
+  | "snap"
+  | "load"
+  | "pin"
+  | "unpin"
+  | "drop"
+  | "clear"
+  | "purge";
 
 /** Gateway -> engine control command; handled between generate requests. */
 export interface CacheCommandFrame {
@@ -188,6 +196,18 @@ export interface CacheCommandFrame {
   cmd_id: string;
   action: CacheAction;
   slot?: number;
+  id?: string;
+}
+
+export interface DiskSnapInfo {
+  id: string;
+  pos: number;
+  system: boolean;
+  pinned: boolean;
+  bytes: number;
+  created: number;
+  mtime: number;
+  tokens: number;
 }
 
 /** Engine -> gateway snapshot state, both as a command ack and after auto-capture. */
@@ -203,6 +223,11 @@ export interface CacheStateFrame {
   budget_bytes: number;
   live_pos: number;
   cached: number;
+  disk_snapshots: DiskSnapInfo[];
+  disk_count: number;
+  disk_bytes: number;
+  disk_budget_bytes: number;
+  disk_dir: string;
 }
 
 export interface DoneFrame {

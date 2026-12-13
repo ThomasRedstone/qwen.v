@@ -146,7 +146,7 @@ export class FakeEngine implements InferenceEngine {
   connected = true;
   readonly requests: Array<{ reqId: string; params: GenerateParams }> = [];
   readonly cancels: string[] = [];
-  readonly cacheCalls: Array<{ action: CacheAction; slot?: number }> = [];
+  readonly cacheCalls: Array<{ action: CacheAction; slot?: number; id?: string }> = [];
   cacheResult: CacheStateFrame = {
     op: "cache_state",
     cmd_id: "",
@@ -159,6 +159,11 @@ export class FakeEngine implements InferenceEngine {
     budget_bytes: 0,
     live_pos: 0,
     cached: 0,
+    disk_snapshots: [],
+    disk_count: 0,
+    disk_bytes: 0,
+    disk_budget_bytes: 0,
+    disk_dir: "",
   };
   script: FakeScript;
 
@@ -193,8 +198,8 @@ export class FakeEngine implements InferenceEngine {
     this.cancels.push(reqId);
   }
 
-  async cache(action: CacheAction, slot?: number): Promise<CacheStateFrame> {
-    this.cacheCalls.push({ action, ...(slot === undefined ? {} : { slot }) });
+  async cache(action: CacheAction, slot?: number, id?: string): Promise<CacheStateFrame> {
+    this.cacheCalls.push({ action, ...(slot === undefined ? {} : { slot }), ...(id === undefined ? {} : { id }) });
     return { ...this.cacheResult, cmd_id: `fake-${this.cacheCalls.length}`, action };
   }
 

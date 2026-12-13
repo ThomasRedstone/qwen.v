@@ -46,7 +46,7 @@ export interface InferenceEngine {
   generate(reqId: string, params: GenerateParams, handlers: GenerateHandlers): void;
   cancel(reqId: string): void;
   /** Snapshot control; resolves with the engine's full cache state. */
-  cache(action: CacheAction, slot?: number): Promise<CacheStateFrame>;
+  cache(action: CacheAction, slot?: number, id?: string): Promise<CacheStateFrame>;
   close(): void;
   waitForReady?(timeoutMs?: number): Promise<EngineMeta>;
 }
@@ -192,7 +192,7 @@ export class EngineClient implements InferenceEngine {
     }
   }
 
-  cache(action: CacheAction, slot?: number): Promise<CacheStateFrame> {
+  cache(action: CacheAction, slot?: number, id?: string): Promise<CacheStateFrame> {
     if (this.socket === null) {
       return Promise.reject(new HttpError(503, "engine_unavailable", "engine is not connected"));
     }
@@ -202,6 +202,7 @@ export class EngineClient implements InferenceEngine {
       cmd_id: cmdId,
       action,
       ...(slot === undefined ? {} : { slot }),
+      ...(id === undefined || id === "" ? {} : { id }),
     };
     return new Promise<CacheStateFrame>((resolve, reject) => {
       const timer = setTimeout(() => {

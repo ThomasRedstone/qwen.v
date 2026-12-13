@@ -139,6 +139,40 @@ fn (mut m Model) run_uds_request(mut server uds.Server, req uds.GenerateRequest)
 fn (mut m Model) handle_cache_command(mut server uds.Server, cmd uds.CacheCommand) {
 	mut ok := true
 	mut err_msg := ''
+	if cmd.id != '' {
+		match cmd.action {
+			'load' {
+				m.load_disk_snapshot(cmd.id) or {
+					ok = false
+					err_msg = err.str()
+				}
+			}
+			'pin' {
+				m.prefix.disk_pin(cmd.id, true) or {
+					ok = false
+					err_msg = err.str()
+				}
+			}
+			'unpin' {
+				m.prefix.disk_pin(cmd.id, false) or {
+					ok = false
+					err_msg = err.str()
+				}
+			}
+			'drop' {
+				m.prefix.disk_delete(cmd.id) or {
+					ok = false
+					err_msg = err.str()
+				}
+			}
+			else {
+				ok = false
+				err_msg = 'unknown disk action ${cmd.action}'
+			}
+		}
+		server.send_cache_state(cache_state(&m.prefix, cmd.cmd_id, ok, err_msg, cmd.action, m.pos))
+		return
+	}
 	match cmd.action {
 		'state' {}
 		'snap' {
@@ -173,6 +207,9 @@ fn (mut m Model) handle_cache_command(mut server uds.Server, cmd uds.CacheComman
 		}
 		'clear' {
 			m.cache_clear_snapshots()
+		}
+		'purge' {
+			m.prefix.disk_purge_unpinned()
 		}
 		else {
 			ok = false
@@ -246,6 +283,7 @@ fn run_uds_session(core string, tokenizer_path string, threads int, socket_path 
 		eng.close()
 		exit(1)
 	}
+	init_kv_disk(mut m.prefix, 'qwen4-35b-a3b', 'Q3_K', m.arena.plan.ctx, core, has_engram)
 	if os.getenv('QWEN4_PREFIX_SELFTEST') == '1' {
 		run_prefix_selftest(mut m) or {
 			println('PREFIX SELFTEST FAIL: ${err}')
@@ -457,6 +495,40 @@ fn run_uds_gguf_request(mut server uds.Server, mut rt GgufRuntime, req uds.Gener
 fn (mut rt GgufRuntime) handle_cache_command(mut server uds.Server, cmd uds.CacheCommand) {
 	mut ok := true
 	mut err_msg := ''
+	if cmd.id != '' {
+		match cmd.action {
+			'load' {
+				rt.load_disk_snapshot(cmd.id) or {
+					ok = false
+					err_msg = err.str()
+				}
+			}
+			'pin' {
+				rt.prefix.disk_pin(cmd.id, true) or {
+					ok = false
+					err_msg = err.str()
+				}
+			}
+			'unpin' {
+				rt.prefix.disk_pin(cmd.id, false) or {
+					ok = false
+					err_msg = err.str()
+				}
+			}
+			'drop' {
+				rt.prefix.disk_delete(cmd.id) or {
+					ok = false
+					err_msg = err.str()
+				}
+			}
+			else {
+				ok = false
+				err_msg = 'unknown disk action ${cmd.action}'
+			}
+		}
+		server.send_cache_state(cache_state(&rt.prefix, cmd.cmd_id, ok, err_msg, cmd.action, rt.pos))
+		return
+	}
 	match cmd.action {
 		'state' {}
 		'snap' {
@@ -491,6 +563,9 @@ fn (mut rt GgufRuntime) handle_cache_command(mut server uds.Server, cmd uds.Cach
 		}
 		'clear' {
 			rt.cache_clear_snapshots()
+		}
+		'purge' {
+			rt.prefix.disk_purge_unpinned()
 		}
 		else {
 			ok = false
@@ -544,6 +619,7 @@ fn run_uds_gguf_session(core string, tokenizer_path string, threads int, socket_
 		println('prefix cache init failed: ${err}')
 		exit(1)
 	}
+	init_kv_disk(mut rt.prefix, 'qwen4-35b-a3b-iq3_xxs', 'IQ3_XXS', rt.ctx_cap, core, engram != '-')
 	mut server := uds.new_server(uds.Config{
 		socket_path:    socket_path
 		tokenizer_path: tokenizer_path

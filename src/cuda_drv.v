@@ -352,7 +352,7 @@ fn kv_name(q4 bool) string {
 // ------------------------------------------------------------------- cli
 
 fn usage() {
-	print('usage: qwen4_gp107 [--plan [free_mib ...]] [--mem-plan [free_mib ...]] [--host-check [quant]] [--probe] [--selftest] [--test-engram [dir]] [--load-check [core]] [--ple-rows <pos> <s0..s7>] [--rng-check [seed]] [--gpu-smoke] [--bench-gemv [iters]] [--gen <core> <ids> <n> [temp] [theta] [stop]] [--prefill <core> <ids> <n> [temp] [theta] [stop]] [--serve [core] [threads]] [--serve-uds [core] [tokenizer.bin] [threads] [socket]] [--uds-echo [socket] [tokenizer.bin]] [--allow-swap] [--bench-pcie [n]] [--profile-stages <core> <ids> <n> [temp]] [--version]')
+	print('usage: qwen4_gp107 [--plan [free_mib ...]] [--mem-plan [free_mib ...]] [--host-check [quant]] [--probe] [--selftest] [--test-engram [dir]] [--test-kv-disk [dir]] [--load-check [core]] [--ple-rows <pos> <s0..s7>] [--rng-check [seed]] [--gpu-smoke] [--bench-gemv [iters]] [--gen <core> <ids> <n> [temp] [theta] [stop]] [--prefill <core> <ids> <n> [temp] [theta] [stop]] [--serve [core] [threads]] [--serve-uds [core] [tokenizer.bin] [threads] [socket]] [--uds-echo [socket] [tokenizer.bin]] [--allow-swap] [--bench-pcie [n]] [--profile-stages <core> <ids> <n> [temp]] [--version]')
 }
 
 fn cmd_plan(rest []string) {
@@ -484,6 +484,7 @@ fn main() {
 		'--probe' { cmd_probe() }
 		'--selftest' { cmd_selftest() }
 		'--test-engram' { cmd_test_engram(args[2..]) }
+		'--test-kv-disk' { cmd_test_kv_disk(args[2..]) }
 		'--load-check' { cmd_load_check(args[2..]) }
 		'--ple-rows' { cmd_ple_rows(args[2..]) }
 		'--rng-check' { cmd_rng_check(args[2..]) }

@@ -480,6 +480,11 @@ describe("T12 HUD + telemetry websocket", () => {
       budget_bytes: 2048,
       live_pos: 3814,
       cached: 3814,
+      disk_snapshots: [],
+      disk_count: 0,
+      disk_bytes: 0,
+      disk_budget_bytes: 0,
+      disk_dir: "",
     };
     const gateway = await startGateway(engine);
 
@@ -499,6 +504,25 @@ describe("T12 HUD + telemetry websocket", () => {
     });
     expect(pin.status).toBe(200);
     expect(engine.cacheCalls[engine.cacheCalls.length - 1]).toEqual({ action: "pin", slot: 0 });
+
+    const load = await fetch(`${gateway.url}/control/cache`, {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({ action: "load", id: "turn-64-1a2b3c4d" }),
+    });
+    expect(load.status).toBe(200);
+    expect(engine.cacheCalls[engine.cacheCalls.length - 1]).toEqual({
+      action: "load",
+      id: "turn-64-1a2b3c4d",
+    });
+
+    const purge = await fetch(`${gateway.url}/control/cache`, {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({ action: "purge" }),
+    });
+    expect(purge.status).toBe(200);
+    expect(engine.cacheCalls[engine.cacheCalls.length - 1]).toEqual({ action: "purge" });
 
     const bad = await fetch(`${gateway.url}/control/cache`, {
       method: "POST",

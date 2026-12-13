@@ -82,6 +82,14 @@ pub mut:
 	index   prefix.Index
 	cached  []u32
 	snaps   [prefix.max_snapshots]PrefixSnapshot
+	// Disk warm tier (see kv_disk.v).
+	disk_dir     string
+	disk_fp      string
+	disk_budget  u64
+	disk_ttl     i64 // seconds; <= 0 disables TTL reaping
+	disk_enabled bool
+	disk_entries []DiskEntry
+	disk_bytes   u64
 }
 
 struct PrefixPlan {
@@ -156,17 +164,42 @@ pub fn cache_state(c &PrefixCache, cmd_id string, ok bool, err_msg string, actio
 			count++
 		}
 	}
+	mut disk := [64]uds.DiskSnapInfo{}
+	mut dcount := 0
+	if c.disk_enabled {
+		for e in c.disk_entries {
+			if dcount >= 64 {
+				break
+			}
+			disk[dcount] = uds.DiskSnapInfo{
+				id:      e.id
+				pos:     e.pos
+				system:  e.system
+				pinned:  e.pinned
+				bytes:   e.bytes
+				created: e.created
+				mtime:   e.mtime
+				tokens:  e.tokens.len
+			}
+			dcount++
+		}
+	}
 	return uds.CacheState{
-		cmd_id:         cmd_id
-		ok:             ok
-		error:          err_msg
-		action:         action
-		snapshots:      snaps
-		snapshot_count: count
-		slot_count:     prefix.max_snapshots
-		budget_bytes:   snapshot_region_bytes(c.sizes) * u64(prefix.max_snapshots)
-		live_pos:       live_pos
-		cached:         c.cached.len
+		cmd_id:            cmd_id
+		ok:                ok
+		error:             err_msg
+		action:            action
+		snapshots:         snaps
+		snapshot_count:    count
+		slot_count:        prefix.max_snapshots
+		budget_bytes:      snapshot_region_bytes(c.sizes) * u64(prefix.max_snapshots)
+		live_pos:          live_pos
+		cached:            c.cached.len
+		disk_snapshots:    disk
+		disk_count:        dcount
+		disk_bytes:        c.disk_bytes
+		disk_budget_bytes: c.disk_budget
+		disk_dir:          c.disk_dir
 	}
 }
 
@@ -478,6 +511,7 @@ fn (mut m Model) take_prefix_snapshot(pos int, system bool, tokens []u32) ! {
 	} else {
 		snap.dyn_ok = false
 	}
+	m.prefix.disk_write(slot) or { println('prefix: disk snapshot skipped: ${err}') }
 }
 
 fn (mut m Model) restore_prefix_snapshot(slot int) ! {
@@ -545,6 +579,21 @@ fn (mut m Model) prepare_prefix(new_ids []u32) !PrefixPlan {
 		plan.hit = plan.start
 		plan.restored = true
 		return plan
+	}
+	// No RAM snapshot matched: try the warm tier. A hit here is the difference
+	// between a cold multi-minute prefill and one disk read after a restart.
+	if idx := m.prefix.disk_find_match(new_ids, limit) {
+		pos := m.restore_disk_entry(idx) or {
+			println('prefix: disk restore failed: ${err}')
+			0
+		}
+		if pos > 0 {
+			plan.start = pos
+			plan.hit = pos
+			plan.lcp = pos
+			plan.restored = true
+			return plan
+		}
 	}
 
 	m.reset_session()!

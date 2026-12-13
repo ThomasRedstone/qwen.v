@@ -133,15 +133,39 @@ fn test_cache_command_roundtrip() ! {
 	assert event.cmd.cmd_id == 'c1'
 	assert event.cmd.action == 'pin'
 	assert event.cmd.slot == 1
+	assert event.cmd.id == ''
 
+	// Disk-tier actions target a snapshot id instead of a RAM slot.
+	c.write_string('{"op":"cache","cmd_id":"c2","action":"load","id":"turn-64-1a2b3c4d"}\n')!
+	event2 := s.next_event() or { panic('no second event') }
+	assert event2.kind == .command
+	assert event2.cmd.action == 'load'
+	assert event2.cmd.id == 'turn-64-1a2b3c4d'
+
+	mut disk := [64]DiskSnapInfo{}
+	disk[0] = DiskSnapInfo{
+		id:      'turn-64-1a2b3c4d'
+		pos:     64
+		system:  false
+		pinned:  true
+		bytes:   443
+		created: 1700000000
+		mtime:   1700000001
+		tokens:  64
+	}
 	s.send_cache_state(CacheState{
-		cmd_id:         'c1'
-		ok:             true
-		action:         'pin'
-		slot_count:     2
-		budget_bytes:   1024
-		live_pos:       100
-		cached:         100
+		cmd_id:            'c1'
+		ok:                true
+		action:            'pin'
+		slot_count:        2
+		budget_bytes:      1024
+		live_pos:          100
+		cached:            100
+		disk_snapshots:    disk
+		disk_count:        1
+		disk_bytes:        443
+		disk_budget_bytes: 2048
+		disk_dir:          '/tmp/qwen4-kv'
 	})
 	line := read_line(mut c)
 	assert line.contains('"op":"cache_state"')
@@ -149,6 +173,12 @@ fn test_cache_command_roundtrip() ! {
 	assert line.contains('"ok":true')
 	assert line.contains('"slot_count":2')
 	assert line.contains('"live_pos":100')
+	assert line.contains('"disk_count":1')
+	assert line.contains('"disk_bytes":443')
+	assert line.contains('"disk_budget_bytes":2048')
+	assert line.contains('"disk_dir":"/tmp/qwen4-kv"')
+	assert line.contains('"id":"turn-64-1a2b3c4d"')
+	assert line.contains('"tokens":64')
 }
 
 fn test_server_emits_meta_tokens_and_done() ! {

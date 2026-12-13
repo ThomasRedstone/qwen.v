@@ -83,12 +83,22 @@ released.
 ```
 
 Snapshot control, handled **between** generate requests. Actions: `state`,
-`snap`, `load`, `pin`, `unpin`, `drop`, `clear`. `snap` captures the current
-live token prefix; `load` restores a slot into live state and makes its prefix
-the live cache; `pin` protects a turn slot from eviction; `drop` frees one
-slot; `clear` frees all snapshots but keeps the live KV. The gateway rejects
-commands with HTTP 409 while a request is active, and every command is answered
-with `cache_state`.
+`snap`, `load`, `pin`, `unpin`, `drop`, `clear`, `purge`. `snap` captures the
+current live token prefix; `load` restores a slot into live state and makes its
+prefix the live cache; `pin` protects a turn slot from eviction; `drop` frees
+one RAM slot; `clear` frees all RAM snapshots but keeps the live KV; `purge`
+deletes every **unpinned** disk snapshot.
+
+RAM actions target a `slot`; disk actions target an `id` instead:
+
+```json
+{"op":"cache","cmd_id":"cache_01H...","action":"load","id":"turn-64-1a2b3c4d"}
+```
+
+When `id` is set, `load`/`pin`/`unpin`/`drop` operate on that persisted `.qkv`
+entry (restoring it into a RAM slot for `load`). The gateway rejects commands
+with HTTP 409 while a request is active, and every command is answered with
+`cache_state`.
 
 ## Engine → Bun
 
@@ -140,12 +150,18 @@ currently resident in host RAM.
 ### `cache_state`
 
 ```json
-{"op":"cache_state","cmd_id":"cache_01H...","ok":true,"error":"","action":"pin","snapshots":[{"slot":0,"pos":3814,"system":true,"pinned":false,"bytes":480000000}],"snapshot_count":1,"slot_count":2,"budget_bytes":960000000,"live_pos":13268,"cached":13268}
+{"op":"cache_state","cmd_id":"cache_01H...","ok":true,"error":"","action":"pin","snapshots":[{"slot":0,"pos":3814,"system":true,"pinned":false,"bytes":480000000}],"snapshot_count":1,"slot_count":2,"budget_bytes":960000000,"live_pos":13268,"cached":13268,"disk_snapshots":[{"id":"turn-64-1a2b3c4d","pos":64,"system":false,"pinned":false,"bytes":443000000,"created":1700000000,"mtime":1700000001,"tokens":64}],"disk_count":1,"disk_bytes":443000000,"disk_budget_bytes":2147483648,"disk_dir":"/home/john/.cache/qwen4/kv"}
 ```
 
 Ack for a `cache` command, and an unsolicited update after automatic turn
 capture (`cmd_id` is `""`, `action` is `"auto"`). `live_pos` is the model's
 current position; `cached` is the token-keyed live prefix length.
+
+The `snapshots`/`snapshot_*` fields describe the RAM tier. The `disk_*` fields
+describe the persistent warm tier: `disk_snapshots` lists up to 64 `.qkv`
+entries (`{id, pos, system, pinned, bytes, created, mtime, tokens}`),
+`disk_bytes`/`disk_budget_bytes` report usage against the configured cap, and
+`disk_dir` is the storage directory (empty when the tier is disabled).
 
 ### `tok`
 

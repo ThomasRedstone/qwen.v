@@ -386,6 +386,11 @@
       <div class="row"><span class="k">AUTO-SNAP</span><span class="v" id="kvSnapAt">—</span></div>
       <div class="k snap-head">SNAPSHOTS <span class="muted" id="snapMeta"></span></div>
       <div class="snap-list" id="snapList"><span class="muted">none resident</span></div>
+      <div class="k snap-head" style="margin-top:10px;display:flex;justify-content:space-between;align-items:center">
+        <span>DISK <span class="muted" id="diskMeta"></span></span>
+        <button id="diskPurge" type="button" disabled title="delete unpinned disk snapshots">PURGE</button>
+      </div>
+      <div class="snap-list" id="diskList"><span class="muted">none persisted</span></div>
       <div class="k" style="margin-top:8px" id="kvEvict">LAST RESET: none</div>
     </article>
 
@@ -482,6 +487,9 @@
   const snapMeta = $("snapMeta");
   const snapNow = $("snapNow");
   const snapClear = $("snapClear");
+  const diskList = $("diskList");
+  const diskMeta = $("diskMeta");
+  const diskPurge = $("diskPurge");
   let cacheState = null;
   let hudBusy = false;
   let engineLinked = false;
@@ -851,7 +859,7 @@
     const budget = src ? Number(src.budget_bytes || 0) : 0;
     const used = snaps.reduce((sum, sn) => sum + (Number(sn.bytes) || 0), 0);
     const budgetLabel = slots > 0
-      ? "SLOTS " + snaps.length + " / " + slots + " \u00b7 " +
+      ? "RAM " + snaps.length + " / " + slots + " \u00b7 " +
         (used / 1048576).toFixed(0) + " / " + (budget / 1048576).toFixed(0) + " MiB"
       : "—";
     const enabled = engineLinked && !hudBusy;
@@ -863,47 +871,101 @@
       snapList.replaceChildren(Object.assign(document.createElement("span"), {
         className: "muted", textContent: "none resident",
       }));
-      return;
+    } else {
+      const rows = snaps.map((sn) => {
+        const row = document.createElement("div");
+        row.className = "snap-item";
+        const label = document.createElement("span");
+        label.textContent = (sn.system ? "sys" : "turn") + "-" + formatter.format(sn.pos);
+        const meta = document.createElement("span");
+        meta.className = "muted";
+        meta.textContent = ((Number(sn.bytes) || 0) / 1048576).toFixed(0) + " MiB" +
+          (sn.pinned ? " \u00b7 PINNED" : "");
+        const acts = document.createElement("span");
+        acts.className = "acts";
+        const actions = [
+          ["LOAD", "load this RAM snapshot into live KV", () => cacheAction("load", { slot: sn.slot })],
+          [sn.pinned ? "UNPIN" : "PIN",
+            "protect this RAM snapshot from auto-eviction",
+            () => cacheAction(sn.pinned ? "unpin" : "pin", { slot: sn.slot })],
+          ["\u00d7", "free this RAM slot (disk copy stays)", () => cacheAction("drop", { slot: sn.slot })],
+        ];
+        for (const [text, title, action] of actions) {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.textContent = text;
+          b.title = title;
+          b.disabled = !enabled;
+          b.addEventListener("click", action);
+          acts.appendChild(b);
+        }
+        row.append(label, meta, acts);
+        return row;
+      });
+      snapList.replaceChildren(...rows);
+      snapMeta.textContent = snapError ? "ERR: " + snapError : budgetLabel;
     }
-    const rows = snaps.map((sn) => {
-      const row = document.createElement("div");
-      row.className = "snap-item";
-      const label = document.createElement("span");
-      label.textContent = (sn.system ? "sys" : "turn") + "-" + formatter.format(sn.pos);
-      const meta = document.createElement("span");
-      meta.className = "muted";
-      meta.textContent = ((Number(sn.bytes) || 0) / 1048576).toFixed(0) + " MiB" +
-        (sn.pinned ? " \u00b7 PINNED" : "");
-      const acts = document.createElement("span");
-      acts.className = "acts";
-      const actions = [
-        ["LOAD", "load this snapshot into the live KV", () => cacheAction("load", sn.slot)],
-        [sn.pinned ? "UNPIN" : "PIN",
-          "protect this snapshot from auto-eviction",
-          () => cacheAction(sn.pinned ? "unpin" : "pin", sn.slot)],
-        ["\u00d7", "free this snapshot", () => cacheAction("drop", sn.slot)],
-      ];
-      for (const [text, title, action] of actions) {
-        const b = document.createElement("button");
-        b.type = "button";
-        b.textContent = text;
-        b.title = title;
-        b.disabled = !enabled;
-        b.addEventListener("click", action);
-        acts.appendChild(b);
-      }
-      row.append(label, meta, acts);
-      return row;
-    });
-    snapList.replaceChildren(...rows);
-    snapMeta.textContent = snapError ? "ERR: " + snapError : budgetLabel;
+
+    const dsnaps = src && Array.isArray(src.disk_snapshots) ? src.disk_snapshots : [];
+    const dbytes = src ? Number(src.disk_bytes || 0) : 0;
+    const dbudget = src ? Number(src.disk_budget_bytes || 0) : 0;
+    diskMeta.textContent = dbudget > 0
+      ? dsnaps.length + " \u00b7 " + (dbytes / 1048576).toFixed(0) + " / " +
+        (dbudget / 1048576).toFixed(0) + " MiB"
+      : "—";
+    diskMeta.title = src && src.disk_dir ? src.disk_dir : "";
+    diskPurge.disabled = !enabled || !dsnaps.some((d) => !d.pinned);
+    if (dsnaps.length === 0) {
+      diskList.replaceChildren(Object.assign(document.createElement("span"), {
+        className: "muted", textContent: "none persisted",
+      }));
+    } else {
+      const rows = dsnaps.map((d) => {
+        const row = document.createElement("div");
+        row.className = "snap-item";
+        const label = document.createElement("span");
+        label.textContent = "[DSK] " + d.id;
+        label.title = d.id;
+        const meta = document.createElement("span");
+        meta.className = "muted";
+        meta.textContent = formatter.format(d.tokens || d.pos) + " tok \u00b7 " +
+          ((Number(d.bytes) || 0) / 1048576).toFixed(0) + " MiB" +
+          (d.pinned ? " \u00b7 PINNED" : "");
+        const acts = document.createElement("span");
+        acts.className = "acts";
+        const actions = [
+          ["LOAD", "restore this disk snapshot into live KV", () => cacheAction("load", { id: d.id })],
+          [d.pinned ? "UNPIN" : "PIN",
+            "protect this disk snapshot from LRU eviction",
+            () => cacheAction(d.pinned ? "unpin" : "pin", { id: d.id })],
+          ["\u00d7", "delete this disk snapshot", () => cacheAction("drop", { id: d.id })],
+        ];
+        for (const [text, title, action] of actions) {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.textContent = text;
+          b.title = title;
+          b.disabled = !enabled;
+          b.addEventListener("click", action);
+          acts.appendChild(b);
+        }
+        row.append(label, meta, acts);
+        return row;
+      });
+      diskList.replaceChildren(...rows);
+    }
   }
 
-  async function cacheAction(action, slot) {
+  async function cacheAction(action, target) {
+    const payload = { action };
+    if (target && typeof target === "object") {
+      if (target.slot !== undefined) payload.slot = target.slot;
+      if (target.id !== undefined) payload.id = target.id;
+    }
     const opts = {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ action, ...(slot === undefined ? {} : { slot }) }),
+      body: JSON.stringify(payload),
     };
     try {
       const res = await fetch(apiUrl("/control/cache"), opts);
@@ -1199,6 +1261,7 @@
   ctrlRestart.addEventListener("click", () => { void controlAction("restart"); });
   snapNow.addEventListener("click", () => { void cacheAction("snap"); });
   snapClear.addEventListener("click", () => { void cacheAction("clear"); });
+  diskPurge.addEventListener("click", () => { void cacheAction("purge"); });
   ctrlLogToggle.addEventListener("click", () => {
     const collapsed = ctrlLog.classList.toggle("collapsed");
     ctrlLogToggle.textContent = collapsed ? "LOGS \u25be" : "LOGS \u25b4";

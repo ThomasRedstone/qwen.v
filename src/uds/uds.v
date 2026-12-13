@@ -52,20 +52,38 @@ pub:
 	cmd_id string
 	action string
 	slot   int
+	id     string
 }
 
 pub struct CacheState {
 pub:
-	cmd_id         string
-	ok             bool
-	error          string
-	action         string
-	snapshots      [2]SnapInfo
-	snapshot_count int
-	slot_count     int
-	budget_bytes   u64
-	live_pos       int
-	cached         int
+	cmd_id            string
+	ok                bool
+	error             string
+	action            string
+	snapshots         [2]SnapInfo
+	snapshot_count    int
+	slot_count        int
+	budget_bytes      u64
+	live_pos          int
+	cached            int
+	disk_snapshots    [64]DiskSnapInfo
+	disk_count        int
+	disk_bytes        u64
+	disk_budget_bytes u64
+	disk_dir          string
+}
+
+pub struct DiskSnapInfo {
+pub:
+	id      string
+	pos     int
+	system  bool
+	pinned  bool
+	bytes   u64
+	created i64
+	mtime   i64
+	tokens  int
 }
 
 pub enum ServerEventKind {
@@ -195,6 +213,7 @@ struct WireFrame {
 	cmd_id            string
 	action            string
 	slot              int
+	id                string
 	prompt            string
 	prompt_ids        []u32
 	snapshot_at       int
@@ -486,6 +505,7 @@ fn (mut s Server) handle_line(line string) {
 				cmd_id: wf.cmd_id
 				action: wf.action
 				slot:   wf.slot
+				id:     wf.id
 			}
 			if s.cmd_ch.try_push(cmd) != .success {
 				s.send_cache_state(CacheState{
@@ -549,7 +569,16 @@ fn (mut s Server) write_frame(f Frame) {
 				snaps += '{"slot":${sn.slot},"pos":${sn.pos},"system":${sn.system},"pinned":${sn.pinned},"bytes":${sn.bytes}}'
 			}
 			snaps += ']'
-			'{"op":"cache_state","cmd_id":"${json_escape(f.cache.cmd_id)}","ok":${f.cache.ok},"error":"${json_escape(f.cache.error)}","action":"${json_escape(f.cache.action)}","snapshots":${snaps},"snapshot_count":${f.cache.snapshot_count},"slot_count":${f.cache.slot_count},"budget_bytes":${f.cache.budget_bytes},"live_pos":${f.cache.live_pos},"cached":${f.cache.cached}}\n'
+			mut disk := '['
+			for i in 0 .. f.cache.disk_count {
+				d := f.cache.disk_snapshots[i]
+				if i > 0 {
+					disk += ','
+				}
+				disk += '{"id":"${json_escape(d.id)}","pos":${d.pos},"system":${d.system},"pinned":${d.pinned},"bytes":${d.bytes},"created":${d.created},"mtime":${d.mtime},"tokens":${d.tokens}}'
+			}
+			disk += ']'
+			'{"op":"cache_state","cmd_id":"${json_escape(f.cache.cmd_id)}","ok":${f.cache.ok},"error":"${json_escape(f.cache.error)}","action":"${json_escape(f.cache.action)}","snapshots":${snaps},"snapshot_count":${f.cache.snapshot_count},"slot_count":${f.cache.slot_count},"budget_bytes":${f.cache.budget_bytes},"live_pos":${f.cache.live_pos},"cached":${f.cache.cached},"disk_snapshots":${disk},"disk_count":${f.cache.disk_count},"disk_bytes":${f.cache.disk_bytes},"disk_budget_bytes":${f.cache.disk_budget_bytes},"disk_dir":"${json_escape(f.cache.disk_dir)}"}\n'
 		}
 		.token {
 			if f.kv_hit_pct >= 0 {

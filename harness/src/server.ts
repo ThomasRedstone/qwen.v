@@ -54,7 +54,7 @@ const CORS_HEADERS: Record<string, string> = {
   "access-control-allow-methods": "GET, POST, OPTIONS",
 };
 
-const CACHE_ACTIONS = new Set(["state", "snap", "load", "pin", "unpin", "drop", "clear"]);
+const CACHE_ACTIONS = new Set(["state", "snap", "load", "pin", "unpin", "drop", "clear", "purge"]);
 
 export interface GatewayConfig {
   port?: number;
@@ -1073,9 +1073,11 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
         if (url.pathname === "/control/cache" && req.method === "POST") {
           let action = "";
           let slot: number | undefined;
+          let id: string | undefined;
           try {
-            const body = (await req.json()) as { action?: unknown; slot?: unknown } | null;
+            const body = (await req.json()) as { action?: unknown; slot?: unknown; id?: unknown } | null;
             if (body !== null && typeof body.action === "string") action = body.action;
+            if (body !== null && typeof body.id === "string" && body.id !== "") id = body.id;
             if (body !== null && body.slot !== undefined) {
               if (typeof body.slot !== "number" || !Number.isInteger(body.slot) || body.slot < 0) {
                 throw new HttpError(400, "invalid_slot", "slot must be a non-negative integer");
@@ -1100,7 +1102,7 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
               "snapshot control is idle-only; wait for the current request to finish",
             );
           }
-          const state = await engine.cache(action as CacheAction, slot);
+          const state = await engine.cache(action as CacheAction, slot, id);
           hub.cacheState(state);
           if (!state.ok) {
             throw new HttpError(

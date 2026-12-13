@@ -2458,6 +2458,7 @@ fn (mut rt GgufRuntime) take_prefix_snapshot(pos int, system bool, tokens []u32)
 	snap.rng = rt.rng
 	snap.tokens = tokens[0..pos].clone()
 	snap.valid = true
+	rt.prefix.disk_write(slot) or { println('prefix: disk snapshot skipped: ${err}') }
 }
 
 fn (mut rt GgufRuntime) restore_prefix_snapshot(slot int) ! {
@@ -2550,6 +2551,20 @@ fn (mut rt GgufRuntime) prepare_prefix(new_ids []u32) !PrefixPlan {
 		plan.hit = plan.start
 		plan.restored = true
 		return plan
+	}
+	// Warm-tier fallback: restore a matching disk snapshot after a restart.
+	if idx := rt.prefix.disk_find_match(new_ids, limit) {
+		pos := rt.restore_disk_entry(idx) or {
+			println('prefix: disk restore failed: ${err}')
+			0
+		}
+		if pos > 0 {
+			plan.start = pos
+			plan.hit = pos
+			plan.lcp = pos
+			plan.restored = true
+			return plan
+		}
 	}
 	rt.reset()!
 	plan.reset = true

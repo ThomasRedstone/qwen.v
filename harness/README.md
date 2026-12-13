@@ -58,13 +58,29 @@ also carry a body, `POST /control/engine/start {"core":"…"}`. The gateway spaw
 `bin/qwen4_serve` with `QWEN4_CORE`/`QWEN4_TOKENIZER_BIN` and streams its startup log
 (including `ctx=…`) into the card. Set `QWEN4_CONTROL=0` to disable this.
 
-The **KV / Sessions** card manages the engine's host-RAM snapshots: `SNAPSHOT`
-captures the current live prefix, each row has `LOAD` (restore into live state),
-`PIN`/`UNPIN` (protect from auto-eviction), and `×` (drop), and `CLEAR` drops
-all slots. This is idle-only: the gateway returns `409 engine_busy` during a
-generate. The same API is available at `GET /control/cache` and
-`POST /control/cache {"action":"snap|load|pin|unpin|drop|clear","slot":1}`.
-Snapshots remain process-local; a restart still starts with none.
+The **KV / Sessions** card manages the engine's snapshot cache in two tiers.
+The **SNAPSHOTS** list is host RAM: `SNAPSHOT` captures the current live prefix,
+each row has `LOAD` (restore into live state), `PIN`/`UNPIN` (protect from
+auto-eviction), and `×` (drop), and `CLEAR` drops all slots. The **DISK** list is
+the persistent warm tier: every `take_prefix_snapshot` also writes a `.qkv`
+file, each row targets a snapshot `id` with the same `LOAD`/`PIN`/`UNPIN`/`×`,
+and `PURGE` deletes all unpinned disk snapshots. This is idle-only: the gateway
+returns `409 engine_busy` during a generate. The same API is available at
+`GET /control/cache` and
+`POST /control/cache {"action":"snap|load|pin|unpin|drop|clear|purge","slot":1}`
+or `{"action":"load|pin|unpin|drop","id":"turn-64-1a2b3c4d"}`.
+
+RAM snapshots are process-local. Disk snapshots survive a restart and are
+restored automatically when no RAM slot matches, so switching Zed threads or
+restarting the engine resumes from a warm prefix. Each file carries a
+fingerprint (`model:quant:ctx:core-size:mtime`); after a rebuild or requantize,
+old files are hidden (not deleted). Unpinned snapshots are reaped by TTL (age
+since last use) and by LRU when the budget is exceeded; pinned ones are exempt.
+There is no compression. Set `QWEN4_KV_DIR` (default `$HOME/.cache/qwen4/kv`),
+`QWEN4_KV_MAX_MB` (default `2048`), `QWEN4_KV_TTL_H` (default `72`, `0`
+disables TTL), or `QWEN4_KV_DISK=0` to disable the tier. Run
+`bin/qwen4_serve --test-kv-disk [dir]` for a GPU-free
+write/read/CRC/fingerprint/pin/TTL selftest.
 
 Point an OpenAI-compatible agent at `http://127.0.0.1:8000/v1` with model id
 `qwen4-35b-a3b` (or whatever the engine reports in `meta.model_id`). If
@@ -123,6 +139,10 @@ Point an OpenAI-compatible agent at `http://127.0.0.1:8000/v1` with model id
 | `QWEN4_TOKENIZER_BIN` | `build/tokenizer.bin` | Engine detokenizer sidecar (not `QWEN4_TOKENIZER`) |
 | `QWEN4_THREADS` | `6` | Engine CPU threads |
 | `QWEN4_ALLOW_SWAP` | `1` | `0` omits `--allow-swap` from the spawn |
+| `QWEN4_KV_DIR` | `$HOME/.cache/qwen4/kv` | Persistent KV snapshot directory (warm tier) |
+| `QWEN4_KV_MAX_MB` | `2048` | Disk snapshot budget; LRU-evicts unpinned entries past it |
+| `QWEN4_KV_TTL_H` | `72` | Reap unpinned disk snapshots older than this many hours (`0` disables) |
+| `QWEN4_KV_DISK` | `1` | `0` disables the disk tier (RAM-only snapshots) |
 
 `createGateway()` also accepts overrides (`thinkOpen`, `thinkClose`,
 `defaultThinking`, `maxCtx`, `modelId`, `guardToolResults`,
