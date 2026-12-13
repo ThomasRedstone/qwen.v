@@ -629,6 +629,9 @@
   let cacheState = null;
   let logPolicy = null;
   let cachePollBusy = false;
+  let lastSessionSig = "";
+  let lastInspSig = "";
+  let pointerDown = false;
   let currentView = "f1";
   let selectedKey = "";
   let hudBusy = false;
@@ -1098,14 +1101,31 @@
       stale: isStale(e),
     }));
   }
+  // The in-flight turn is not a snapshot yet, but it should still appear in the
+  // session list and be selectable (SAVE SNAPSHOT is the only mutation).
+  function liveSessions() {
+    const s = lastFrame && lastFrame.session;
+    // Only an in-flight turn is "live"; a finished recent session is not.
+    if (!hudBusy || !s || s.tokens === undefined) return [];
+    const perSlot = cacheState && Number(cacheState.slot_count) > 0
+      ? Math.round(Number(cacheState.budget_bytes || 0) / Number(cacheState.slot_count)) : 0;
+    const prompt = Number((s.prefix && s.prefix.prompt) || s.prompt_tokens || 0);
+    const used = prompt + Number(s.tokens || 0);
+    return [{
+      kind: "live", key: "live:" + (s.req_id || "current"), slot: -1, id: "",
+      pos: used, system: false, pinned: false, bytes: perSlot, tokens: used,
+      mtime: 0, created: 0, stale: false, reqId: s.req_id || "", phase: s.phase || "",
+    }];
+  }
   function allSessions() {
-    return [...ramSessions(), ...diskSessions()];
+    return [...liveSessions(), ...ramSessions(), ...diskSessions()];
   }
   function selectedSession() {
     const all = allSessions();
     return all.find((s) => s.key === selectedKey) || null;
   }
   function sessionLabel(s) {
+    if (s.kind === "live") return "live " + (shortReq(s.reqId) || "turn");
     if (s.kind === "ram") return (s.system ? "sys" : "turn") + " @ " + formatter.format(s.pos) + " [RAM " + s.slot + "]";
     return s.id;
   }
@@ -1424,28 +1444,74 @@
   function updateActionDisabled() {
     const can = engineLinked && !hudBusy;
     const sel = selectedSession();
+    const live = sel !== null && sel.kind === "live";
     $("polPrune").disabled = !can;
     $("polPurge").disabled = !can || (cacheState ? Number(cacheState.disk_count || 0) === 0 : true);
     $("polDry").disabled = !cacheState;
-    $("sesNew").disabled = !can || !cacheState || Number(cacheState.cached || 0) === 0 && ramUsed() === 0;
+    $("sesNew").disabled = !can || !cacheState || (Number(cacheState.cached || 0) === 0 && ramUsed() === 0);
     $("inspSave").disabled = !can || !cacheState;
-    $("inspPin").disabled = !can || !sel;
-    $("inspDelete").disabled = !can || !sel;
+    $("inspPin").disabled = !can || !sel || live;
+    $("inspDelete").disabled = !can || !sel || live;
     $("inspOffload").hidden = !sel || sel.kind !== "ram";
     $("inspLoad").hidden = !sel || sel.kind !== "disk";
     $("inspOffload").disabled = !can;
     $("inspLoad").disabled = !can;
+    if (sel) $("inspPin").textContent = sel.pinned ? "UNPIN" : "PIN";
   }
 
-  function renderSessions() {
+  function updateLiveMetrics() {
+    const live = liveSessions();
+    if (live.length === 0) return;
+    for (const row of $("sesGroups").querySelectorAll(".session-row")) {
+      if (row.dataset.key !== live[0].key) continue;
+      const tok = row.querySelector(".tok");
+      if (tok) tok.textContent = formatter.format(live[0].tokens) + " tok";
+      const size = row.querySelector(".size");
+      if (size) size.textContent = Math.round(live[0].bytes / MIB) + " MiB";
+      const status = row.querySelector(".status");
+      if (status) status.textContent = "[LIVE] " + (live[0].phase || "LIVE");
+      return;
+    }
+  }
+
+  function renderSessions(force) {
     const filter = ($("sesSearch").value || "").trim().toLowerCase();
+    const live = liveSessions();
     const ram = ramSessions();
     const disk = diskSessions();
-    const activePinned = [...ram, ...disk.filter((s) => s.pinned && !s.stale)];
+    const activePinned = [...live, ...ram, ...disk.filter((s) => s.pinned && !s.stale)];
     const warm = disk.filter((s) => !s.pinned && !s.stale);
     const stale = disk.filter((s) => s.stale);
-    const match = (s) => !filter || sessionLabel(s).toLowerCase().includes(filter) || (s.id && s.id.toLowerCase().includes(filter));
 
+    // Keep a valid selection; default to the live turn, else the first snapshot.
+    const known = [...live, ...ram, ...disk].some((s) => s.key === selectedKey);
+    if (!known) {
+      selectedKey = live.length ? live[0].key
+        : ram.length ? ram[0].key
+        : disk.length ? disk[0].key : "";
+    }
+
+    // Diff so the list is not rebuilt on every ~10 Hz telemetry frame; rebuilding
+    // mid-click is what made rows impossible to select. The live turn's volatile
+    // counters are updated in place instead of forcing a rebuild.
+    const sig = JSON.stringify({
+      sel: selectedKey, filter,
+      rows: [
+        ...live.map((s) => [s.key, "live"]),
+        ...ram.map((s) => [s.key, s.pos, s.bytes, s.pinned]),
+        ...disk.map((s) => [s.key, s.pos, s.bytes, s.pinned, s.stale]),
+      ],
+    });
+    // Never rebuild while a pointer is held: replacing the row between
+    // mousedown and mouseup swallows the click.
+    if (!force && (sig === lastSessionSig || pointerDown)) {
+      updateLiveMetrics();
+      updateActionDisabled();
+      return;
+    }
+    lastSessionSig = sig;
+
+    const match = (s) => !filter || sessionLabel(s).toLowerCase().includes(filter) || (s.id && s.id.toLowerCase().includes(filter));
     const groupsEl = $("sesGroups");
     groupsEl.replaceChildren();
     const groups = [
@@ -1466,37 +1532,30 @@
       group.append(head);
       for (const s of shown) {
         const row = document.createElement("div");
+        row.dataset.key = s.key;
         row.className = "session-row" +
           (s.key === selectedKey ? " selected" : "") +
           (s.pinned ? " pinned" : "") +
           (s.stale ? " stale" : "");
         const icon = document.createElement("span");
-        icon.textContent = s.pinned ? "\u2605" : "\u2022";
+        icon.textContent = s.pinned ? "\u2605" : (s.kind === "live" ? "\u25b6" : "\u2022");
         const key = document.createElement("span");
         key.className = "key";
         key.textContent = sessionLabel(s);
-        key.title = s.id || "";
+        key.title = s.id || s.reqId || "";
         const tok = document.createElement("span");
-        tok.className = "num";
+        tok.className = "num tok";
         tok.textContent = formatter.format(s.tokens) + " tok";
         const size = document.createElement("span");
-        size.className = "num";
+        size.className = "num size";
         size.textContent = Math.round(s.bytes / MIB) + " MiB";
         const status = document.createElement("span");
         status.className = "status";
-        const tag = s.kind === "ram" ? "[RAM]" : (s.stale ? "[EXP]" : "[DSK]");
-        const label = s.pinned ? "PINNED" : (s.stale ? "STALE" : (s.kind === "ram" ? "ACTIVE" : "WARM"));
+        const tag = s.kind === "live" ? "[LIVE]" : s.kind === "ram" ? "[RAM]" : (s.stale ? "[EXP]" : "[DSK]");
+        const label = s.kind === "live" ? (s.phase || "LIVE")
+          : s.pinned ? "PINNED" : (s.stale ? "STALE" : (s.kind === "ram" ? "ACTIVE" : "WARM"));
         status.textContent = tag + " " + label;
         row.append(icon, key, tok, size, status);
-        row.addEventListener("click", () => {
-          selectedKey = s.key;
-          renderSessions();
-          renderInspector();
-        });
-        row.addEventListener("dblclick", () => {
-          selectedKey = s.key;
-          void (s.kind === "disk" ? cacheAction("load", { id: s.id }, "LOAD") : cacheAction("load", { slot: s.slot }, "LOAD"));
-        });
         group.append(row);
       }
       groupsEl.append(group);
@@ -1508,13 +1567,21 @@
     }
 
     const used = diskUsed() + ramUsed();
-    $("sesTotals").textContent = "TOTAL: " + formatter.format(ram.length + disk.length) + " SESSIONS ( " +
-      ram.length + " RAM \u00b7 " + disk.length + " DISK \u00b7 " + stale.length + " STALE ) \u00b7 " + fmtGiB(used) + " USED";
+    $("sesTotals").textContent = "TOTAL: " + formatter.format(live.length + ram.length + disk.length) + " SESSIONS ( " +
+      live.length + " LIVE \u00b7 " + ram.length + " RAM \u00b7 " + disk.length + " DISK \u00b7 " + stale.length +
+      " STALE ) \u00b7 " + fmtGiB(used) + " USED";
     updateActionDisabled();
   }
 
   function renderInspector() {
     const s = selectedSession();
+    updateActionDisabled();
+    const hit = lastFrame && lastFrame.session && lastFrame.session.kv_hit_pct !== null && lastFrame.session.kv_hit_pct !== undefined
+      ? Number(lastFrame.session.kv_hit_pct).toFixed(1) + "%" : "\u2014";
+    const sig = s ? [s.key, s.pinned, s.pos, s.bytes, s.mtime, s.stale, s.kind, hit].join("|") : "none";
+    if (sig === lastInspSig) return;
+    lastInspSig = sig;
+
     const title = $("inspTitle");
     const tl = $("inspTimeline");
     const pv = $("inspPreview");
@@ -1527,50 +1594,53 @@
       $("inspTier").textContent = "\u2014";
       tl.replaceChildren(Object.assign(document.createElement("div"), { className: "session-empty", textContent: "select a session" }));
       pv.replaceChildren(Object.assign(document.createElement("span"), { className: "pl", textContent: "token text is not sent to the HUD" }));
-      updateActionDisabled();
       return;
     }
+    const isLive = s.kind === "live";
     title.textContent = "Active Session Inspector: " + sessionLabel(s);
-    $("inspKey").textContent = (s.id || sessionLabel(s)) + (s.system ? " (SYSTEM)" : " (TURN)");
-    $("inspSource").textContent = s.kind === "ram"
-      ? "live prefix (RAM slot " + s.slot + ")"
-      : (cacheState && cacheState.disk_dir ? cacheState.disk_dir : "\u2014");
-    const hit = lastFrame && lastFrame.session && lastFrame.session.kv_hit_pct !== null && lastFrame.session.kv_hit_pct !== undefined
-      ? Number(lastFrame.session.kv_hit_pct).toFixed(1) + "%" : "\u2014";
+    $("inspKey").textContent = isLive
+      ? (s.reqId || "live turn")
+      : (s.id || sessionLabel(s)) + (s.system ? " (SYSTEM)" : " (TURN)");
+    $("inspSource").textContent = isLive
+      ? "live turn (RAM/GPU working set)"
+      : s.kind === "ram"
+        ? "live prefix (RAM slot " + s.slot + ")"
+        : (cacheState && cacheState.disk_dir ? cacheState.disk_dir : "\u2014");
     $("inspHit").textContent = hit;
-    $("inspAccess").textContent = s.mtime ? ago(s.mtime) : (s.kind === "ram" ? "live" : "\u2014");
-    $("inspTier").textContent = s.kind === "ram" ? "RAM Slot " + s.slot : (s.stale ? "Disk (STALE)" : "Disk");
-    $("inspPin").textContent = s.pinned ? "UNPIN" : "PIN";
+    $("inspAccess").textContent = isLive ? "live" : (s.mtime ? ago(s.mtime) : (s.kind === "ram" ? "live" : "\u2014"));
+    $("inspTier").textContent = isLive ? "LIVE"
+      : s.kind === "ram" ? "RAM Slot " + s.slot : (s.stale ? "Disk (STALE)" : "Disk");
 
     const rev = document.createElement("div");
     rev.className = "rev";
     const head = document.createElement("div");
     head.className = "rev-head";
     const left = document.createElement("span");
-    left.textContent = "REV 01 (CURRENT)" + (s.pinned ? " [PINNED]" : "");
+    left.textContent = isLive ? "LIVE (UNSAVED)" : "REV 01 (CURRENT)" + (s.pinned ? " [PINNED]" : "");
     const right = document.createElement("span");
     right.textContent = formatter.format(s.tokens) + " tok \u00b7 " + Math.round(s.bytes / MIB) + " MiB \u00b7 " +
-      (s.kind === "ram" ? "RAM" : "DSK");
+      (isLive ? "LIVE" : s.kind === "ram" ? "RAM" : "DSK");
     head.append(left, right);
     const note = document.createElement("div");
     note.className = "rev-note";
-    note.textContent = (s.created ? new Date(s.created * 1000).toLocaleTimeString() : (s.kind === "ram" ? "live" : "\u2014")) +
-      " \u00b7 " + (s.system ? "system/tools prefix" : "agentic turn prefix");
+    note.textContent = isLive
+      ? (s.phase || "in progress") + " \u00b7 SAVE SNAPSHOT to persist"
+      : (s.created ? new Date(s.created * 1000).toLocaleTimeString() : (s.kind === "ram" ? "live" : "\u2014")) +
+        " \u00b7 " + (s.system ? "system/tools prefix" : "agentic turn prefix");
     rev.append(head, note);
     tl.replaceChildren(rev);
 
-    const hash = (s.id.split("-").pop() || "").slice(0, 8);
+    const hash = isLive ? "" : (s.id.split("-").pop() || "").slice(0, 8);
     const lines = [
       "> SESSION: " + sessionLabel(s),
-      "> KIND: " + (s.system ? "SYSTEM" : "TURN") + " \u00b7 POS: " + formatter.format(s.pos) + " tok",
+      "> KIND: " + (isLive ? "LIVE" : (s.system ? "SYSTEM" : "TURN")) + " \u00b7 POS: " + formatter.format(s.pos) + " tok",
       "> PREFIX HASH: " + (hash || "\u2014") + " \u00b7 TOKENS: " + formatter.format(s.tokens),
-      "> TIER: " + (s.kind === "ram" ? "RAM Slot " + s.slot : "Disk") + (s.pinned ? " \u00b7 PINNED" : ""),
+      "> TIER: " + (isLive ? "LIVE" : s.kind === "ram" ? "RAM Slot " + s.slot : "Disk") + (s.pinned ? " \u00b7 PINNED" : ""),
     ];
     const pl = document.createElement("div");
     pl.className = "pl";
     pl.textContent = lines.join("\n");
     pv.replaceChildren(pl);
-    updateActionDisabled();
   }
 
   // ------------------------------------------------------ cache actions
@@ -1782,6 +1852,9 @@
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && (socket === null || socket.readyState > 1)) connect();
   });
+  document.addEventListener("pointerdown", () => { pointerDown = true; }, true);
+  document.addEventListener("pointerup", () => { pointerDown = false; }, true);
+  document.addEventListener("pointercancel", () => { pointerDown = false; }, true);
 
   debugToggle.addEventListener("click", () => { void setDebug(!debugEnabled); });
   debugClear.addEventListener("click", async () => {
@@ -1828,7 +1901,26 @@
   $("polPurge").addEventListener("click", () => { void runPurge(); });
   $("polDry").addEventListener("click", runDry);
   $("sesNew").addEventListener("click", () => { void cacheAction("snap", undefined, "SNAP"); });
-  $("sesSearch").addEventListener("input", renderSessions);
+  $("sesSearch").addEventListener("input", () => { renderSessions(true); });
+  // Delegated selection: rows are re-rendered as state changes, but the listener
+  // lives on the stable container, so a click is never lost mid-rebuild.
+  $("sesGroups").addEventListener("click", (e) => {
+    const row = e.target.closest(".session-row");
+    if (!row || !row.dataset.key) return;
+    selectedKey = row.dataset.key;
+    renderSessions(true);
+    renderInspector();
+  });
+  $("sesGroups").addEventListener("dblclick", (e) => {
+    const row = e.target.closest(".session-row");
+    if (!row || !row.dataset.key) return;
+    const s = allSessions().find((x) => x.key === row.dataset.key);
+    if (!s) return;
+    selectedKey = s.key;
+    renderSessions(true);
+    if (s.kind === "disk") void cacheAction("load", { id: s.id }, "LOAD");
+    else if (s.kind === "ram") void cacheAction("load", { slot: s.slot }, "LOAD");
+  });
   $("inspSave").addEventListener("click", () => { void cacheAction("snap", undefined, "SNAP"); });
   $("inspPin").addEventListener("click", () => {
     const s = selectedSession();
