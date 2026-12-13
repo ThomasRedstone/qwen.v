@@ -14,6 +14,17 @@ const ids = new Set();
 const byId = Object.fromEntries(data.nodes.map((n) => [n.id, n]));
 const branchIds = new Set(data.branches.map((b) => b.id));
 const T0 = data.meta.baseline;
+const engineIds = new Set(Object.keys(data.meta.engines || {}));
+if (!engineIds.size) fail("missing meta.engines");
+for (const node of data.nodes) {
+  if (!Array.isArray(node.engines) || !node.engines.length) {
+    fail(`${node.id}: missing engines`);
+  } else {
+    for (const engine of node.engines) {
+      if (!engineIds.has(engine)) fail(`${node.id}: unknown engine ${engine}`);
+    }
+  }
+}
 
 function fail(message) {
   errors.push(message);
@@ -83,8 +94,9 @@ for (const node of data.nodes) {
   if (!reachable.has(node.id)) fail(`${node.id}: unreachable from T0`);
 }
 
-function computePath(nodeIds) {
-  let ms = T0.decodeMs;
+function computePath(nodeIds, engine) {
+  const cfg = (data.meta.engines || {})[engine] || {};
+  let ms = Number.isFinite(cfg.modelBaseMs) ? cfg.modelBaseMs : T0.decodeMs;
   let days = 0;
   for (const id of nodeIds) {
     const node = byId[id];
@@ -105,8 +117,15 @@ for (const preset of data.presets) {
   if (presetIds.has(preset.id)) fail(`duplicate preset id: ${preset.id}`);
   presetIds.add(preset.id);
   if (!preset.nodes.includes("T0")) fail(`${preset.id}: preset must include T0`);
+  if (!engineIds.has(preset.engine)) fail(`${preset.id}: unknown engine ${preset.engine}`);
+  for (const id of preset.nodes) {
+    const node = byId[id];
+    if (node && !(node.engines || []).includes(preset.engine)) {
+      fail(`${preset.id}: node ${id} is not owned by ${preset.engine}`);
+    }
+  }
 
-  const actual = computePath(preset.nodes);
+  const actual = computePath(preset.nodes, preset.engine);
   const expected = preset.expected || {};
   for (const [key, tolerance] of [["ms", 0.05], ["tps", 0.05], ["days", 0.05]]) {
     if (!Number.isFinite(expected[key])) fail(`${preset.id}: missing expected.${key}`);
@@ -119,6 +138,34 @@ for (const preset of data.presets) {
 }
 
 if (!data.presets.some((p) => p.id === "baseline")) fail("missing baseline preset");
+for (const engine of engineIds) {
+  if (!data.presets.some((p) => p.engine === engine)) fail(`no preset for engine ${engine}`);
+}
+
+// Per-engine reachability from T0 through same-engine or shared prerequisites.
+for (const engine of engineIds) {
+  const inEngine = (id) => {
+    const node = byId[id];
+    return node && (node.engines || []).includes(engine);
+  };
+  const reach = new Set(["T0"]);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const node of data.nodes) {
+      if (reach.has(node.id) || !inEngine(node.id)) continue;
+      if (node.prereqs.every((p) => reach.has(p))) {
+        reach.add(node.id);
+        grew = true;
+      }
+    }
+  }
+  for (const node of data.nodes) {
+    if (inEngine(node.id) && !reach.has(node.id)) {
+      fail(`${node.id}: unreachable in ${engine} from T0`);
+    }
+  }
+}
 
 if (!data.rescues || !data.rescues.model) {
   fail("missing MTP rescue model");

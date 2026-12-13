@@ -62,31 +62,46 @@ it without changing the path. The inspector action button performs the same oper
 Removing a prerequisite cascades to its dependents. The URL hash stores the selected
 path, probes, selection, and MTP scenario, so **Copy Link** shares the state.
 
+## Engine selector
+
+The **Engine** switch above the presets filters the graph, presets, dead ends, path
+chips, and inspector to one engine. Shared nodes appear in both.
+
+| engine | owned nodes | baseline preset | measured baseline |
+| --- | --- | --- | --- |
+| GGUF IQ3_XXS | A1, A3, A4, A5, A6, B3, B4, B5, C1, C3, C4 | GGUF Baseline | 85.2 ms / 11.73 tok/s · PPL 2.276 · 10.26 GB |
+| `.q4e` (Q3_K) | C2, D1, D2 | Current .q4e Baseline | 49.9 ms / 20.05 tok/s · PPL 2.519 · 13.94 GB |
+| shared | T0, A2, B1, B2 | — | — |
+
+The HUD's **Decode Speed** is the additive model for the selected engine; the
+`measured …` badge under it is the real scorecard baseline. In the `.q4e` view the
+model number is still anchored to 75.8 ms, so it reads lower than the measured
+20.05 tok/s until `D1` is re-anchored on a quiet host.
+
 ## Canonical decode model
 
-The dashboard uses the clean, non-double-counted additive model:
+The dashboard uses the clean, non-double-counted additive model, filtered to the
+selected engine:
 
 ```text
-decode_ms = 75.8
-          + sum(decodeDelta of taken nodes)
-          + 1.5   # only when D1 and C1 are both taken
+decode_ms = 75.8 + sum(decodeDelta of taken nodes owned by the selected engine)
 ```
 
-`C1` is now a measured dead end: 7c implemented the fusion/unroll and real streaming
-decode was neutral, so the old `-3.0 ms` and the C1/D1 interaction no longer apply.
-`D1` is mutually exclusive with `B3`, `B4`, and `C3`; selecting `D1` removes those
-conflicts. `B5` (Phase 7a/7b) is a **measured** `-3.45 ms` and is in every preset;
-`C2` (`.q4e`, opt-in) is a measured `-2.80 ms` and is in the baseline, quick, and
-endgame presets, but not the GGUF-only preset.
+`C1` is a measured dead end (7c neutral), so the old `-3.0 ms` and the C1/D1
+interaction no longer apply. `D1` is mutually exclusive with `B3`, `B4`, and `C3`.
+`B5` (Phase 7a/7b) is a **measured** `-3.45 ms` on GGUF; `C2` (`.q4e`, opt-in) is a
+measured `-2.80 ms`. The 75.8 ms base is shared for now: `.q4e` deltas are not yet
+re-anchored to its 49.9 ms measured baseline.
 
 Preset checks (validated by `validate.mjs`):
 
-| Path | Decode | Effort |
-| --- | ---: | ---: |
-| Baseline + 7a/7b + C2 (`.q4e`) | 69.55 ms / 14.4 tok/s | 8.7 d |
-| Quick-Win Polish | 67.35 ms / 14.9 tok/s | 10.2 d |
-| Max Zero-Copy GGUF (decode) | 59.85 ms / 16.7 tok/s | 23.2 d |
-| Linear RCO Endgame (`.q4e`) | 29.25 ms / 34.2 tok/s | 23.7 d |
+| Path | Engine | Decode | Effort |
+| --- | --- | ---: | ---: |
+| GGUF Baseline | GGUF | 72.35 ms / 13.8 tok/s | 4.7 d |
+| Quick-Win Polish | GGUF | 70.15 ms / 14.3 tok/s | 6.2 d |
+| Max Zero-Copy GGUF | GGUF | 59.85 ms / 16.7 tok/s | 23.2 d |
+| Current .q4e Baseline | `.q4e` | 73.0 ms / 13.7 tok/s | 5.5 d |
+| Linear RCO Endgame | `.q4e` | 32.7 ms / 30.6 tok/s | 20.5 d |
 
 Prefill/TTFT entries are mostly per-node research figures, not a combined model.
 `A1` is measured: 12.76→13.80 tok/s on a 256-token prompt. `A2` is measured too:
@@ -201,9 +216,9 @@ GGUF mean coverage is 14.2→23.0% at 4k and 11.3→19.2% at 32k, while code sta
 `IQ3_S` misses cost more per byte. A hit still saves real time (`.q4e` ≈ 2.23 ms
 per 10% hit). Keep both engines.
 
-`C2` is now a measured `.q4e` win (opt-in), not a projection; it is in the endgame
-preset only, since the GGUF path still uses static pinning. `T0` is marked with the
-`06d9fee` verification note.
+`C2` is now a measured `.q4e` win (opt-in), not a projection; it is in the
+`Current .q4e Baseline` and `Linear RCO Endgame` presets, since the GGUF path still
+uses static pinning. `T0` is marked with the `06d9fee` verification note.
 
 ### Phase 7c shipped; CPU side closed
 

@@ -27,7 +27,30 @@
         ppl: 2.276
       },
       canonicalNote:
-        "Decode uses the clean additive model: 75.8 ms base + per-node deltas. C2 and D1 carry `.q4e` deltas; the HUD is a model, not the held-out scorecard. Prefill/TTFT and trap rows are measured or calibrated research figures, not new benchmarks."
+        "Decode uses the clean additive model (75.8 ms base for both engines) + per-node deltas. The engine switch filters nodes/presets and shows each engine's measured baseline separately; `.q4e` deltas are not yet re-anchored to its 49.9 ms measured baseline. Prefill/TTFT and trap rows are measured or calibrated research figures, not new benchmarks.",
+      engines: {
+        gguf: {
+          id: "gguf",
+          name: "GGUF IQ3_XXS",
+          short: "GGUF",
+          modelBaseMs: 75.8,
+          baselineNodes: ["T0", "A1", "A2", "B5"],
+          note:
+            "Zero-copy IQ3_XXS: quality and low-anon-RSS path. Measured 11.73 tok/s, PPL 2.276, 10.26 GB total RSS.",
+          measured: { decodeMs: 85.2, decodeTps: 11.73, ppl: 2.276, rssGb: 10.26, rssAnonGb: 2.7, vramMiB: 3646 }
+        },
+        q4e: {
+          id: "q4e",
+          name: ".q4e (Q3_K)",
+          short: ".q4e",
+          modelBaseMs: 75.8,
+          baselineNodes: ["T0", "A2", "C2"],
+          note:
+            "Fast path: measured 20.05 tok/s and 3.0x faster cold prefill. Deltas are still anchored to the 75.8 ms research model.",
+          measured: { decodeMs: 49.9, decodeTps: 20.05, ppl: 2.519, rssGb: 13.94, rssAnonGb: 13.82, vramMiB: 3640 }
+        }
+      },
+      defaultEngine: "gguf"
     },
 
     branches: [
@@ -606,7 +629,7 @@
         branch: "C",
         tier: 2,
         kind: "trap",
-        prereqs: ["C2"],
+        prereqs: ["T0"],
         decodeDelta: -2.2,
         impactShort: "dead end",
         prefill: "—",
@@ -696,34 +719,46 @@
     presets: [
       {
         id: "baseline",
-        name: "Current Baseline",
-        nodes: ["T0", "A1", "A2", "B5", "C2"],
-        expected: { ms: 69.55, tps: 14.38, days: 8.7 },
-        summary: "A1 + A2 + 7a/7b (GGUF) + C2 (`.q4e` opt-in) shipped: model decode 14.4 tok/s, prefill 13.8 tok/s (256 tok), warm TTFT 0.133 s."
+        engine: "gguf",
+        name: "GGUF Baseline",
+        nodes: ["T0", "A1", "A2", "B5"],
+        expected: { ms: 72.35, tps: 13.82, days: 4.7 },
+        summary: "A1 + A2 + 7a/7b shipped on GGUF: model decode 13.8 tok/s, prefill 13.8 tok/s (256 tok), warm TTFT 0.133 s."
       },
       {
         id: "quick",
+        engine: "gguf",
         name: "Quick-Win Polish",
-        nodes: ["T0", "A1", "A2", "B5", "C2", "B1"],
-        expected: { ms: 67.35, tps: 14.85, days: 10.2 },
+        nodes: ["T0", "A1", "A2", "B5", "B1"],
+        expected: { ms: 70.15, tps: 14.26, days: 6.2 },
         summary:
           "Zero architectural risk. Cached multi-turn TTFT ~0.1 s; RSS and PPL essentially unchanged."
       },
       {
         id: "gguf",
+        engine: "gguf",
         name: "Max Zero-Copy GGUF",
         nodes: ["T0", "A1", "A2", "B5", "A3", "B1", "B2", "B3", "B4"],
         expected: { ms: 59.85, tps: 16.71, days: 23.2 },
         summary:
-          "Decode path to 16.7 tok/s; keeps IQ3_XXS and ~3.0 GiB RSS. Includes the shipped 7a/7b GPU decode; C1/7c is retired as neutral. C2 is .q4e-only, so it is not in this GGUF path. A4/A5 chunked prefill are withdrawn after the 6a NO-GO; A3 GPU dense batching remains pending, so uncached prefill is not claimed."
+          "Decode path to 16.7 tok/s; keeps IQ3_XXS and ~3.0 GiB RSS. Includes the shipped 7a/7b GPU decode; C1/7c is retired as neutral. A4/A5 chunked prefill are withdrawn after the 6a NO-GO; A3 GPU dense batching remains pending, so uncached prefill is not claimed."
+      },
+      {
+        id: "q4e-baseline",
+        engine: "q4e",
+        name: "Current .q4e Baseline",
+        nodes: ["T0", "A2", "C2"],
+        expected: { ms: 73.0, tps: 13.7, days: 5.5 },
+        summary: "A2 prefix cache + C2 dynamic cache (opt-in) on .q4e. Model base is the shared 75.8 ms research model; the measured .q4e baseline is 20.05 tok/s."
       },
       {
         id: "endgame",
+        engine: "q4e",
         name: "Linear RCO Endgame",
-        nodes: ["T0", "A1", "A2", "B5", "B1", "B2", "C2", "D1", "D2"],
-        expected: { ms: 29.25, tps: 34.19, days: 23.7 },
+        nodes: ["T0", "A2", "B1", "B2", "C2", "D1", "D2"],
+        expected: { ms: 32.7, tps: 30.58, days: 20.5 },
         summary:
-          "Replaces vpgather IQ* with imatrix linear K-quants. ~12.8-13.0 GiB RSS, ~2.35 PPL, ~2.0x the GGUF decode path."
+          "Replaces vpgather IQ* with imatrix linear K-quants. ~12.8-13.0 GiB RSS, ~2.35 PPL, on the .q4e engine. Projection not yet re-anchored to the measured 49.9 ms baseline."
       }
     ],
 
@@ -1023,6 +1058,21 @@
       }
     ]
   };
+
+  // Engine ownership: GGUF, .q4e, or shared. The switch filters the graph,
+  // presets, traps, and HUD; shared nodes appear in both views.
+  const ENGINE_OWNERS = {
+    gguf: ["A1", "A3", "A4", "A5", "A6", "B3", "B4", "B5", "C1", "C3", "C4"],
+    q4e: ["C2", "D1", "D2"],
+    shared: ["T0", "A2", "B1", "B2"]
+  };
+  for (const node of DATA.nodes) {
+    const engines = [];
+    if (ENGINE_OWNERS.shared.includes(node.id)) engines.push("gguf", "q4e");
+    if (ENGINE_OWNERS.gguf.includes(node.id)) engines.push("gguf");
+    if (ENGINE_OWNERS.q4e.includes(node.id)) engines.push("q4e");
+    node.engines = engines.length ? engines : ["gguf"];
+  }
 
   if (typeof module !== "undefined" && module.exports) module.exports = DATA;
   global.TECHTREE = DATA;

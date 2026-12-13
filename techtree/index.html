@@ -32,6 +32,7 @@
           <span class="hud-sub" id="hudDecodeMs">—</span>
         </div>
         <span class="hud-badge" id="hudMtpBadge" hidden></span>
+        <span class="hud-badge" id="hudMeasuredBadge" hidden></span>
       </div>
       <div class="hud-metric">
         <span class="hud-label">2k Prefill TTFT</span>
@@ -74,6 +75,14 @@
   </section>
 
   <section class="controls" aria-label="Build controls">
+    <div class="mode-row engine-row">
+      <span class="mode-label">Engine</span>
+      <div class="segmented" id="engineGroup" role="tablist" aria-label="Engine">
+        <button type="button" class="seg-btn" data-engine="gguf" role="tab">GGUF IQ3_XXS</button>
+        <button type="button" class="seg-btn" data-engine="q4e" role="tab">.q4e (Q3_K)</button>
+      </div>
+      <span class="mode-note" id="engineNote"></span>
+    </div>
     <div class="controls-row">
       <div class="preset-group" id="presets" role="group" aria-label="Build presets"></div>
       <div class="controls-actions">
@@ -83,7 +92,7 @@
         <button type="button" class="control-btn" id="copyLink">COPY LINK</button>
       </div>
     </div>
-    <div class="mode-row">
+    <div class="mode-row" id="mtpModeRow">
       <span class="mode-label">Workload Mode (MTP A6)</span>
       <div class="segmented" id="modeGroup" role="tablist" aria-label="MTP workload mode">
         <button type="button" class="seg-btn" data-mode="coding" role="tab">Coding / JSON (80% MTP)</button>
@@ -174,8 +183,8 @@
       </div>
       <div>
         <h4>HOW PATHS ADD UP</h4>
-        <p>Decode: 75.8 ms + each taken node's delta. C1 is worth -3.0 ms alone but only -1.5 ms when D1 is also taken, because D1 replaces the IQ3_S gate/up stream with linear K-quants. D1 excludes B3, B4, and C3; selecting it removes those conflicts.</p>
-        <p>D1 is a fork, not a dead end: it trades ~10.1 GiB of host RSS and ~0.07 PPL for a large decode win. A6 and C3 are the two dead ends on this 4 GB rig.</p>
+        <p>Decode: 75.8 ms + each taken node's delta, filtered to the selected engine. C2 and D1 carry <code>.q4e</code> deltas; the engine switch shows each engine's measured baseline separately. D1 excludes B3, B4, and C3; selecting it removes those conflicts.</p>
+        <p>D1 is a fork, not a dead end: it trades ~10.1 GiB of host RSS and ~0.07 PPL for a large decode win. A4, A6, C1, and C3 are dead ends on this 4 GB rig.</p>
       </div>
       <div>
         <h4>PROVENANCE</h4>

@@ -9,8 +9,21 @@
 
   const NS = "http://www.w3.org/2000/svg";
   const B = data.meta.baseline;
+  const ENGINES = data.meta.engines || {};
+  const DEFAULT_ENGINE = data.meta.defaultEngine || "gguf";
   const byId = Object.fromEntries(data.nodes.map((n) => [n.id, n]));
   const $ = (sel, root) => (root || document).querySelector(sel);
+
+  function engineCfg(id) { return ENGINES[id] || ENGINES[DEFAULT_ENGINE]; }
+  function nodeEngines(node) { return node.engines || [DEFAULT_ENGINE]; }
+  function nodeVisible(node) { return nodeEngines(node).includes(state.engine); }
+  function visibleNodes() { return data.nodes.filter(nodeVisible); }
+  function visibleTraps() {
+    return data.traps.filter((trap) => {
+      const node = byId[trap.id];
+      return node && nodeVisible(node);
+    });
+  }
 
   // Presentation layout for the lane-based SVG. Kept out of data.js so the
   // research model stays independent of where a node is drawn.
@@ -50,7 +63,8 @@
   ];
 
   const state = {
-    completed: new Set(["T0", "A1", "A2", "B5", "C2"]),
+    engine: DEFAULT_ENGINE,
+    completed: new Set((engineCfg(DEFAULT_ENGINE).baselineNodes || ["T0"])),
     attempted: new Set(),
     selectedId: "T0",
     hoveredId: null,
@@ -86,6 +100,15 @@
   }
 
   function prefillFor(taken) {
+    if (state.engine === "q4e") {
+      const a2 = taken.has("A2");
+      return {
+        tps: "37.0",
+        ttft: "~55 s",
+        cached: a2,
+        foot: a2 ? "warm 2.44 s (256 tok); 13.8 s cold (512 tok)" : "13.8 s cold (512 tok)"
+      };
+    }
     const a1 = taken.has("A1");
     const a2 = taken.has("A2");
     if (a1) {
@@ -108,7 +131,8 @@
   }
 
   function computePath() {
-    let ms = B.decodeMs;
+    const e = engineCfg(state.engine);
+    let ms = e.modelBaseMs;
     let days = 0;
     let vram = 0;
     let rss = 0;
@@ -116,7 +140,7 @@
 
     for (const id of state.completed) {
       const node = byId[id];
-      if (!node || node.kind === "trap" || node.inProgress) continue;
+      if (!node || node.kind === "trap" || node.inProgress || !nodeVisible(node)) continue;
       ms += node.decodeDelta;
       days += node.effort;
       vram += node.vramMiB;
@@ -124,17 +148,14 @@
       ppl += node.pplDelta;
     }
 
-    // Clean-model interaction: C1 saves only 1.5 ms once D1 replaces IQ3_S.
-    if (state.completed.has("D1") && state.completed.has("C1")) ms += 1.5;
-
     return {
       ms,
       tps: 1000 / ms,
-      speedup: (1000 / ms) / B.decodeTps,
+      speedup: (1000 / ms) / e.measured.decodeTps,
       days,
-      vram: B.vramMiB + vram,
-      rss: B.rssGiB + rss,
-      ppl: B.ppl + ppl,
+      vram: e.measured.vramMiB + vram,
+      rss: e.measured.rssAnonGb + rss,
+      ppl: e.measured.ppl + ppl,
       prefill: prefillFor(state.completed)
     };
   }
@@ -147,7 +168,7 @@
 
   function getNodeState(id) {
     const node = byId[id];
-    if (!node) return "locked";
+    if (!node || !nodeVisible(node)) return "locked";
     if (node.kind === "root") return "root";
     if (state.completed.has(id)) return "taken";
     if (node.kind === "trap") return "trap";
@@ -211,7 +232,7 @@
     state.completed.add("T0");
     for (const id of Array.from(state.completed)) {
       const node = byId[id];
-      if (!node || node.kind === "trap" || node.inProgress) state.completed.delete(id);
+      if (!node || node.kind === "trap" || node.inProgress || !nodeVisible(node)) state.completed.delete(id);
     }
     if (state.completed.has("D1") && byId.D1.excludes) {
       for (const id of byId.D1.excludes) state.completed.delete(id);
@@ -219,15 +240,19 @@
     pruneInvalid();
     for (const id of Array.from(state.attempted)) {
       const node = byId[id];
-      if (!node || node.kind !== "trap") state.attempted.delete(id);
+      if (!node || node.kind !== "trap" || !nodeVisible(node)) state.attempted.delete(id);
     }
   }
 
   function readHash() {
     const params = new URLSearchParams(location.hash.replace(/^#/, ""));
+    const eng = params.get("eng");
+    if (eng && ENGINES[eng]) state.engine = eng;
     const path = params.get("path");
     if (path != null) {
       state.completed = new Set(path.split(",").map((id) => id.trim()).filter(Boolean));
+    } else {
+      state.completed = new Set(engineCfg(state.engine).baselineNodes || ["T0"]);
     }
     const probes = params.get("probes");
     if (probes != null) {
@@ -242,7 +267,7 @@
   function writeHash() {
     const ids = Array.from(state.completed).sort();
     const probes = Array.from(state.attempted).sort();
-    let hash = "#path=" + ids.map(encodeURIComponent).join(",");
+    let hash = "#eng=" + encodeURIComponent(state.engine) + "&path=" + ids.map(encodeURIComponent).join(",");
     if (probes.length) hash += "&probes=" + probes.map(encodeURIComponent).join(",");
     if (state.selectedId !== "T0") hash += "&sel=" + encodeURIComponent(state.selectedId);
     if (state.mode !== "coding") hash += "&mode=" + encodeURIComponent(state.mode);
@@ -300,7 +325,10 @@
     const seen = new Set();
     const pairs = [];
     for (const node of data.nodes) {
+      if (!nodeVisible(node)) continue;
       for (const excluded of node.excludes || []) {
+        const other = byId[excluded];
+        if (!other || !nodeVisible(other)) continue;
         const key = [node.id, excluded].sort().join("|");
         if (!seen.has(key)) {
           seen.add(key);
@@ -349,8 +377,9 @@
     ).join("");
 
     const edgeMarkup = [];
-    for (const node of data.nodes) {
+    for (const node of visibleNodes()) {
       for (const prereq of node.prereqs) {
+        if (!byId[prereq] || !nodeVisible(byId[prereq])) continue;
         const d = edgePath(prereq, node.id);
         if (!d) continue;
         edgeMarkup.push(
@@ -367,7 +396,7 @@
     }
     edges.innerHTML = edgeMarkup.join("");
 
-    nodes.innerHTML = data.nodes.map((node) => {
+    nodes.innerHTML = visibleNodes().map((node) => {
       const l = LAYOUT[node.id];
       if (!l) return "";
       const lines = node.short || [node.name];
@@ -459,8 +488,17 @@
 
   function renderHUD() {
     const calc = computePath();
+    const e = engineCfg(state.engine);
     $("#hudDecodeTps").textContent = calc.tps.toFixed(1) + " tok/s";
     $("#hudDecodeMs").textContent = calc.ms.toFixed(1) + " ms/tok";
+
+    const measuredBadge = $("#hudMeasuredBadge");
+    if (measuredBadge) {
+      measuredBadge.hidden = false;
+      measuredBadge.className = "hud-badge";
+      measuredBadge.textContent = "measured " + e.measured.decodeTps.toFixed(2) + " tok/s · PPL " +
+        e.measured.ppl.toFixed(3) + " · " + e.measured.rssGb.toFixed(2) + " GB";
+    }
 
     const mtpBadge = $("#hudMtpBadge");
     if (state.attempted.has("A6")) {
@@ -475,21 +513,39 @@
 
     $("#hudTtft").textContent = calc.prefill.ttft;
     $("#hudPrefillTps").textContent = calc.prefill.tps + " tok/s";
-    $("#hudCacheBadge").hidden = !calc.prefill.cached;
+    const cacheBadge = $("#hudCacheBadge");
+    cacheBadge.hidden = !calc.prefill.cached;
+    cacheBadge.textContent = "Warm: " + (state.engine === "q4e" ? "2.44 s" : "0.133 s");
 
     $("#hudVram").textContent = Math.round(calc.vram).toLocaleString("en-US") + " MiB";
     $("#hudVramBadge").hidden = calc.vram < 3650;
 
     $("#hudRss").textContent = calc.rss.toFixed(1) + " GiB";
     $("#hudPpl").textContent = calc.ppl.toFixed(3);
-    $("#hudPplDelta").textContent = signed(calc.ppl - B.ppl, 3);
+    $("#hudPplDelta").textContent = signed(calc.ppl - e.measured.ppl, 3);
 
     $("#hudEffort").textContent = calc.days.toFixed(1) + " d";
-    $("#hudUnlockedCount").textContent = state.completed.size + " / " + data.nodes.length + " nodes";
+    $("#hudUnlockedCount").textContent = state.completed.size + " / " + visibleNodes().length + " nodes";
+  }
+
+  function renderEngine() {
+    document.querySelectorAll("[data-engine]").forEach((button) => {
+      const active = button.getAttribute("data-engine") === state.engine;
+      button.classList.toggle("active", active);
+      button.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    const e = engineCfg(state.engine);
+    const subtitle = $("#engineNote");
+    if (subtitle) subtitle.textContent = e.note;
+    const parts = data.meta.subtitle.split(" · ");
+    $("#subtitle").textContent = (parts[0] || "") + " · " + e.name + " path";
+    const rescue = $("#rescueLab");
+    if (rescue) rescue.hidden = state.engine !== "gguf";
   }
 
   function renderPresets() {
-    $("#presets").innerHTML = data.presets.map((preset) => {
+    const presets = data.presets.filter((preset) => preset.engine === state.engine);
+    $("#presets").innerHTML = presets.length ? presets.map((preset) => {
       const active = sameSet(new Set(preset.nodes), state.completed);
       return (
         `<button type="button" class="preset${active ? " active" : ""}" data-preset="${esc(preset.id)}" ` +
@@ -497,11 +553,13 @@
         `title="${preset.expected.ms.toFixed(1)} ms / ${preset.expected.tps.toFixed(1)} tok/s">` +
         `${esc(preset.name)}<span>${preset.expected.days.toFixed(1)}d</span></button>`
       );
-    }).join("");
+    }).join("") : '<span class="muted">No presets for this engine.</span>';
   }
 
   function renderMode() {
     const hasA6 = state.attempted.has("A6");
+    const row = $("#mtpModeRow");
+    if (row) row.hidden = state.engine !== "gguf";
     document.querySelectorAll("[data-mode]").forEach((button) => {
       const active = hasA6 && button.getAttribute("data-mode") === state.mode;
       button.disabled = !hasA6;
@@ -545,13 +603,22 @@
     $("#pathBar").innerHTML = parts.join("");
   }
 
+  function engineSummary() {
+    const e = engineCfg(state.engine);
+    return e.name + " baseline · measured " + e.measured.decodeMs.toFixed(1) + " ms / " +
+      e.measured.decodeTps.toFixed(2) + " tok/s · PPL " + e.measured.ppl.toFixed(3) + " · " +
+      e.measured.rssGb.toFixed(2) + " GB total RSS.";
+  }
+
   function renderInspector() {
-    const node = byId[state.selectedId] || byId.T0;
+    const picked = byId[state.selectedId];
+    const node = picked && nodeVisible(picked) ? picked : byId.T0;
+    if (state.selectedId !== node.id) state.selectedId = node.id;
     const st = getNodeState(node.id);
     const isTrap = node.kind === "trap";
     const blockers = blockersFor(node.id);
     const missing = node.prereqs.filter((id) => !state.completed.has(id));
-    const children = data.nodes.filter((child) => child.prereqs.includes(node.id)).map((child) => child.id);
+    const children = data.nodes.filter((child) => nodeVisible(child) && child.prereqs.includes(node.id)).map((child) => child.id);
     const requiresText = node.prereqs.length ? "requires " + node.prereqs.join(", ") : "no prerequisites";
     const unlocksText = children.length ? "unlocks " + children.join(", ") : "unlocks nothing";
 
@@ -611,6 +678,9 @@
       : node.decodeDelta === 0
         ? "prefill only"
         : node.decodeDelta.toFixed(1) + " ms";
+    const prefillText = node.kind === "root"
+      ? (state.engine === "q4e" ? "37.0 tok/s · 13.8 s cold (512 tok)" : node.prefill)
+      : node.prefill;
 
     const delta = (key, value) =>
       `<div class="delta-item"><span class="delta-key">${esc(key)}</span><span class="delta-val">${esc(value)}</span></div>`;
@@ -624,15 +694,16 @@
       `</div>` +
       `<button type="button" class="inspector-action" data-act="${actionAct}"${actionDisabled ? " disabled" : ""}>${actionLabel}</button>` +
       `</div>` +
-      `<p class="inspector-summary">${esc(node.verdict)}</p>` +
-      `<p class="inspector-status">${esc(node.mechanism)}</p>` +
+      `<p class="inspector-summary">${esc(node.kind === "root" ? engineSummary() : node.verdict)}</p>` +
+      `<p class="inspector-status">${esc(node.kind === "root" ? engineCfg(state.engine).note : node.mechanism)}</p>` +
       `<p class="inspector-status${isError ? " is-error" : ""}">${esc(status)}</p>` +
       `<div class="inspector-deltas">` +
       delta("Decode Delta", decodeText) +
-      delta("Prefill", node.prefill) +
+      delta("Prefill", prefillText) +
       delta("VRAM Delta", node.vramMiB ? "+" + node.vramMiB + " MiB" : "0 MiB") +
       delta("RSS Delta", node.rssGiB ? "+" + node.rssGiB.toFixed(1) + " GiB" : "0.0 GiB") +
       delta("PPL Delta", node.pplDelta ? "+" + node.pplDelta.toFixed(3) : "+0.000") +
+      delta("Engine", nodeEngines(node).join(" + ")) +
       delta("Effort", node.effort.toFixed(1) + " d") +
       delta("Source", node.source) +
       `</div>`;
@@ -675,7 +746,12 @@
   }
 
   function renderTraps() {
-    $("#traps").innerHTML = data.traps.map((trap) => {
+    const traps = visibleTraps();
+    if (!traps.length) {
+      $("#traps").innerHTML = '<p class="muted">No dead ends for this engine.</p>';
+      return;
+    }
+    $("#traps").innerHTML = traps.map((trap) => {
       const node = byId[trap.id];
       const probed = state.attempted.has(trap.id);
       const body = trap.metrics
@@ -953,6 +1029,7 @@
 
   function render() {
     sanitize();
+    renderEngine();
     renderHUD();
     renderPresets();
     renderMode();
@@ -1058,19 +1135,42 @@
   function applyPreset(id) {
     const preset = data.presets.find((candidate) => candidate.id === id);
     if (!preset) return;
+    const changedEngine = preset.engine && preset.engine !== state.engine;
+    if (preset.engine) state.engine = preset.engine;
     state.completed = new Set(preset.nodes);
     state.completed.add("T0");
     state.selectedId = preset.nodes[preset.nodes.length - 1] || "T0";
+    if (changedEngine) {
+      state.attempted.clear();
+      initSVG();
+    }
     notice = preset.name + " applied.";
     render();
   }
 
-  function resetPath() {
-    state.completed = new Set(["T0", "A1", "A2", "B5", "C2"]);
+  function setEngine(engine) {
+    if (!ENGINES[engine] || engine === state.engine) return;
+    state.engine = engine;
+    const e = engineCfg(engine);
+    state.completed = new Set(e.baselineNodes || ["T0"]);
+    state.completed.add("T0");
     state.attempted.clear();
     state.selectedId = "T0";
     state.mode = "coding";
-    notice = "Reset to baseline.";
+    notice = "Engine: " + e.name + ".";
+    initSVG();
+    render();
+  }
+
+  function resetPath() {
+    const e = engineCfg(state.engine);
+    state.completed = new Set(e.baselineNodes || ["T0"]);
+    state.completed.add("T0");
+    state.attempted.clear();
+    state.selectedId = "T0";
+    state.mode = "coding";
+    notice = "Reset to " + e.short + " baseline.";
+    initSVG();
     render();
   }
 
@@ -1102,6 +1202,11 @@
   }
 
   function wireEvents() {
+    $("#engineGroup").addEventListener("click", (event) => {
+      const button = event.target.closest("[data-engine]");
+      if (button) setEngine(button.getAttribute("data-engine"));
+    });
+
     $("#presets").addEventListener("click", (event) => {
       const button = event.target.closest("[data-preset]");
       if (button) applyPreset(button.getAttribute("data-preset"));
