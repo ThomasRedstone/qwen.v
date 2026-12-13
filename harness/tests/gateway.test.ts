@@ -232,7 +232,7 @@ describe("T11 OpenAI-compatible HTTP surface", () => {
         cached_tok: 846,
         new_tok: 8678,
         snapshot_bytes: 1024,
-        snapshots: [{ slot: 0, pos: 3814, system: true, bytes: 1024 }],
+        snapshots: [{ slot: 0, pos: 3814, system: true, pinned: false, bytes: 1024 }],
         slot_count: 2,
         budget_bytes: 2048,
       });
@@ -464,6 +464,71 @@ describe("T12 HUD + telemetry websocket", () => {
     expect(html).toContain('id="segHit"');
     expect(html).toContain('id="snapList"');
     expect(html).toContain('id="eta"');
+  });
+
+  it("exposes idle-only snapshot control over /control/cache", async () => {
+    const engine = new FakeEngine();
+    engine.cacheResult = {
+      op: "cache_state",
+      cmd_id: "",
+      ok: true,
+      error: "",
+      action: "state",
+      snapshots: [{ slot: 0, pos: 3814, system: true, pinned: true, bytes: 1024 }],
+      snapshot_count: 1,
+      slot_count: 2,
+      budget_bytes: 2048,
+      live_pos: 3814,
+      cached: 3814,
+    };
+    const gateway = await startGateway(engine);
+
+    const get = await fetch(`${gateway.url}/control/cache`, { headers: AUTH });
+    expect(get.status).toBe(200);
+    const state = (await get.json()) as {
+      snapshot_count: number;
+      snapshots: Array<{ pinned: boolean }>;
+    };
+    expect(state.snapshot_count).toBe(1);
+    expect(state.snapshots[0]?.pinned).toBe(true);
+
+    const pin = await fetch(`${gateway.url}/control/cache`, {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({ action: "pin", slot: 0 }),
+    });
+    expect(pin.status).toBe(200);
+    expect(engine.cacheCalls[engine.cacheCalls.length - 1]).toEqual({ action: "pin", slot: 0 });
+
+    const bad = await fetch(`${gateway.url}/control/cache`, {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({ action: "nope" }),
+    });
+    expect(bad.status).toBe(400);
+  });
+
+  it("rejects snapshot control while a request is active", async () => {
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const engine = new FakeEngine(async (reqId, _params, handlers) => {
+      await gate;
+      handlers.onToken?.({ op: "tok", req_id: reqId, text: "ok", is_prefill_done: true });
+      handlers.onDone?.({ op: "done", req_id: reqId, reason: "stop", tokens: 1 });
+    });
+    const gateway = await startGateway(engine);
+    const chat = postChat(gateway, chatBody({ stream: false }));
+    await Bun.sleep(20);
+    const res = await fetch(`${gateway.url}/control/cache`, {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({ action: "state" }),
+    });
+    expect(res.status).toBe(409);
+    release?.();
+    await (await chat).text();
   });
 
   it("streams merged telemetry frames at ~10 Hz and reflects requests", async () => {

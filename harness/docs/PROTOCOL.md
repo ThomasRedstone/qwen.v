@@ -76,6 +76,20 @@ Sent when the HTTP client aborts or the SSE stream is cancelled. After
 `done` with `reason:"abort"`; the gateway ignores frames for ids it has already
 released.
 
+### `cache`
+
+```json
+{"op":"cache","cmd_id":"cache_01H...","action":"pin","slot":1}
+```
+
+Snapshot control, handled **between** generate requests. Actions: `state`,
+`snap`, `load`, `pin`, `unpin`, `drop`, `clear`. `snap` captures the current
+live token prefix; `load` restores a slot into live state and makes its prefix
+the live cache; `pin` protects a turn slot from eviction; `drop` frees one
+slot; `clear` frees all snapshots but keeps the live KV. The gateway rejects
+commands with HTTP 409 while a request is active, and every command is answered
+with `cache_state`.
+
 ## Engine → Bun
 
 ### `meta`
@@ -101,7 +115,7 @@ gateway returns `503 engine_unavailable`.
 ### `prefix`
 
 ```json
-{"op":"prefix","req_id":"req_01H...","prompt":14332,"cached":839,"lcp":1,"start":13268,"hit":13268,"restored":true,"reset":false,"snap_at":3814,"diverge":true,"diverge_at":1,"cached_tok":846,"new_tok":8678,"snapshot_bytes":480000000,"snapshots":[{"slot":0,"pos":3814,"system":true,"bytes":480000000},{"slot":1,"pos":13268,"system":false,"bytes":480000000}]}
+{"op":"prefix","req_id":"req_01H...","prompt":14332,"cached":839,"lcp":1,"start":13268,"hit":13268,"restored":true,"reset":false,"snap_at":3814,"diverge":true,"diverge_at":1,"cached_tok":846,"new_tok":8678,"snapshot_bytes":480000000,"snapshots":[{"slot":0,"pos":3814,"system":true,"pinned":false,"bytes":480000000},{"slot":1,"pos":13268,"system":false,"pinned":true,"bytes":480000000}]}
 ```
 
 Sent once per request, after the cache decision and before prefill. It gives the
@@ -121,7 +135,17 @@ currently resident in host RAM.
 | `diverge`, `diverge_at` | First differing token vs the live cached stream |
 | `cached_tok`, `new_tok` | The two token ids at `diverge_at` |
 | `snapshot_bytes` | Host RAM per snapshot slot |
-| `snapshots` | `{slot, pos, system, bytes}` entries currently resident |
+| `snapshots` | `{slot, pos, system, pinned, bytes}` entries currently resident |
+
+### `cache_state`
+
+```json
+{"op":"cache_state","cmd_id":"cache_01H...","ok":true,"error":"","action":"pin","snapshots":[{"slot":0,"pos":3814,"system":true,"pinned":false,"bytes":480000000}],"snapshot_count":1,"slot_count":2,"budget_bytes":960000000,"live_pos":13268,"cached":13268}
+```
+
+Ack for a `cache` command, and an unsolicited update after automatic turn
+capture (`cmd_id` is `""`, `action` is `"auto"`). `live_pos` is the model's
+current position; `cached` is the token-keyed live prefix length.
 
 ### `tok`
 

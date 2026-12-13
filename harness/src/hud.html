@@ -375,7 +375,8 @@
       <div class="debug-head" style="margin-bottom:4px">
         <h2>KV / Sessions</h2>
         <div class="debug-actions">
-          <button id="snapNow" type="button" disabled title="engine cache control API pending">SNAPSHOT</button>
+          <button id="snapNow" type="button" disabled title="capture the live prefix as a snapshot">SNAPSHOT</button>
+          <button id="snapClear" type="button" disabled title="drop every resident snapshot">CLEAR</button>
         </div>
       </div>
       <div class="k">ACTIVE SLOT</div>
@@ -479,6 +480,12 @@
   const kvSnapAt = $("kvSnapAt");
   const snapList = $("snapList");
   const snapMeta = $("snapMeta");
+  const snapNow = $("snapNow");
+  const snapClear = $("snapClear");
+  let cacheState = null;
+  let hudBusy = false;
+  let engineLinked = false;
+  let snapError = "";
   const kvEvict = $("kvEvict");
   let lastCtrlLog = "";
   let lastArtifactSig = "";
@@ -838,17 +845,21 @@
     return typeof id === "string" && id.length > 8 ? id.slice(-6) : (id || "");
   }
 
-  function renderSnapshots(prefix) {
-    const snaps = prefix && Array.isArray(prefix.snapshots) ? prefix.snapshots : [];
-    const slots = prefix ? Number(prefix.slot_count || 0) : 0;
-    const budget = prefix ? Number(prefix.budget_bytes || 0) : 0;
+  function renderSnapshots(src) {
+    const snaps = src && Array.isArray(src.snapshots) ? src.snapshots : [];
+    const slots = src ? Number(src.slot_count || 0) : 0;
+    const budget = src ? Number(src.budget_bytes || 0) : 0;
     const used = snaps.reduce((sum, sn) => sum + (Number(sn.bytes) || 0), 0);
     const budgetLabel = slots > 0
       ? "SLOTS " + snaps.length + " / " + slots + " \u00b7 " +
         (used / 1048576).toFixed(0) + " / " + (budget / 1048576).toFixed(0) + " MiB"
       : "—";
+    const enabled = engineLinked && !hudBusy;
+    const live = src ? Number(src.cached || 0) : 0;
+    snapNow.disabled = !enabled || live === 0;
+    snapClear.disabled = !enabled || snaps.length === 0;
     if (snaps.length === 0) {
-      snapMeta.textContent = budgetLabel;
+      snapMeta.textContent = snapError ? "ERR: " + snapError : budgetLabel;
       snapList.replaceChildren(Object.assign(document.createElement("span"), {
         className: "muted", textContent: "none resident",
       }));
@@ -861,22 +872,56 @@
       label.textContent = (sn.system ? "sys" : "turn") + "-" + formatter.format(sn.pos);
       const meta = document.createElement("span");
       meta.className = "muted";
-      meta.textContent = ((Number(sn.bytes) || 0) / 1048576).toFixed(0) + " MiB";
+      meta.textContent = ((Number(sn.bytes) || 0) / 1048576).toFixed(0) + " MiB" +
+        (sn.pinned ? " \u00b7 PINNED" : "");
       const acts = document.createElement("span");
       acts.className = "acts";
-      for (const [text, title] of [["LOAD", "engine cache control API pending"], ["PIN", "engine cache control API pending"], ["\u00d7", "engine cache control API pending"]]) {
+      const actions = [
+        ["LOAD", "load this snapshot into the live KV", () => cacheAction("load", sn.slot)],
+        [sn.pinned ? "UNPIN" : "PIN",
+          "protect this snapshot from auto-eviction",
+          () => cacheAction(sn.pinned ? "unpin" : "pin", sn.slot)],
+        ["\u00d7", "free this snapshot", () => cacheAction("drop", sn.slot)],
+      ];
+      for (const [text, title, action] of actions) {
         const b = document.createElement("button");
         b.type = "button";
         b.textContent = text;
-        b.disabled = true;
         b.title = title;
+        b.disabled = !enabled;
+        b.addEventListener("click", action);
         acts.appendChild(b);
       }
       row.append(label, meta, acts);
       return row;
     });
     snapList.replaceChildren(...rows);
-    snapMeta.textContent = budgetLabel;
+    snapMeta.textContent = snapError ? "ERR: " + snapError : budgetLabel;
+  }
+
+  async function cacheAction(action, slot) {
+    const opts = {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action, ...(slot === undefined ? {} : { slot }) }),
+    };
+    try {
+      const res = await fetch(apiUrl("/control/cache"), opts);
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = body && body.error && body.error.message
+          ? body.error.message
+          : res.status + " " + res.statusText;
+        throw new Error(msg);
+      }
+      cacheState = body;
+      snapError = "";
+      renderSnapshots(cacheState);
+    } catch (err) {
+      console.warn("cache action failed", action, err);
+      snapError = err && err.message ? err.message : String(err);
+      snapMeta.textContent = "ERR: " + snapError;
+    }
   }
 
   function render(frame) {
@@ -889,6 +934,8 @@
     const gpu = hw.gpu || null;
     const host = hw.host || null;
     const totals = frame.totals || {};
+    hudBusy = Array.isArray(frame.sessions) && frame.sessions.length > 0;
+    engineLinked = Boolean(engine.connected);
 
     $("dot").classList.toggle("on", Boolean(engine.connected));
     $("connText").textContent = engine.connected ? "ENGINE LINKED" : "ENGINE OFFLINE";
@@ -1015,7 +1062,7 @@
         kvSnapAt.textContent = "—";
         kvEvict.textContent = "LAST RESET: none";
       }
-      renderSnapshots(prefix);
+      renderSnapshots(frame.cache || prefix);
       pipeFoot.textContent = "ELAPSED " + fmtElapsed(session.elapsed_ms);
       setPhase(phase);
       $("foot").textContent = (session.req_id || "REQUEST") +
@@ -1034,7 +1081,7 @@
       kvSource.textContent = "—";
       kvSnapAt.textContent = "—";
       kvEvict.textContent = "LAST RESET: none";
-      renderSnapshots(null);
+      renderSnapshots(frame.cache);
       $("prefillInfo").textContent = "";
       segHit.style.width = "0%";
       segDone.style.width = "0%";
@@ -1150,6 +1197,8 @@
   ctrlStart.addEventListener("click", () => { void controlAction("start"); });
   ctrlStop.addEventListener("click", () => { void controlAction("stop"); });
   ctrlRestart.addEventListener("click", () => { void controlAction("restart"); });
+  snapNow.addEventListener("click", () => { void cacheAction("snap"); });
+  snapClear.addEventListener("click", () => { void cacheAction("clear"); });
   ctrlLogToggle.addEventListener("click", () => {
     const collapsed = ctrlLog.classList.toggle("collapsed");
     ctrlLogToggle.textContent = collapsed ? "LOGS \u25be" : "LOGS \u25b4";

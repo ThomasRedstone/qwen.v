@@ -12,6 +12,9 @@ import {
   type EngineMeta,
   type ErrorFrame,
   type GenerateFrame,
+  type CacheAction,
+  type CacheCommandFrame,
+  type CacheStateFrame,
   type PrefixFrame,
   type ProgressFrame,
   type TokenFrame,
@@ -42,6 +45,8 @@ export interface InferenceEngine {
   readonly connected: boolean;
   generate(reqId: string, params: GenerateParams, handlers: GenerateHandlers): void;
   cancel(reqId: string): void;
+  /** Snapshot control; resolves with the engine's full cache state. */
+  cache(action: CacheAction, slot?: number): Promise<CacheStateFrame>;
   close(): void;
   waitForReady?(timeoutMs?: number): Promise<EngineMeta>;
 }
@@ -54,6 +59,14 @@ export interface EngineClientOptions {
   autoReconnect?: boolean;
   onStatus?: (connected: boolean, meta: EngineMeta | null) => void;
   onMeta?: (meta: EngineMeta) => void;
+  /** Unsolicited (auto-capture) and ack cache states for telemetry. */
+  onCacheState?: (frame: CacheStateFrame) => void;
+}
+
+interface CacheWaiter {
+  resolve: (frame: CacheStateFrame) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
 }
 
 interface Waiter {
@@ -70,6 +83,7 @@ export class EngineClient implements InferenceEngine {
   private readonly autoReconnect: boolean;
   private readonly onStatus: ((connected: boolean, meta: EngineMeta | null) => void) | undefined;
   private readonly onMeta: ((meta: EngineMeta) => void) | undefined;
+  private readonly onCacheState: ((frame: CacheStateFrame) => void) | undefined;
 
   private socket: Bun.Socket<undefined> | null = null;
   private decoder = new TextDecoder();
@@ -77,6 +91,7 @@ export class EngineClient implements InferenceEngine {
   private metaValue: EngineMeta | null = null;
   private waiters: Waiter[] = [];
   private inflight = new Map<string, GenerateHandlers>();
+  private cacheWaiters = new Map<string, CacheWaiter>();
   private connecting: Promise<void> | null = null;
   private closedByUser = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -90,6 +105,7 @@ export class EngineClient implements InferenceEngine {
     this.autoReconnect = options.autoReconnect ?? true;
     this.onStatus = options.onStatus;
     this.onMeta = options.onMeta;
+    this.onCacheState = options.onCacheState;
   }
 
   get meta(): EngineMeta | null {
@@ -176,6 +192,35 @@ export class EngineClient implements InferenceEngine {
     }
   }
 
+  cache(action: CacheAction, slot?: number): Promise<CacheStateFrame> {
+    if (this.socket === null) {
+      return Promise.reject(new HttpError(503, "engine_unavailable", "engine is not connected"));
+    }
+    const cmdId = `cache_${crypto.randomUUID()}`;
+    const frame: CacheCommandFrame = {
+      op: "cache",
+      cmd_id: cmdId,
+      action,
+      ...(slot === undefined ? {} : { slot }),
+    };
+    return new Promise<CacheStateFrame>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.cacheWaiters.delete(cmdId);
+        reject(new HttpError(504, "engine_timeout", `engine did not answer cache ${action}`));
+      }, 5000);
+      this.cacheWaiters.set(cmdId, { resolve, reject, timer });
+      try {
+        this.socket?.write(`${JSON.stringify(frame)}\n`);
+      } catch (err) {
+        clearTimeout(timer);
+        this.cacheWaiters.delete(cmdId);
+        reject(
+          new HttpError(503, "engine_write_failed", err instanceof Error ? err.message : String(err)),
+        );
+      }
+    });
+  }
+
   close(): void {
     this.closedByUser = true;
     if (this.reconnectTimer !== null) {
@@ -191,6 +236,7 @@ export class EngineClient implements InferenceEngine {
       // already closed
     }
     this.rejectWaiters(new HttpError(503, "engine_unavailable", "gateway shut down"));
+    this.rejectCacheWaiters(new HttpError(503, "engine_unavailable", "gateway shut down"));
     this.onStatus?.(false, this.metaValue);
   }
 
@@ -320,6 +366,16 @@ export class EngineClient implements InferenceEngine {
         handlers?.onDone?.(value);
         return;
       }
+      case "cache_state": {
+        const waiter = this.cacheWaiters.get(value.cmd_id);
+        if (waiter !== undefined) {
+          clearTimeout(waiter.timer);
+          this.cacheWaiters.delete(value.cmd_id);
+          waiter.resolve(value);
+        }
+        this.onCacheState?.(value);
+        return;
+      }
       case "err": {
         if (value.req_id !== undefined) {
           const handlers = this.inflight.get(value.req_id);
@@ -336,6 +392,7 @@ export class EngineClient implements InferenceEngine {
 
   private protocolError(message: string): void {
     this.failInflight("engine_protocol_error", message);
+    this.rejectCacheWaiters(new HttpError(503, "engine_protocol_error", message));
   }
 
   private failInflight(code: string, message: string): void {
@@ -353,6 +410,9 @@ export class EngineClient implements InferenceEngine {
     this.decoder = new TextDecoder();
     this.failInflight("engine_disconnected", error?.message ?? "engine socket closed");
     this.rejectWaiters(
+      new HttpError(503, "engine_unavailable", error?.message ?? "engine socket closed"),
+    );
+    this.rejectCacheWaiters(
       new HttpError(503, "engine_unavailable", error?.message ?? "engine socket closed"),
     );
     this.onStatus?.(false, this.metaValue);
@@ -380,5 +440,13 @@ export class EngineClient implements InferenceEngine {
       clearTimeout(waiter.timer);
       waiter.reject(error);
     }
+  }
+
+  private rejectCacheWaiters(error: Error): void {
+    for (const waiter of this.cacheWaiters.values()) {
+      clearTimeout(waiter.timer);
+      waiter.reject(error);
+    }
+    this.cacheWaiters.clear();
   }
 }

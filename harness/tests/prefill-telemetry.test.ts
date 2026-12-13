@@ -57,7 +57,7 @@ describe("prefill telemetry", () => {
       cached_tok: 846,
       new_tok: 8678,
       snapshot_bytes: 1024,
-      snapshots: [{ slot: 0, pos: 3814, system: true, bytes: 1024 }],
+      snapshots: [{ slot: 0, pos: 3814, system: true, pinned: false, bytes: 1024 }],
       slot_count: 2,
       budget_bytes: 2048,
     });

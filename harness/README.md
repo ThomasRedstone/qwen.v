@@ -58,6 +58,14 @@ also carry a body, `POST /control/engine/start {"core":"…"}`. The gateway spaw
 `bin/qwen4_serve` with `QWEN4_CORE`/`QWEN4_TOKENIZER_BIN` and streams its startup log
 (including `ctx=…`) into the card. Set `QWEN4_CONTROL=0` to disable this.
 
+The **KV / Sessions** card manages the engine's host-RAM snapshots: `SNAPSHOT`
+captures the current live prefix, each row has `LOAD` (restore into live state),
+`PIN`/`UNPIN` (protect from auto-eviction), and `×` (drop), and `CLEAR` drops
+all slots. This is idle-only: the gateway returns `409 engine_busy` during a
+generate. The same API is available at `GET /control/cache` and
+`POST /control/cache {"action":"snap|load|pin|unpin|drop|clear","slot":1}`.
+Snapshots remain process-local; a restart still starts with none.
+
 Point an OpenAI-compatible agent at `http://127.0.0.1:8000/v1` with model id
 `qwen4-35b-a3b` (or whatever the engine reports in `meta.model_id`). If
 `QWEN4_API_KEY` is set, send `Authorization: Bearer <key>`; the HUD accepts
@@ -68,7 +76,7 @@ Point an OpenAI-compatible agent at `http://127.0.0.1:8000/v1` with model id
 | Path | Role |
 | --- | --- |
 | `src/server.ts` | `Bun.serve`: routes, SSE framing, engine lifecycle, WS broadcast |
-| `src/engine-client.ts` | NDJSON Unix-socket client (`generate`/`cancel`/`meta`) |
+| `src/engine-client.ts` | NDJSON Unix-socket client (`generate`/`cancel`/`cache`/`meta`) |
 | `src/qwen4-template.ts` | Validation, tool-result reorder, ChatML/XML rendering |
 | `src/tokenizer.ts` | Exact byte-level BPE prompt encoder (validated vs HF) |
 | `src/qwen4-parser.ts` | Streaming FSM: reasoning / content / `<tool_call>` |

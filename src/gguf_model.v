@@ -2478,6 +2478,49 @@ fn (mut rt GgufRuntime) restore_prefix_snapshot(slot int) ! {
 	rt.pos = snap.pos
 }
 
+/// Capture the current live token sequence (idle only).
+fn (mut rt GgufRuntime) cache_snapshot_current() ! {
+	if rt.prefix.cached.len == 0 || rt.pos != rt.prefix.cached.len {
+		return error('no live prefix to snapshot (pos=${rt.pos}, cached=${rt.prefix.cached.len})')
+	}
+	if prefix_snapshot_has(&rt.prefix, rt.pos, false, rt.prefix.cached) {
+		return
+	}
+	rt.take_prefix_snapshot(rt.pos, false, rt.prefix.cached)!
+}
+
+/// Restore a snapshot into live state and make its token prefix the live cache.
+fn (mut rt GgufRuntime) cache_load(slot int) ! {
+	if slot < 0 || slot >= prefix.max_snapshots || !rt.prefix.snaps[slot].valid {
+		return error('invalid snapshot slot ${slot}')
+	}
+	rt.restore_prefix_snapshot(slot)!
+	snap := &rt.prefix.snaps[slot]
+	rt.prefix.cached.clear()
+	rt.prefix.cached << snap.tokens[0..snap.pos]
+}
+
+fn (mut rt GgufRuntime) cache_pin(slot int, pinned bool) ! {
+	if !rt.prefix.index.pin(slot, pinned) {
+		return error('invalid snapshot slot ${slot}')
+	}
+}
+
+fn (mut rt GgufRuntime) cache_drop(slot int) ! {
+	if slot < 0 || slot >= prefix.max_snapshots || !rt.prefix.index.slots[slot].valid {
+		return error('invalid snapshot slot ${slot}')
+	}
+	rt.prefix.release_slot(slot)
+	rt.prefix.index.drop(slot)
+}
+
+fn (mut rt GgufRuntime) cache_clear_snapshots() {
+	for i in 0 .. prefix.max_snapshots {
+		rt.prefix.release_slot(i)
+	}
+	rt.prefix.index.clear()
+}
+
 fn (mut rt GgufRuntime) prepare_prefix(new_ids []u32) !PrefixPlan {
 	mut plan := PrefixPlan{}
 	if !rt.prefix.enabled {

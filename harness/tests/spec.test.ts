@@ -16,6 +16,7 @@ import {
   type JSONSchema,
 } from "../src/qwen4-template";
 import { MockEngine } from "./helpers/mock-engine";
+import type { CacheStateFrame } from "../src/protocol";
 
 const TOOL_SCHEMAS: Record<string, JSONSchema> = {
   bash: {
@@ -985,6 +986,47 @@ describe("T10 UDS engine client", () => {
     expect(generate).toBeDefined();
     expect(generate!.prompt).toBe(params.prompt);
     expect(generate!["preserve_thinking"]).toBe(true);
+  });
+
+  it("sends cache commands and resolves the ack", async () => {
+    const mock = await MockEngine.start();
+    CLEANUPS.push(() => mock.stop());
+    mock.serveMeta();
+    let unsolicited: CacheStateFrame | null = null;
+    const client = new EngineClient({
+      path: mock.path,
+      autoReconnect: false,
+      onCacheState: (frame) => {
+        unsolicited = frame;
+      },
+    });
+    CLEANUPS.push(() => client.close());
+    await client.connect();
+    await client.waitForReady(1000);
+
+    mock.handler = (frame, socket) => {
+      if (frame.op !== "cache") return;
+      mock.send(socket, {
+        op: "cache_state",
+        cmd_id: frame.cmd_id,
+        ok: true,
+        error: "",
+        action: frame.action,
+        snapshots: [{ slot: 1, pos: 100, system: false, pinned: true, bytes: 1024 }],
+        snapshot_count: 1,
+        slot_count: 2,
+        budget_bytes: 2048,
+        live_pos: 100,
+        cached: 100,
+      });
+    };
+
+    const state = await client.cache("pin", 1);
+    expect(state.ok).toBe(true);
+    expect(state.snapshots[0]?.pinned).toBe(true);
+    const sent = mock.received.find((frame) => frame.op === "cache");
+    expect(sent).toEqual({ op: "cache", cmd_id: state.cmd_id, action: "pin", slot: 1 });
+    expect((unsolicited as { cmd_id?: string } | null)?.cmd_id).toBe(state.cmd_id);
   });
 
   it("sends cancel and surfaces engine_disconnected", async () => {

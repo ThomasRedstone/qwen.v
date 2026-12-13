@@ -152,6 +152,7 @@ export interface SnapInfo {
   slot: number;
   pos: number;
   system: boolean;
+  pinned: boolean;
   bytes: number;
 }
 
@@ -179,6 +180,31 @@ export interface PrefixFrame {
   budget_bytes: number;
 }
 
+export type CacheAction = "state" | "snap" | "load" | "pin" | "unpin" | "drop" | "clear";
+
+/** Gateway -> engine control command; handled between generate requests. */
+export interface CacheCommandFrame {
+  op: "cache";
+  cmd_id: string;
+  action: CacheAction;
+  slot?: number;
+}
+
+/** Engine -> gateway snapshot state, both as a command ack and after auto-capture. */
+export interface CacheStateFrame {
+  op: "cache_state";
+  cmd_id: string;
+  ok: boolean;
+  error: string;
+  action: string;
+  snapshots: SnapInfo[];
+  snapshot_count: number;
+  slot_count: number;
+  budget_bytes: number;
+  live_pos: number;
+  cached: number;
+}
+
 export interface DoneFrame {
   op: "done";
   req_id: string;
@@ -202,6 +228,7 @@ export interface ErrorFrame {
 export type EngineResponseFrame =
   | EngineMeta
   | PrefixFrame
+  | CacheStateFrame
   | TokenFrame
   | ProgressFrame
   | DoneFrame
@@ -226,6 +253,7 @@ export function isEngineResponseFrame(value: unknown): value is EngineResponseFr
   return (
     op === "meta" ||
     op === "prefix" ||
+    op === "cache_state" ||
     op === "tok" ||
     op === "progress" ||
     op === "done" ||

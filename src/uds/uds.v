@@ -45,6 +45,41 @@ pub:
 	preserve_thinking bool
 }
 
+/// Control-plane command handled between generate requests. The engine owns the
+/// snapshot buffers, so these cannot run concurrently with a generate.
+pub struct CacheCommand {
+pub:
+	cmd_id string
+	action string
+	slot   int
+}
+
+pub struct CacheState {
+pub:
+	cmd_id         string
+	ok             bool
+	error          string
+	action         string
+	snapshots      [2]SnapInfo
+	snapshot_count int
+	slot_count     int
+	budget_bytes   u64
+	live_pos       int
+	cached         int
+}
+
+pub enum ServerEventKind {
+	request
+	command
+}
+
+pub struct ServerEvent {
+pub:
+	kind ServerEventKind
+	req  GenerateRequest
+	cmd  CacheCommand
+}
+
 pub struct Config {
 pub:
 	socket_path      string
@@ -58,6 +93,7 @@ pub:
 	slot   int
 	pos    int
 	system bool
+	pinned bool
 	bytes  u64
 }
 
@@ -88,6 +124,7 @@ pub:
 enum FrameKind {
 	meta
 	prefix
+	cache
 	token
 	progress
 	done
@@ -110,6 +147,7 @@ struct Frame {
 	progress_done   int
 	progress_total  int
 	prefix          PrefixInfo
+	cache           CacheState
 }
 
 @[heap]
@@ -139,6 +177,7 @@ mut:
 	conn_seq   u64
 	out_ch     chan Frame
 	req_ch     chan GenerateRequest
+	cmd_ch     chan CacheCommand
 	cancel     stdatomic.AtomicVal[bool]
 	disconnect stdatomic.AtomicVal[bool]
 	overflow   stdatomic.AtomicVal[bool]
@@ -153,6 +192,9 @@ mut:
 struct WireFrame {
 	op                string
 	req_id            string
+	cmd_id            string
+	action            string
+	slot              int
 	prompt            string
 	prompt_ids        []u32
 	snapshot_at       int
@@ -177,6 +219,7 @@ pub fn new_server(config Config) !&Server {
 		listener:   listener
 		out_ch:     chan Frame{cap: config.channel_capacity}
 		req_ch:     chan GenerateRequest{cap: 1}
+		cmd_ch:     chan CacheCommand{cap: 8}
 		detok:      detok
 		cancel:     stdatomic.AtomicVal[bool]{}
 		disconnect: stdatomic.AtomicVal[bool]{}
@@ -225,6 +268,35 @@ pub fn (mut s Server) next_request() ?GenerateRequest {
 	}
 }
 
+/// Blocks until the next request or cache command. Commands are only processed
+/// between requests, so the main loop never mutates snapshot state mid-generate.
+pub fn (mut s Server) next_event() ?ServerEvent {
+	for {
+		if s.stopped.load() {
+			return none
+		}
+		mut cmd := CacheCommand{}
+		if s.cmd_ch.try_pop(mut cmd) == .success {
+			return ServerEvent{
+				kind: .command
+				cmd:  cmd
+			}
+		}
+		mut req := GenerateRequest{}
+		if s.req_ch.try_pop(mut req) == .success {
+			s.active_mu.lock()
+			s.active_id = req.req_id
+			s.cancel.store(false)
+			s.active_mu.unlock()
+			return ServerEvent{
+				kind: .request
+				req:  req
+			}
+		}
+		time.sleep(1 * time.millisecond)
+	}
+}
+
 /// Non-blocking token emission from the decode loop. Never does I/O.
 /// `kv_hit_pct` is sent on the first frame of a request; -1 omits it.
 pub fn (mut s Server) send_token(req_id string, id u32, is_prefill_done bool, kv_used int, kv_hit_pct int) {
@@ -258,6 +330,17 @@ pub fn (mut s Server) send_prefix(req_id string, info PrefixInfo) {
 		kind:   .prefix
 		req_id: req_id
 		prefix: info
+	}
+	if s.out_ch.try_push(frame) != .success {
+		s.overflow.store(true)
+	}
+}
+
+pub fn (mut s Server) send_cache_state(state CacheState) {
+	frame := Frame{
+		kind:   .cache
+		req_id: state.cmd_id
+		cache:  state
 	}
 	if s.out_ch.try_push(frame) != .success {
 		s.overflow.store(true)
@@ -394,6 +477,25 @@ fn (mut s Server) handle_line(line string) {
 			}
 			s.active_mu.unlock()
 		}
+		'cache' {
+			if wf.cmd_id == '' {
+				s.send_error('', 'invalid_request', 'cache requires cmd_id')
+				return
+			}
+			cmd := CacheCommand{
+				cmd_id: wf.cmd_id
+				action: wf.action
+				slot:   wf.slot
+			}
+			if s.cmd_ch.try_push(cmd) != .success {
+				s.send_cache_state(CacheState{
+					cmd_id: wf.cmd_id
+					ok:     false
+					error:  'busy'
+					action: wf.action
+				})
+			}
+		}
 		else {
 			s.send_error(wf.req_id, 'invalid_request', 'unknown op ${wf.op}')
 		}
@@ -432,10 +534,22 @@ fn (mut s Server) write_frame(f Frame) {
 				if i > 0 {
 					snaps += ','
 				}
-				snaps += '{"slot":${sn.slot},"pos":${sn.pos},"system":${sn.system},"bytes":${sn.bytes}}'
+				snaps += '{"slot":${sn.slot},"pos":${sn.pos},"system":${sn.system},"pinned":${sn.pinned},"bytes":${sn.bytes}}'
 			}
 			snaps += ']'
 			'{"op":"prefix","req_id":"${json_escape(f.req_id)}","prompt":${f.prefix.prompt},"cached":${f.prefix.cached},"lcp":${f.prefix.lcp},"start":${f.prefix.start},"hit":${f.prefix.hit},"restored":${f.prefix.restored},"reset":${f.prefix.reset},"snap_at":${f.prefix.snap_at},"diverge":${f.prefix.diverge},"diverge_at":${f.prefix.diverge_at},"cached_tok":${f.prefix.cached_tok},"new_tok":${f.prefix.new_tok},"snapshot_bytes":${f.prefix.snapshot_bytes},"slot_count":${f.prefix.slot_count},"budget_bytes":${f.prefix.budget_bytes},"snapshots":${snaps}}\n'
+		}
+		.cache {
+			mut snaps := '['
+			for i in 0 .. f.cache.snapshot_count {
+				sn := f.cache.snapshots[i]
+				if i > 0 {
+					snaps += ','
+				}
+				snaps += '{"slot":${sn.slot},"pos":${sn.pos},"system":${sn.system},"pinned":${sn.pinned},"bytes":${sn.bytes}}'
+			}
+			snaps += ']'
+			'{"op":"cache_state","cmd_id":"${json_escape(f.cache.cmd_id)}","ok":${f.cache.ok},"error":"${json_escape(f.cache.error)}","action":"${json_escape(f.cache.action)}","snapshots":${snaps},"snapshot_count":${f.cache.snapshot_count},"slot_count":${f.cache.slot_count},"budget_bytes":${f.cache.budget_bytes},"live_pos":${f.cache.live_pos},"cached":${f.cache.cached}}\n'
 		}
 		.token {
 			if f.kv_hit_pct >= 0 {

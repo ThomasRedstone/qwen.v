@@ -109,6 +109,7 @@ fn prefix_info(c &PrefixCache, plan PrefixPlan, prompt_len int, snap_at int,
 				slot:   i
 				pos:    c.index.slots[i].pos
 				system: c.index.slots[i].system
+				pinned: c.index.slots[i].pinned
 				bytes:  snapshot_region_bytes(c.sizes)
 			}
 			count++
@@ -133,6 +134,39 @@ fn prefix_info(c &PrefixCache, plan PrefixPlan, prompt_len int, snap_at int,
 		snapshot_count: count
 		slot_count:     prefix.max_snapshots
 		budget_bytes:   snapshot_region_bytes(c.sizes) * u64(prefix.max_snapshots)
+	}
+}
+
+/// State reported by the HUD cache control plane after a command (or after an
+/// automatic turn capture). `live_pos` is the model position, `cached` the
+/// token-keyed live prefix length.
+pub fn cache_state(c &PrefixCache, cmd_id string, ok bool, err_msg string, action string,
+	live_pos int) uds.CacheState {
+	mut snaps := [2]uds.SnapInfo{}
+	mut count := 0
+	for i in 0 .. prefix.max_snapshots {
+		if c.index.slots[i].valid && c.snaps[i].valid {
+			snaps[count] = uds.SnapInfo{
+				slot:   i
+				pos:    c.index.slots[i].pos
+				system: c.index.slots[i].system
+				pinned: c.index.slots[i].pinned
+				bytes:  snapshot_region_bytes(c.sizes)
+			}
+			count++
+		}
+	}
+	return uds.CacheState{
+		cmd_id:         cmd_id
+		ok:             ok
+		error:          err_msg
+		action:         action
+		snapshots:      snaps
+		snapshot_count: count
+		slot_count:     prefix.max_snapshots
+		budget_bytes:   snapshot_region_bytes(c.sizes) * u64(prefix.max_snapshots)
+		live_pos:       live_pos
+		cached:         c.cached.len
 	}
 }
 
@@ -300,6 +334,49 @@ fn (mut m Model) clear_prefix_cache() {
 		s.valid = false
 		s.tokens.clear()
 	}
+}
+
+/// Capture the current live token sequence (idle only).
+fn (mut m Model) cache_snapshot_current() ! {
+	if m.prefix.cached.len == 0 || m.pos != m.prefix.cached.len {
+		return error('no live prefix to snapshot (pos=${m.pos}, cached=${m.prefix.cached.len})')
+	}
+	if prefix_snapshot_has(&m.prefix, m.pos, false, m.prefix.cached) {
+		return
+	}
+	m.take_prefix_snapshot(m.pos, false, m.prefix.cached)!
+}
+
+/// Restore a snapshot into live state and make its token prefix the live cache.
+fn (mut m Model) cache_load(slot int) ! {
+	if slot < 0 || slot >= prefix.max_snapshots || !m.prefix.snaps[slot].valid {
+		return error('invalid snapshot slot ${slot}')
+	}
+	m.restore_prefix_snapshot(slot)!
+	snap := &m.prefix.snaps[slot]
+	m.prefix.cached.clear()
+	m.prefix.cached << snap.tokens[0..snap.pos]
+}
+
+fn (mut m Model) cache_pin(slot int, pinned bool) ! {
+	if !m.prefix.index.pin(slot, pinned) {
+		return error('invalid snapshot slot ${slot}')
+	}
+}
+
+fn (mut m Model) cache_drop(slot int) ! {
+	if slot < 0 || slot >= prefix.max_snapshots || !m.prefix.index.slots[slot].valid {
+		return error('invalid snapshot slot ${slot}')
+	}
+	m.prefix.release_slot(slot)
+	m.prefix.index.drop(slot)
+}
+
+fn (mut m Model) cache_clear_snapshots() {
+	for i in 0 .. prefix.max_snapshots {
+		m.prefix.release_slot(i)
+	}
+	m.prefix.index.clear()
 }
 
 // A snapshot is usable only when the new prompt starts with the exact ids it

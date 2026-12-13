@@ -14,6 +14,7 @@ pub mut:
 	pos    int
 	valid  bool
 	system bool
+	pinned bool
 }
 
 pub struct Index {
@@ -60,6 +61,7 @@ pub fn (mut idx Index) add(pos int, system bool) int {
 			pos:    pos
 			valid:  true
 			system: true
+			pinned: idx.slots[0].pinned
 		}
 		return 0
 	}
@@ -74,17 +76,26 @@ pub fn (mut idx Index) add(pos int, system bool) int {
 				pos:    pos
 				valid:  true
 				system: false
+				pinned: false
 			}
 			return i
 		}
 	}
-	mut min_pos := idx.slots[1].pos
-	mut min_slot := 1
-	for i in 2 .. max_snapshots {
-		if idx.slots[i].pos < min_pos {
-			min_pos = idx.slots[i].pos
+	mut min_pos := 0
+	mut min_slot := -1
+	for i in 1 .. max_snapshots {
+		slot := idx.slots[i]
+		if !slot.valid || slot.pinned {
+			continue
+		}
+		if min_slot < 0 || slot.pos < min_pos {
+			min_pos = slot.pos
 			min_slot = i
 		}
+	}
+	if min_slot < 0 {
+		// Every turn slot is pinned: keep them and skip this capture.
+		return -1
 	}
 	if pos <= min_pos {
 		return -1
@@ -93,6 +104,7 @@ pub fn (mut idx Index) add(pos int, system bool) int {
 		pos:    pos
 		valid:  true
 		system: false
+		pinned: false
 	}
 	return min_slot
 }
@@ -121,4 +133,22 @@ pub fn (mut idx Index) invalidate_after(limit int) {
 			idx.slots[i].valid = false
 		}
 	}
+}
+
+/// Pin keeps a turn snapshot from being evicted by `add`.
+pub fn (mut idx Index) pin(slot int, pinned bool) bool {
+	if slot < 0 || slot >= max_snapshots || !idx.slots[slot].valid {
+		return false
+	}
+	idx.slots[slot].pinned = pinned
+	return true
+}
+
+/// Drop frees the bookkeeping for one snapshot; the caller releases buffers.
+pub fn (mut idx Index) drop(slot int) bool {
+	if slot < 0 || slot >= max_snapshots || !idx.slots[slot].valid {
+		return false
+	}
+	idx.slots[slot] = Snapshot{}
+	return true
 }

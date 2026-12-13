@@ -3,7 +3,7 @@
  * tok/s and phase are derived here rather than instrumented into the engine.
  */
 
-import type { PrefixFrame } from "./protocol";
+import type { CacheStateFrame, PrefixFrame } from "./protocol";
 
 export type SessionPhase = "PREFILL" | "THINK" | "GEN" | "TOOL";
 
@@ -43,6 +43,8 @@ export interface TelemetryView {
   };
   /** Aggregate decode tokens/second, newest last, ~10 Hz over 1 s buckets. */
   spark: number[];
+  /** Latest engine snapshot state (command ack or auto-capture). */
+  cache: CacheStateFrame | null;
 }
 
 interface SessionRecord {
@@ -91,6 +93,7 @@ export class TelemetryHub {
   private readonly recent: SessionSnapshot[] = [];
   private readonly totals = { requests: 0, completed: 0, errors: 0, tokens: 0 };
   private readonly spark: number[] = [];
+  private cache: CacheStateFrame | null = null;
   private lastSparkAt = 0;
 
   begin(
@@ -222,6 +225,14 @@ export class TelemetryHub {
     return this.active.size;
   }
 
+  cacheState(frame: CacheStateFrame | null): void {
+    this.cache = frame;
+  }
+
+  cacheView(): CacheStateFrame | null {
+    return this.cache;
+  }
+
   view(): TelemetryView {
     const now = nowMs();
     const sessions = [...this.active.values()]
@@ -244,6 +255,7 @@ export class TelemetryHub {
       last: sessions[sessions.length - 1] ?? this.recent[0] ?? null,
       totals: { ...this.totals },
       spark: [...this.spark],
+      cache: this.cache,
     };
   }
 

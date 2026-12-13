@@ -33,6 +33,7 @@ import {
   type DoneFrame,
   type EngineMeta,
   type ErrorFrame,
+  type CacheAction,
 } from "./protocol";
 import { Qwen4StreamParser, type ParserEvent, type ParsedToolCall } from "./qwen4-parser";
 import {
@@ -52,6 +53,8 @@ const CORS_HEADERS: Record<string, string> = {
   "access-control-allow-headers": "authorization, content-type, x-api-key",
   "access-control-allow-methods": "GET, POST, OPTIONS",
 };
+
+const CACHE_ACTIONS = new Set(["state", "snap", "load", "pin", "unpin", "drop", "clear"]);
 
 export interface GatewayConfig {
   port?: number;
@@ -221,11 +224,16 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
       path: config.engineSocket ?? process.env["QWEN4_ENGINE_SOCKET"] ?? DEFAULT_ENGINE_SOCKET,
       onStatus: (connected, meta) => {
         if (!connected) {
+          hub.cacheState(null);
           console.warn(`[engine] disconnected${meta === null ? "" : ` (${meta.model_id})`}`);
         } else if (meta !== null) {
           console.log(
             `[engine] ready model=${meta.model_id} quant=${meta.quant} ctx=${meta.max_ctx}`,
           );
+          void engine
+            .cache("state")
+            .then((state) => hub.cacheState(state))
+            .catch(() => {});
           if (meta.max_ctx < 16384) {
             console.warn(
               `[engine] ctx=${meta.max_ctx} is small; agent prompts (Zed system+tools) often exceed it. ` +
@@ -235,6 +243,7 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
           }
         }
       },
+      onCacheState: (frame) => hub.cacheState(frame),
     });
   if (ownsEngine) {
     void (engine as EngineClient).connect().catch((err: unknown) => {
@@ -1051,6 +1060,56 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
 
         if (url.pathname === "/control/engine" && req.method === "GET") {
           return respond(json(controlView()));
+        }
+
+        if (url.pathname === "/control/cache" && req.method === "GET") {
+          const cached = hub.cacheView();
+          if (cached !== null) return respond(json(cached));
+          const state = await engine.cache("state");
+          hub.cacheState(state);
+          return respond(json(state));
+        }
+
+        if (url.pathname === "/control/cache" && req.method === "POST") {
+          let action = "";
+          let slot: number | undefined;
+          try {
+            const body = (await req.json()) as { action?: unknown; slot?: unknown } | null;
+            if (body !== null && typeof body.action === "string") action = body.action;
+            if (body !== null && body.slot !== undefined) {
+              if (typeof body.slot !== "number" || !Number.isInteger(body.slot) || body.slot < 0) {
+                throw new HttpError(400, "invalid_slot", "slot must be a non-negative integer");
+              }
+              slot = body.slot;
+            }
+          } catch (err) {
+            if (err instanceof HttpError) throw err;
+            throw new HttpError(400, "invalid_request", "cache command body must be JSON");
+          }
+          if (!CACHE_ACTIONS.has(action)) {
+            throw new HttpError(
+              400,
+              "invalid_cache_action",
+              `action must be one of ${[...CACHE_ACTIONS].join(", ")}`,
+            );
+          }
+          if (hub.activeCount > 0) {
+            throw new HttpError(
+              409,
+              "engine_busy",
+              "snapshot control is idle-only; wait for the current request to finish",
+            );
+          }
+          const state = await engine.cache(action as CacheAction, slot);
+          hub.cacheState(state);
+          if (!state.ok) {
+            throw new HttpError(
+              409,
+              "cache_command_failed",
+              state.error === "" ? `cache ${action} failed` : state.error,
+            );
+          }
+          return respond(json(state));
         }
 
         if (url.pathname === "/control/engine/start" && req.method === "POST") {

@@ -133,6 +133,53 @@ fn (mut m Model) run_uds_request(mut server uds.Server, req uds.GenerateRequest)
 			}
 		}
 	}
+	server.send_cache_state(cache_state(&m.prefix, '', true, '', 'auto', m.pos))
+}
+
+fn (mut m Model) handle_cache_command(mut server uds.Server, cmd uds.CacheCommand) {
+	mut ok := true
+	mut err_msg := ''
+	match cmd.action {
+		'state' {}
+		'snap' {
+			m.cache_snapshot_current() or {
+				ok = false
+				err_msg = err.str()
+			}
+		}
+		'load' {
+			m.cache_load(cmd.slot) or {
+				ok = false
+				err_msg = err.str()
+			}
+		}
+		'pin' {
+			m.cache_pin(cmd.slot, true) or {
+				ok = false
+				err_msg = err.str()
+			}
+		}
+		'unpin' {
+			m.cache_pin(cmd.slot, false) or {
+				ok = false
+				err_msg = err.str()
+			}
+		}
+		'drop' {
+			m.cache_drop(cmd.slot) or {
+				ok = false
+				err_msg = err.str()
+			}
+		}
+		'clear' {
+			m.cache_clear_snapshots()
+		}
+		else {
+			ok = false
+			err_msg = 'unknown cache action ${cmd.action}'
+		}
+	}
+	server.send_cache_state(cache_state(&m.prefix, cmd.cmd_id, ok, err_msg, cmd.action, m.pos))
 }
 
 fn run_uds_session(core string, tokenizer_path string, threads int, socket_path string) {
@@ -233,16 +280,25 @@ fn run_uds_session(core string, tokenizer_path string, threads int, socket_path 
 	}
 	println('READY uds=${socket_path} tokenizer=${tokenizer_path} engram=${has_engram}')
 	C.qw4_flush_stdout()
+	server.send_cache_state(cache_state(&m.prefix, '', true, '', 'state', m.pos))
 
 	for {
-		req := server.next_request() or { break }
-		m.run_uds_request(mut server, req) or {
-			// The live recurrent state is at an unknown position, but token-keyed
-			// snapshots are still valid. Drop only cached_ids so a retry can restore
-			// the best snapshot instead of cold-prefilling the whole conversation.
-			m.prefix.cached.clear()
-			if !server.cancelled() {
-				server.send_error(req.req_id, 'internal', err.str())
+		event := server.next_event() or { break }
+		match event.kind {
+			.request {
+				req := event.req
+				m.run_uds_request(mut server, req) or {
+					// The live recurrent state is at an unknown position, but token-keyed
+					// snapshots are still valid. Drop only cached_ids so a retry can restore
+					// the best snapshot instead of cold-prefilling the whole conversation.
+					m.prefix.cached.clear()
+					if !server.cancelled() {
+						server.send_error(req.req_id, 'internal', err.str())
+					}
+				}
+			}
+			.command {
+				m.handle_cache_command(mut server, event.cmd)
 			}
 		}
 	}
@@ -395,6 +451,53 @@ fn run_uds_gguf_request(mut server uds.Server, mut rt GgufRuntime, req uds.Gener
 			rt.take_prefix_snapshot(rt.pos, false, rt.prefix.cached) or {}
 		}
 	}
+	server.send_cache_state(cache_state(&rt.prefix, '', true, '', 'auto', rt.pos))
+}
+
+fn (mut rt GgufRuntime) handle_cache_command(mut server uds.Server, cmd uds.CacheCommand) {
+	mut ok := true
+	mut err_msg := ''
+	match cmd.action {
+		'state' {}
+		'snap' {
+			rt.cache_snapshot_current() or {
+				ok = false
+				err_msg = err.str()
+			}
+		}
+		'load' {
+			rt.cache_load(cmd.slot) or {
+				ok = false
+				err_msg = err.str()
+			}
+		}
+		'pin' {
+			rt.cache_pin(cmd.slot, true) or {
+				ok = false
+				err_msg = err.str()
+			}
+		}
+		'unpin' {
+			rt.cache_pin(cmd.slot, false) or {
+				ok = false
+				err_msg = err.str()
+			}
+		}
+		'drop' {
+			rt.cache_drop(cmd.slot) or {
+				ok = false
+				err_msg = err.str()
+			}
+		}
+		'clear' {
+			rt.cache_clear_snapshots()
+		}
+		else {
+			ok = false
+			err_msg = 'unknown cache action ${cmd.action}'
+		}
+	}
+	server.send_cache_state(cache_state(&rt.prefix, cmd.cmd_id, ok, err_msg, cmd.action, rt.pos))
 }
 
 fn run_uds_gguf_session(core string, tokenizer_path string, threads int, socket_path string) {
@@ -458,9 +561,17 @@ fn run_uds_gguf_session(core string, tokenizer_path string, threads int, socket_
 	}
 	println('READY uds=${socket_path} tokenizer=${tokenizer_path} engram=${engram != '-'}')
 	C.qw4_flush_stdout()
+	server.send_cache_state(cache_state(&rt.prefix, '', true, '', 'state', rt.pos))
 	for {
-		req := server.next_request() or { break }
-		run_uds_gguf_request(mut server, mut rt, req)
+		event := server.next_event() or { break }
+		match event.kind {
+			.request {
+				run_uds_gguf_request(mut server, mut rt, event.req)
+			}
+			.command {
+				rt.handle_cache_command(mut server, event.cmd)
+			}
+		}
 	}
 	rt.prefix.free()
 	server.stop()

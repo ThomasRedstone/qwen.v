@@ -60,3 +60,33 @@ fn test_short_turn_does_not_evict_long_snapshot() {
 	assert idx.add(2000, false) == 1
 	assert idx.slots[1].pos == 2000
 }
+
+fn test_pinned_turn_survives_eviction() {
+	mut idx := Index{}
+	assert idx.add(64, true) == 0
+	assert idx.add(100, false) == 1
+	assert idx.pin(1, true)
+	// A longer turn cannot evict a pinned slot.
+	assert idx.add(200, false) == -1
+	assert idx.slots[1].pos == 100
+	assert idx.slots[1].pinned
+	assert idx.pin(1, false)
+	assert idx.add(200, false) == 1
+	assert idx.slots[1].pos == 200
+	assert !idx.slots[1].pinned
+}
+
+fn test_pin_survives_system_replace_and_drop_frees_slot() {
+	mut idx := Index{}
+	idx.add(64, true)
+	assert idx.pin(0, true)
+	idx.add(32, true)
+	assert idx.slots[0].pinned
+	assert idx.add(100, false) == 1
+	assert idx.drop(1)
+	assert !idx.slots[1].valid
+	assert idx.add(200, false) == 1
+	assert idx.slots[1].pos == 200
+	assert !idx.drop(5)
+	assert !idx.pin(5, true)
+}

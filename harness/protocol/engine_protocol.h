@@ -22,12 +22,14 @@
 /* Bun -> engine */
 #define QWEN4_OP_GENERATE               "generate"
 #define QWEN4_OP_CANCEL                 "cancel"
+#define QWEN4_OP_CACHE                  "cache"
 
 /* Engine -> Bun */
 #define QWEN4_OP_META                   "meta"
 #define QWEN4_OP_TOKEN                  "tok"
 #define QWEN4_OP_DONE                   "done"
 #define QWEN4_OP_ERROR                  "err"
+#define QWEN4_OP_CACHE_STATE            "cache_state"
 
 /* done.reason */
 #define QWEN4_DONE_STOP                 "stop"
@@ -66,6 +68,9 @@
  * generate: req_id, prompt, prompt_ids, snapshot_at, temperature, top_p,
  *           top_k, max_tokens, stop, preserve_thinking, protocol
  * cancel:   req_id
+ * cache:    cmd_id, action (state|snap|load|pin|unpin|drop|clear), slot
+ * cache_state: cmd_id, ok, error, action, snapshots[{slot,pos,system,pinned,bytes}],
+ *           snapshot_count, slot_count, budget_bytes, live_pos, cached
  * meta:     model_id, quant, max_ctx, engine_version (optional: vocab_size,
  *           layers, experts, expert_quant, max_batch, tokenizer, think_open,
  *           think_close)
@@ -88,6 +93,8 @@
  *   - Emit `done` or `err` for every accepted `generate`.
  *   - On `cancel`, stop decoding promptly; `done` with reason "abort" is fine.
  *   - `tok.text` may split UTF-8 code points and delimiters arbitrarily.
+ *   - Handle `cache` commands only between generates; answer each with
+ *     `cache_state`, and emit an extra `cache_state` after automatic capture.
  */
 
 #endif /* QWEN4_ENGINE_PROTOCOL_H */

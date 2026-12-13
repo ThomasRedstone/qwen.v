@@ -97,6 +97,60 @@ fn test_real_tokenizer_if_present() ! {
 	assert out2 == 'héllo 世界 🚀 <think>reason</think>'
 }
 
+fn test_cache_command_roundtrip() ! {
+	write_test_tokenizer()!
+	defer {
+		os.rm(test_tokenizer) or {}
+		os.rm(test_socket) or {}
+	}
+	mut s := new_server(Config{
+		socket_path:    test_socket
+		tokenizer_path: test_tokenizer
+		meta:           Meta{
+			model_id:       'qwen4-test'
+			quant:          'Q4_0'
+			max_ctx:        8192
+			engine_version: 'test'
+			think_open:     '<think>'
+			think_close:    '</think>'
+		}
+	})!
+	defer {
+		s.stop()
+	}
+
+	time.sleep(50 * time.millisecond)
+	mut c := unix.connect_stream(test_socket)!
+	defer {
+		c.close() or {}
+	}
+	meta := read_line(mut c)
+	assert meta.contains('"op":"meta"')
+
+	c.write_string('{"op":"cache","cmd_id":"c1","action":"pin","slot":1}\n')!
+	event := s.next_event() or { panic('no event') }
+	assert event.kind == .command
+	assert event.cmd.cmd_id == 'c1'
+	assert event.cmd.action == 'pin'
+	assert event.cmd.slot == 1
+
+	s.send_cache_state(CacheState{
+		cmd_id:         'c1'
+		ok:             true
+		action:         'pin'
+		slot_count:     2
+		budget_bytes:   1024
+		live_pos:       100
+		cached:         100
+	})
+	line := read_line(mut c)
+	assert line.contains('"op":"cache_state"')
+	assert line.contains('"cmd_id":"c1"')
+	assert line.contains('"ok":true')
+	assert line.contains('"slot_count":2')
+	assert line.contains('"live_pos":100')
+}
+
 fn test_server_emits_meta_tokens_and_done() ! {
 	write_test_tokenizer()!
 	defer {

@@ -3,11 +3,12 @@ import { unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { GenerateHandlers, GenerateParams, InferenceEngine } from "../../src/engine-client";
-import type { EngineMeta, TokenFrame } from "../../src/protocol";
+import type { CacheAction, CacheStateFrame, EngineMeta, TokenFrame } from "../../src/protocol";
 
 export type MockRequestFrame =
   | { op: "generate"; req_id: string; prompt: string; [key: string]: unknown }
-  | { op: "cancel"; req_id: string };
+  | { op: "cancel"; req_id: string }
+  | { op: "cache"; cmd_id: string; action: string; slot?: number };
 
 export type MockHandler = (
   frame: MockRequestFrame,
@@ -145,6 +146,20 @@ export class FakeEngine implements InferenceEngine {
   connected = true;
   readonly requests: Array<{ reqId: string; params: GenerateParams }> = [];
   readonly cancels: string[] = [];
+  readonly cacheCalls: Array<{ action: CacheAction; slot?: number }> = [];
+  cacheResult: CacheStateFrame = {
+    op: "cache_state",
+    cmd_id: "",
+    ok: true,
+    error: "",
+    action: "state",
+    snapshots: [],
+    snapshot_count: 0,
+    slot_count: 2,
+    budget_bytes: 0,
+    live_pos: 0,
+    cached: 0,
+  };
   script: FakeScript;
 
   constructor(script?: FakeScript, meta: Partial<EngineMeta> = {}) {
@@ -176,6 +191,11 @@ export class FakeEngine implements InferenceEngine {
 
   cancel(reqId: string): void {
     this.cancels.push(reqId);
+  }
+
+  async cache(action: CacheAction, slot?: number): Promise<CacheStateFrame> {
+    this.cacheCalls.push({ action, ...(slot === undefined ? {} : { slot }) });
+    return { ...this.cacheResult, cmd_id: `fake-${this.cacheCalls.length}`, action };
   }
 
   close(): void {
