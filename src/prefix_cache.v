@@ -83,13 +83,15 @@ pub mut:
 	cached  []u32
 	snaps   [prefix.max_snapshots]PrefixSnapshot
 	// Disk warm tier (see kv_disk.v).
-	disk_dir     string
-	disk_fp      string
-	disk_budget  u64
-	disk_ttl     i64 // seconds; <= 0 disables TTL reaping
-	disk_enabled bool
-	disk_entries []DiskEntry
-	disk_bytes   u64
+	disk_dir             string
+	disk_fp              string
+	disk_budget          u64
+	disk_ttl             i64 // seconds; <= 0 disables TTL reaping
+	disk_high_water_pct  int // evict above this fraction of budget (default 90)
+	disk_low_water_pct   int // evict down to this fraction (default 80)
+	disk_enabled         bool
+	disk_entries         []DiskEntry
+	disk_bytes           u64
 }
 
 struct PrefixPlan {
@@ -195,11 +197,14 @@ pub fn cache_state(c &PrefixCache, cmd_id string, ok bool, err_msg string, actio
 		budget_bytes:      snapshot_region_bytes(c.sizes) * u64(prefix.max_snapshots)
 		live_pos:          live_pos
 		cached:            c.cached.len
-		disk_snapshots:    disk
-		disk_count:        dcount
-		disk_bytes:        c.disk_bytes
-		disk_budget_bytes: c.disk_budget
-		disk_dir:          c.disk_dir
+		disk_snapshots:      disk
+		disk_count:          dcount
+		disk_bytes:          c.disk_bytes
+		disk_budget_bytes:   c.disk_budget
+		disk_ttl_secs:       c.disk_ttl
+		disk_high_water_pct: c.disk_high_water_pct
+		disk_low_water_pct:  c.disk_low_water_pct
+		disk_dir:            c.disk_dir
 	}
 }
 

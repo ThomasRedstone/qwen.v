@@ -20,6 +20,11 @@ import {
   type TokenFrame,
 } from "./protocol";
 
+/** Runtime retention override for the `policy` cache action. */
+export type CachePolicy = Partial<
+  Pick<CacheCommandFrame, "budget_mb" | "ttl_h" | "high_water_pct">
+>;
+
 export interface GenerateParams {
   prompt: string;
   prompt_ids?: number[];
@@ -46,7 +51,7 @@ export interface InferenceEngine {
   generate(reqId: string, params: GenerateParams, handlers: GenerateHandlers): void;
   cancel(reqId: string): void;
   /** Snapshot control; resolves with the engine's full cache state. */
-  cache(action: CacheAction, slot?: number, id?: string): Promise<CacheStateFrame>;
+  cache(action: CacheAction, slot?: number, id?: string, policy?: CachePolicy): Promise<CacheStateFrame>;
   close(): void;
   waitForReady?(timeoutMs?: number): Promise<EngineMeta>;
 }
@@ -192,7 +197,7 @@ export class EngineClient implements InferenceEngine {
     }
   }
 
-  cache(action: CacheAction, slot?: number, id?: string): Promise<CacheStateFrame> {
+  cache(action: CacheAction, slot?: number, id?: string, policy?: CachePolicy): Promise<CacheStateFrame> {
     if (this.socket === null) {
       return Promise.reject(new HttpError(503, "engine_unavailable", "engine is not connected"));
     }
@@ -203,6 +208,7 @@ export class EngineClient implements InferenceEngine {
       action,
       ...(slot === undefined ? {} : { slot }),
       ...(id === undefined || id === "" ? {} : { id }),
+      ...(policy ?? {}),
     };
     return new Promise<CacheStateFrame>((resolve, reject) => {
       const timer = setTimeout(() => {

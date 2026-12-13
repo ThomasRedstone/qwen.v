@@ -58,17 +58,26 @@ also carry a body, `POST /control/engine/start {"core":"…"}`. The gateway spaw
 `bin/qwen4_serve` with `QWEN4_CORE`/`QWEN4_TOKENIZER_BIN` and streams its startup log
 (including `ctx=…`) into the card. Set `QWEN4_CONTROL=0` to disable this.
 
-The **KV / Sessions** card manages the engine's snapshot cache in two tiers.
-The **SNAPSHOTS** list is host RAM: `SNAPSHOT` captures the current live prefix,
-each row has `LOAD` (restore into live state), `PIN`/`UNPIN` (protect from
-auto-eviction), and `×` (drop), and `CLEAR` drops all slots. The **DISK** list is
-the persistent warm tier: every `take_prefix_snapshot` also writes a `.qkv`
-file, each row targets a snapshot `id` with the same `LOAD`/`PIN`/`UNPIN`/`×`,
-and `PURGE` deletes all unpinned disk snapshots. This is idle-only: the gateway
+The HUD has two reciprocal views, switchable from the top tabs or with
+`F1`/`F2` (`1`/`2`, `Alt+1`/`Alt+2`): **`[F1] ENGINE & DASHBOARD`** (engine
+control, pipeline, GPU/host telemetry, API request log) and **`[F2] KV &
+SESSIONS`** (storage budget, retention policy, session list, inspector, audit
+log). Each view embeds a compact card that expands into the other; `/` focuses
+the session filter and `Esc` clears it or returns to F1.
+
+The KV workspace manages the cache in two tiers. RAM rows come from the live
+snapshots: `SAVE SNAPSHOT`/`NEW SESSION` capture the live prefix, and rows offer
+`LOAD`/`PIN`/`UNPIN`/`OFFLOAD`/`×`. Disk rows are the persistent warm tier
+targeted by snapshot `id`; `/` filters, a single click selects into the
+inspector, and a double click promotes a disk snapshot into RAM. `PRUNE STALE`
+deletes TTL-expired unpinned snapshots, `PURGE ALL DISK` deletes all unpinned
+snapshots, and `DRY RUN` logs what a prune would reclaim. `CONFIG` edits the
+disk budget, TTL, and high-water mark at runtime. This is idle-only: the gateway
 returns `409 engine_busy` during a generate. The same API is available at
 `GET /control/cache` and
-`POST /control/cache {"action":"snap|load|pin|unpin|drop|clear|purge","slot":1}`
-or `{"action":"load|pin|unpin|drop","id":"turn-64-1a2b3c4d"}`.
+`POST /control/cache {"action":"snap|load|pin|unpin|drop|clear|purge|prune","slot":1}`
+or `{"action":"load|pin|unpin|drop","id":"turn-64-1a2b3c4d"}`, plus
+`{"action":"policy","budget_mb":4096,"ttl_h":24,"high_water_pct":90}`.
 
 RAM snapshots are process-local. Disk snapshots survive a restart and are
 restored automatically when no RAM slot matches, so switching Zed threads or
@@ -78,7 +87,8 @@ old files are hidden (not deleted). Unpinned snapshots are reaped by TTL (age
 since last use) and by LRU when the budget is exceeded; pinned ones are exempt.
 There is no compression. Set `QWEN4_KV_DIR` (default `$HOME/.cache/qwen4/kv`),
 `QWEN4_KV_MAX_MB` (default `2048`), `QWEN4_KV_TTL_H` (default `72`, `0`
-disables TTL), or `QWEN4_KV_DISK=0` to disable the tier. Run
+disables TTL), `QWEN4_KV_HIGH_WATER_PCT` (default `90`; LRU evicts down to
+`high - 10`), or `QWEN4_KV_DISK=0` to disable the tier. Run
 `bin/qwen4_serve --test-kv-disk [dir]` for a GPU-free
 write/read/CRC/fingerprint/pin/TTL selftest.
 
@@ -142,6 +152,7 @@ Point an OpenAI-compatible agent at `http://127.0.0.1:8000/v1` with model id
 | `QWEN4_KV_DIR` | `$HOME/.cache/qwen4/kv` | Persistent KV snapshot directory (warm tier) |
 | `QWEN4_KV_MAX_MB` | `2048` | Disk snapshot budget; LRU-evicts unpinned entries past it |
 | `QWEN4_KV_TTL_H` | `72` | Reap unpinned disk snapshots older than this many hours (`0` disables) |
+| `QWEN4_KV_HIGH_WATER_PCT` | `90` | LRU evicts when usage exceeds this % of budget, down to `high - 10`% |
 | `QWEN4_KV_DISK` | `1` | `0` disables the disk tier (RAM-only snapshots) |
 
 `createGateway()` also accepts overrides (`thinkOpen`, `thinkClose`,

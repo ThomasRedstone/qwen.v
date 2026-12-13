@@ -563,7 +563,14 @@ fn (mut c PrefixCache) disk_enforce_budget() ! {
 		total += e.bytes
 	}
 	c.disk_bytes = total
-	for c.disk_bytes > c.disk_budget {
+	high_pct := if c.disk_high_water_pct > 0 { c.disk_high_water_pct } else { 100 }
+	low_pct := if c.disk_low_water_pct > 0 { c.disk_low_water_pct } else { high_pct }
+	high := c.disk_budget * u64(high_pct) / 100
+	low := c.disk_budget * u64(low_pct) / 100
+	if c.disk_bytes <= high {
+		return
+	}
+	for c.disk_bytes > low {
 		mut victim := -1
 		mut oldest := i64(1 << 62)
 		for i, e in c.disk_entries {
@@ -581,6 +588,31 @@ fn (mut c PrefixCache) disk_enforce_budget() ! {
 		}
 		c.disk_delete(c.disk_entries[victim].id) or { break }
 	}
+}
+
+// Runtime retention policy update (`cache` action "policy"). Only positive
+// fields are applied; disabling TTL/budget still means editing the env and
+// restarting the engine.
+fn (mut c PrefixCache) apply_policy(budget_mb int, ttl_h int, high_water_pct int) ! {
+	if budget_mb > 0 {
+		c.disk_budget = u64(budget_mb) * 1024 * 1024
+	}
+	if ttl_h > 0 {
+		c.disk_ttl = i64(ttl_h) * 3600
+	}
+	if high_water_pct > 0 {
+		mut high := high_water_pct
+		if high < 50 {
+			high = 50
+		}
+		if high > 100 {
+			high = 100
+		}
+		c.disk_high_water_pct = high
+		c.disk_low_water_pct = if high - 10 < 10 { 10 } else { high - 10 }
+	}
+	c.disk_enforce_ttl()
+	c.disk_enforce_budget()!
 }
 
 fn (mut c PrefixCache) disk_find_match(ids []u32, limit int) ?int {
@@ -626,6 +658,17 @@ fn init_kv_disk(mut c PrefixCache, model_id string, quant string, ctx int, core 
 	if ttl_h < 0 {
 		ttl_h = 0
 	}
+	mut high_pct := (os.getenv_opt('QWEN4_KV_HIGH_WATER_PCT') or { '90' }).int()
+	if high_pct < 50 {
+		high_pct = 50
+	}
+	if high_pct > 100 {
+		high_pct = 100
+	}
+	mut low_pct := high_pct - 10
+	if low_pct < 10 {
+		low_pct = 10
+	}
 	st := os.stat(core) or { os.Stat{} }
 	fp := '${model_id}:${quant}:${ctx}:engram=${engram}:core=${os.base(core)}:${st.size}:${st.mtime}:kv${kv_disk_level}'
 	os.mkdir_all(dir) or {
@@ -635,6 +678,8 @@ fn init_kv_disk(mut c PrefixCache, model_id string, quant string, ctx int, core 
 	c.disk_dir = dir
 	c.disk_budget = u64(budget_mb) * 1024 * 1024
 	c.disk_ttl = i64(ttl_h) * 3600
+	c.disk_high_water_pct = high_pct
+	c.disk_low_water_pct = low_pct
 	c.disk_fp = fp
 	c.disk_enabled = true
 	c.disk_scan() or {
@@ -642,7 +687,7 @@ fn init_kv_disk(mut c PrefixCache, model_id string, quant string, ctx int, core 
 	}
 	expired := c.disk_enforce_ttl()
 	c.disk_enforce_budget() or {}
-	println('kv disk: dir=${dir} snapshots=${c.disk_entries.len} used=${c.disk_bytes / 1048576} MiB budget=${budget_mb} MiB ttl=${ttl_h}h expired=${expired}')
+	println('kv disk: dir=${dir} snapshots=${c.disk_entries.len} used=${c.disk_bytes / 1048576} MiB budget=${budget_mb} MiB ttl=${ttl_h}h high=${high_pct}% low=${low_pct}% expired=${expired}')
 }
 
 // ---------------------------------------------------------------- auto restore

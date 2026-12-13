@@ -22,48 +22,96 @@
     background: var(--bg);
     color: var(--ink);
     font: 13px/1.45 var(--mono);
-    padding: 20px;
+    padding: 16px 20px;
     display: flex;
     flex-direction: column;
-    gap: 14px;
-    max-width: 1180px;
+    gap: 12px;
+    max-width: 1280px;
     margin-inline: auto;
+    min-height: 100vh;
   }
-  header {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
+  button, input, select {
+    font: 10px/1 var(--mono);
+    letter-spacing: 0.1em;
+    color: var(--ink);
+    background: transparent;
+    border: 1px solid var(--line);
+    padding: 5px 9px;
+    text-transform: uppercase;
+  }
+  button { cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--faint); }
+  button:disabled { color: var(--faint); cursor: default; }
+  button.on { color: var(--bg); background: var(--ink); border-color: var(--ink); }
+  button[hidden] { display: none !important; }
+  input[type="search"], input[type="number"], input[type="text"] {
+    color: var(--ink);
+    text-transform: none;
+    letter-spacing: 0.02em;
+  }
+
+  /* ------------------------------------------------------------ top bar */
+  .topbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    align-items: center;
     gap: 16px;
     border-bottom: 1px solid var(--line);
     padding-bottom: 10px;
   }
-  h1 {
-    margin: 0;
+  .brand {
     font-size: 15px;
     font-weight: 600;
     letter-spacing: 0.22em;
-  }
-  h1 span { color: var(--dim); letter-spacing: 0.1em; }
-  #conn {
-    font-size: 11px;
-    letter-spacing: 0.14em;
-    color: var(--dim);
-    display: flex;
-    align-items: center;
-    gap: 7px;
     white-space: nowrap;
   }
-  #dot {
-    width: 7px;
-    height: 7px;
-    border: 1px solid var(--faint);
-    border-radius: 50%;
+  .brand span { color: var(--dim); letter-spacing: 0.1em; }
+  .tabs { display: flex; align-items: stretch; gap: 8px; }
+  .tab {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    align-items: flex-start;
+    padding: 7px 12px;
+    border: 1px solid var(--line);
     background: transparent;
+    text-transform: uppercase;
+    min-width: 190px;
   }
+  .tab.active { border-color: var(--ink); background: #0f0f0f; }
+  .tab .tab-title { font-size: 11px; font-weight: 600; letter-spacing: 0.16em; color: var(--ink); }
+  .tab .tab-sub {
+    font-size: 10px;
+    letter-spacing: 0.1em;
+    color: var(--dim);
+    text-transform: none;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 260px;
+  }
+  .tab.active .tab-sub { color: var(--ink); text-transform: uppercase; }
+  .swap { color: var(--faint); font-size: 16px; align-self: center; }
+  .topright {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 14px;
+    font-size: 11px;
+    letter-spacing: 0.12em;
+    color: var(--dim);
+    white-space: nowrap;
+  }
+  #conn { display: flex; align-items: center; gap: 7px; }
+  #dot { width: 7px; height: 7px; border: 1px solid var(--faint); border-radius: 50%; background: transparent; }
   #dot.on { background: var(--ink); border-color: var(--ink); }
+
+  /* ------------------------------------------------------------ layout */
+  .view { display: flex; flex-direction: column; gap: 12px; }
+  .view[hidden] { display: none; }
   .grid {
     display: grid;
-    grid-template-columns: repeat(12, minmax(0, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px;
   }
   .grid > * { min-width: 0; }
@@ -74,6 +122,7 @@
     min-width: 0;
     overflow: hidden;
   }
+  .full { grid-column: 1 / -1; }
   .card h2 {
     margin: 0 0 10px;
     font-size: 10px;
@@ -82,13 +131,19 @@
     color: var(--dim);
     text-transform: uppercase;
   }
-  .wide { grid-column: span 8; }
-  .side { grid-column: span 4; }
-  .half { grid-column: span 6; }
-  .full { grid-column: span 12; }
-  @media (max-width: 860px) {
-    .wide, .side, .half { grid-column: span 12; }
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
   }
+  .card-head h2 { margin: 0; }
+  .head-meta { display: flex; gap: 16px; flex-wrap: wrap; color: var(--dim); font-size: 10px; letter-spacing: 0.1em; }
+  .head-meta b { color: var(--ink); font-weight: 500; }
+  .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
   .row {
     display: flex;
     align-items: baseline;
@@ -100,114 +155,29 @@
   .row:last-child { border-bottom: 0; }
   .k { color: var(--dim); font-size: 11px; letter-spacing: 0.08em; }
   .v { font-variant-numeric: tabular-nums; }
-  .big {
-    font-size: 30px;
-    font-variant-numeric: tabular-nums;
-    letter-spacing: -0.02em;
-    line-height: 1.1;
-  }
+  .muted { color: var(--dim); }
+  .big { font-size: 30px; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; line-height: 1.1; }
   .unit { color: var(--dim); font-size: 12px; margin-left: 4px; letter-spacing: 0.08em; }
-  .phases {
-    display: flex;
-    gap: 6px;
-    margin-top: 8px;
-    flex-wrap: wrap;
-  }
   .pill {
     border: 1px solid var(--line);
     color: var(--faint);
     padding: 2px 7px;
     font-size: 10px;
     letter-spacing: 0.16em;
+    white-space: nowrap;
   }
-  .pill.on {
-    color: var(--bg);
-    background: var(--ink);
-    border-color: var(--ink);
-  }
-  .pill.err {
-    border-color: #7a2a2a;
-    color: #ff9d9d;
-  }
-  #spark {
-    width: 100%;
-    height: 88px;
-    display: block;
-  }
-  .bar {
-    height: 3px;
-    background: #1b1b1b;
-    margin-top: 6px;
-    overflow: hidden;
-  }
-  .bar > i {
-    display: block;
-    height: 100%;
-    width: 0%;
-    background: var(--ink);
-    transition: width 120ms linear;
-  }
-  .muted { color: var(--dim); }
-  .mono-num { font-variant-numeric: tabular-nums; }
-  .debug-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 10px;
-    flex-wrap: wrap;
-  }
-  .debug-head h2 { margin: 0; }
-  .debug-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .debug-actions button {
-    font: 10px/1 var(--mono);
-    letter-spacing: 0.12em;
-    color: var(--ink);
-    background: transparent;
-    border: 1px solid var(--line);
-    padding: 5px 9px;
-    cursor: pointer;
-    text-transform: uppercase;
-  }
-  .debug-actions button:hover { border-color: var(--faint); }
-  .debug-actions button:disabled { color: var(--faint); cursor: default; }
-  .debug-log {
-    max-height: 460px;
-    overflow: auto;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-  .debug-entry { border: 1px solid var(--line); padding: 8px 10px; }
-  .debug-entry .reqline {
-    display: flex;
-    align-items: baseline;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-  .debug-entry .status {
-    padding: 0 6px;
-    border: 1px solid var(--faint);
-    font-variant-numeric: tabular-nums;
-  }
-  .debug-entry .status.ok { background: var(--ink); color: var(--bg); border-color: var(--ink); }
-  .debug-entry .status.bad { border-color: #7a2a2a; color: #ff9d9d; }
-  .debug-entry .lbl {
-    color: var(--faint);
-    font-size: 10px;
-    letter-spacing: 0.14em;
-    margin-top: 8px;
-  }
-  .debug-entry pre {
-    margin: 4px 0 0;
-    white-space: pre-wrap;
-    word-break: break-word;
-    color: var(--dim);
-    font-size: 11px;
-    max-height: 240px;
-    overflow: auto;
-  }
-  .debug-entry pre.error { color: #ff9d9d; }
+  .pill.on { color: var(--bg); background: var(--ink); border-color: var(--ink); }
+  .pill.ok { border-color: var(--faint); color: var(--ink); }
+  .pill.warn { border-color: #7a2a2a; color: #ff9d9d; }
+  .pill.err { border-color: #7a2a2a; color: #ff9d9d; }
+  .phases { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+
+  .bar { height: 3px; background: #1b1b1b; margin-top: 6px; overflow: hidden; }
+  .bar > i { display: block; height: 100%; width: 0%; background: var(--ink); transition: width 120ms linear; }
+  .bar.thick { height: 7px; border: 1px solid var(--line); background: #141414; }
+  .bar.thick > i { background: var(--ink); }
+  .bar.warn > i { background: #ff9d9d; }
+
   .ctrl-log {
     margin: 8px 0 0;
     padding: 8px 10px;
@@ -216,49 +186,29 @@
     color: var(--dim);
     font-size: 11px;
     line-height: 1.5;
-    max-height: 180px;
+    max-height: 170px;
     overflow: auto;
     white-space: pre-wrap;
     word-break: break-word;
   }
-  .ctrl-log.collapsed { max-height: 4.6em; }
-  .ctrl-artifact-meta {
-    color: var(--dim);
-    font-size: 10px;
-    letter-spacing: 0.1em;
-    display: flex;
-    gap: 14px;
-    flex-wrap: wrap;
-  }
-  .ctrl-artifact-meta b { color: var(--ink); font-weight: 500; }
-  .segbar {
-    display: flex;
-    height: 10px;
-    background: #1b1b1b;
-    border: 1px solid var(--line);
-    margin-top: 8px;
-    overflow: hidden;
-  }
+  .ctrl-log.collapsed { max-height: 3.2em; }
+  .ctrl-log[hidden] { display: none; }
+
+  #spark { width: 100%; height: 84px; display: block; }
+  .segbar { display: flex; height: 10px; background: #1b1b1b; border: 1px solid var(--line); margin-top: 8px; overflow: hidden; }
   .segbar > i { display: block; height: 100%; width: 0; transition: width 120ms linear; }
   .segbar .hit { background: var(--faint); }
   .segbar .done { background: var(--ink); }
   .segbar .remain { flex: 1; background: #1b1b1b; }
-  .seg-legend {
-    display: flex;
-    justify-content: space-between;
-    gap: 10px;
-    color: var(--faint);
-    font-size: 10px;
-    letter-spacing: 0.1em;
-    margin-top: 4px;
-  }
-  .snap-list { margin-top: 2px; }
-  .snap-head {
-    margin-top: 10px;
-    padding-top: 8px;
-    border-top: 1px solid var(--line);
-  }
-  .snap-item {
+  .seg-legend { display: flex; justify-content: space-between; gap: 10px; color: var(--faint); font-size: 10px; letter-spacing: 0.1em; margin-top: 4px; }
+
+  /* ------------------------------------------------------------ reciprocal */
+  .reciprocal { cursor: pointer; transition: border-color 120ms ease; }
+  .reciprocal:hover { border-color: var(--faint); }
+  .recip-foot { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); color: var(--dim); font-size: 10px; letter-spacing: 0.12em; }
+
+  .kv-list { margin-top: 2px; }
+  .kv-line {
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -269,26 +219,81 @@
     font-variant-numeric: tabular-nums;
     min-width: 0;
   }
-  .snap-item > span:first-child {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+  .kv-line:last-child { border-bottom: 0; }
+  .kv-line .label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .kv-line .acts button { margin-left: 4px; padding: 3px 6px; }
+
+  .session-group { margin-top: 10px; }
+  .session-group:first-child { margin-top: 0; }
+  .session-head { color: var(--faint); font-size: 10px; letter-spacing: 0.16em; margin-bottom: 4px; }
+  .session-row {
+    display: grid;
+    grid-template-columns: 16px minmax(0, 1fr) auto auto auto;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 4px;
+    border-bottom: 1px dotted #171717;
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+    border-left: 2px solid transparent;
   }
-  .snap-item:last-child { border-bottom: 0; }
-  .snap-item .acts button {
-    font: 10px/1 var(--mono);
-    letter-spacing: 0.08em;
-    color: var(--faint);
-    background: transparent;
+  .session-row:hover { background: #0f0f0f; }
+  .session-row.selected { border-left-color: var(--ink); background: #111; }
+  .session-row .key { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .session-row .num { color: var(--dim); white-space: nowrap; }
+  .session-row .tag { color: var(--faint); font-size: 10px; letter-spacing: 0.08em; }
+  .session-row .status { color: var(--dim); font-size: 10px; letter-spacing: 0.1em; }
+  .session-row.pinned .status { color: var(--ink); }
+  .session-row.stale { opacity: 0.55; }
+  .session-empty { color: var(--faint); font-size: 11px; padding: 4px 0; }
+  .session-totals { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); color: var(--dim); font-size: 10px; letter-spacing: 0.1em; }
+
+  .rev { padding: 6px 0; border-bottom: 1px dotted #171717; font-size: 11px; }
+  .rev:last-child { border-bottom: 0; }
+  .rev .rev-head { display: flex; justify-content: space-between; gap: 10px; font-variant-numeric: tabular-nums; }
+  .rev .rev-note { color: var(--dim); margin-top: 2px; }
+  .preview { margin-top: 8px; padding: 8px 10px; border: 1px solid var(--line); background: #070707; color: var(--dim); font-size: 11px; line-height: 1.55; }
+  .preview .pl { white-space: pre-wrap; word-break: break-word; }
+
+  .seg {
+    display: inline-flex;
     border: 1px solid var(--line);
-    padding: 3px 6px;
-    margin-left: 4px;
-    cursor: default;
   }
-  .pill.warn { border-color: #7a2a2a; color: #ff9d9d; }
-  .pill.ok { border-color: var(--faint); color: var(--ink); }
-  footer {
+  .seg > button {
+    border: 0;
+    border-right: 1px solid var(--line);
+    padding: 5px 10px;
+    color: var(--faint);
+  }
+  .seg > button:last-child { border-right: 0; }
+  .seg > button.on { color: var(--bg); background: var(--ink); }
+
+  .audit {
+    max-height: 220px;
+    overflow: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+  }
+  .audit .line { color: var(--dim); white-space: pre-wrap; word-break: break-word; }
+  .audit .line .ts { color: var(--faint); margin-right: 8px; }
+
+  .debug-log { max-height: 420px; overflow: auto; display: flex; flex-direction: column; gap: 10px; }
+  .debug-entry { border: 1px solid var(--line); padding: 8px 10px; }
+  .debug-entry .reqline { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  .debug-entry .status { padding: 0 6px; border: 1px solid var(--faint); font-variant-numeric: tabular-nums; }
+  .debug-entry .status.ok { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+  .debug-entry .status.bad { border-color: #7a2a2a; color: #ff9d9d; }
+  .debug-entry .lbl { color: var(--faint); font-size: 10px; letter-spacing: 0.14em; margin-top: 8px; }
+  .debug-entry pre { margin: 4px 0 0; white-space: pre-wrap; word-break: break-word; color: var(--dim); font-size: 11px; max-height: 240px; overflow: auto; }
+  .debug-entry pre.error { color: #ff9d9d; }
+
+  /* ------------------------------------------------------------ footer / modal */
+  footer.statusbar {
+    margin-top: auto;
     color: var(--faint);
     font-size: 10px;
     letter-spacing: 0.12em;
@@ -299,143 +304,312 @@
     padding-top: 8px;
     flex-wrap: wrap;
   }
+  .modal {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.72);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    z-index: 40;
+  }
+  .modal[hidden] { display: none; }
+  .modal .sheet {
+    width: min(560px, 100%);
+    border: 1px solid var(--line);
+    background: var(--panel);
+    padding: 16px;
+  }
+  .modal h3 { margin: 0 0 12px; font-size: 11px; letter-spacing: 0.2em; color: var(--dim); text-transform: uppercase; }
+  .field { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 12px; padding: 6px 0; border-bottom: 1px dotted #171717; }
+  .field input { width: 120px; text-align: right; }
+  .modal .actions { justify-content: flex-end; margin-top: 14px; }
+
+  /* ------------------------------------------------------------ transitions */
+  ::view-transition-old(root), ::view-transition-new(root) { animation: none; }
+  ::view-transition-old(kv-max), ::view-transition-new(kv-max),
+  ::view-transition-old(eng-max), ::view-transition-new(eng-max) {
+    animation-duration: 180ms;
+    animation-timing-function: cubic-bezier(0.2, 0, 0, 1);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    ::view-transition-old(kv-max), ::view-transition-new(kv-max),
+    ::view-transition-old(eng-max), ::view-transition-new(eng-max) {
+      animation: none !important;
+    }
+  }
+  #kvSummaryCard { view-transition-name: kv-max; }
+  #viewF2 { view-transition-name: kv-max; }
+  #dashCard { view-transition-name: eng-max; }
+  #viewF1 { view-transition-name: eng-max; }
+
+  @media (max-width: 900px) {
+    .grid { grid-template-columns: minmax(0, 1fr); }
+    .topbar { grid-template-columns: minmax(0, 1fr); }
+    .tabs { flex-wrap: wrap; }
+    .topright { justify-content: flex-start; }
+  }
 </style>
 </head>
-<body>
-  <header>
-    <h1>QWEN4 <span>// HARNESS</span></h1>
-    <div id="conn"><i id="dot"></i><span id="connText">CONNECTING</span></div>
+<body data-view="f1">
+  <header class="topbar">
+    <div class="brand">QWEN4 <span>// HARNESS</span></div>
+    <nav class="tabs">
+      <button class="tab active" id="tabF1" type="button">
+        <span class="tab-title">[F1] ENGINE &amp; DASHBOARD</span>
+        <span class="tab-sub" id="tabF1Sub">[F1] ACTIVE</span>
+      </button>
+      <span class="swap">&#8646;</span>
+      <button class="tab" id="tabF2" type="button">
+        <span class="tab-title">[F2] KV &amp; SESSIONS</span>
+        <span class="tab-sub" id="tabF2Sub">&mdash;</span>
+      </button>
+    </nav>
+    <div class="topright">
+      <span id="conn"><i id="dot"></i><span id="connText">CONNECTING</span></span>
+      <span id="topUptime">UPTIME &mdash;</span>
+    </div>
   </header>
 
-  <article class="card" id="controlCard">
-    <div class="debug-head">
-      <h2>Engine Control <span class="muted" id="ctrlMeta"></span></h2>
-      <div class="ctrl-artifact-meta">
-        <span>MODEL <b id="model">—</b></span>
-        <span>QUANT <b id="quant">—</b></span>
-        <span>CTX <b id="ctx">—</b></span>
+  <!-- ============================================================ F1 -->
+  <main id="viewF1" class="view">
+    <article class="card" id="controlCard">
+      <div class="card-head">
+        <h2>Engine Control <span class="muted" id="ctrlMeta"></span></h2>
+        <div class="head-meta">
+          <span>MODEL <b id="model">&mdash;</b></span>
+          <span>QUANT <b id="quant">&mdash;</b></span>
+          <span>CTX <b id="ctx">&mdash;</b></span>
+        </div>
       </div>
-    </div>
-    <div class="debug-head" style="margin-bottom:6px">
-      <div class="debug-actions">
-        <select id="ctrlArtifact" title="engine artifact (.q4e or .gguf)" style="max-width:24rem"></select>
-        <span class="pill" id="ctrlState">—</span>
-        <button id="ctrlStart" type="button">START</button>
-        <button id="ctrlStop" type="button">STOP</button>
-        <button id="ctrlRestart" type="button">RESTART</button>
+      <div class="card-head">
+        <div class="actions">
+          <select id="ctrlArtifact" title="engine artifact (.q4e or .gguf)" style="max-width:26rem"></select>
+          <span class="pill" id="ctrlState">&mdash;</span>
+          <button id="ctrlStart" type="button">START</button>
+          <button id="ctrlStop" type="button">STOP</button>
+          <button id="ctrlRestart" type="button">RESTART</button>
+        </div>
+        <div class="actions">
+          <span class="k">PID</span><span class="v" id="ctrlPid">&mdash;</span>
+          <button id="ctrlLogToggle" type="button">LOGS &#9662;</button>
+        </div>
       </div>
-      <div class="debug-actions">
-        <span class="k">PID</span><span class="v" id="ctrlPid">—</span>
-        <button id="ctrlLogToggle" type="button">LOGS &#9662;</button>
-      </div>
-    </div>
-    <pre id="ctrlLog" class="ctrl-log collapsed">engine not started</pre>
-  </article>
+      <pre id="ctrlLog" class="ctrl-log collapsed">engine not started</pre>
+    </article>
 
-  <section class="grid">
-    <article class="card wide">
-      <div class="debug-head" style="margin-bottom:4px">
-        <h2>Pipeline</h2>
-        <span class="muted" id="pipeReq"></span>
-      </div>
-      <div class="row" style="border:0;padding-top:0">
-        <div>
-          <div class="big" id="tps">0.0<span class="unit">tok/s</span></div>
-          <div class="k" id="pipeRateLabel">WAITING</div>
-          <div class="phases" id="phases">
-            <span class="pill" data-phase="PREFILL">PREFILL</span>
-            <span class="pill" data-phase="THINK">THINK</span>
-            <span class="pill" data-phase="GEN">GEN</span>
-            <span class="pill" data-phase="TOOL">TOOL</span>
+    <div class="grid">
+      <article class="card">
+        <div class="card-head" style="margin-bottom:4px">
+          <h2>Pipeline</h2>
+          <span class="muted" id="pipeReq"></span>
+        </div>
+        <div class="row" style="border:0;padding-top:0">
+          <div>
+            <div class="big" id="tps">0.0<span class="unit">tok/s</span></div>
+            <div class="k" id="pipeRateLabel">WAITING</div>
+            <div class="phases" id="phases">
+              <span class="pill" data-phase="PREFILL">PREFILL</span>
+              <span class="pill" data-phase="THINK">THINK</span>
+              <span class="pill" data-phase="GEN">GEN</span>
+              <span class="pill" data-phase="TOOL">TOOL</span>
+            </div>
+          </div>
+          <div style="text-align:right">
+            <div class="k">ETA</div><div class="v" id="eta">&mdash;</div>
+            <div class="k" style="margin-top:6px">TTFT</div><div class="v" id="ttft">&mdash;</div>
+            <div class="k" style="margin-top:6px">GEN</div><div class="v" id="tokens">0</div>
           </div>
         </div>
-        <div style="text-align:right">
-          <div class="k">ETA</div><div class="v" id="eta">—</div>
-          <div class="k" style="margin-top:6px">TTFT</div><div class="v" id="ttft">—</div>
-          <div class="k" style="margin-top:6px">GEN</div><div class="v" id="tokens">0</div>
+        <div class="k" id="prefillInfo" style="margin-top:6px"></div>
+        <div class="segbar" title="KV hit &middot; prefilled this turn &middot; remaining">
+          <i id="segHit" class="hit"></i><i id="segDone" class="done"></i><i class="remain"></i>
+        </div>
+        <div class="seg-legend">
+          <span id="segHitLabel">KV HIT 0</span>
+          <span id="segDoneLabel">PREFILLED 0</span>
+          <span id="segRemainLabel">REMAINING 0</span>
+        </div>
+        <canvas id="spark" aria-label="token speed sparkline"></canvas>
+        <div class="row" style="border:0;padding-top:0">
+          <span class="k" id="pipeFoot">IDLE</span>
+          <span class="v" id="elapsed">&mdash;</span>
+        </div>
+      </article>
+
+      <article class="card reciprocal" id="kvSummaryCard" title="open [F2] KV &amp; SESSIONS">
+        <div class="card-head">
+          <h2>[F2] KV &amp; Sessions</h2>
+          <button id="sumExpand" type="button">F2 MAXIMIZE / SWITCH</button>
+        </div>
+        <div class="row"><span class="k">ACTIVE SESSION</span><span class="v" id="sumSession">&mdash;</span></div>
+        <div class="row"><span class="k">KV USED</span><span class="v" id="sumKv">&mdash;</span></div>
+        <div class="row"><span class="k">AUTO-SNAP</span><span class="v"><span class="pill ok" id="sumSnap">AUTO-REWRITE</span> <span class="muted" id="sumTtl"></span></span></div>
+        <div class="row" style="border-bottom:0">
+          <span class="k">STORAGE BUDGET</span><span class="v" id="sumBudget">&mdash;</span>
+        </div>
+        <div class="bar thick"><i id="sumBudgetBar"></i></div>
+        <div class="row" style="margin-top:8px"><span class="k">TIERS</span><span class="v" id="sumTierRam">&mdash;</span></div>
+        <div class="row" style="border-bottom:0"><span class="k"></span><span class="v" id="sumTierDisk">&mdash;</span></div>
+        <div class="k" style="margin-top:10px">RESIDENT</div>
+        <div class="kv-list" id="sumResident"><span class="muted">none resident</span></div>
+        <div class="recip-foot">Instruction: [ PRESS F2 OR CLICK TO EXPAND FULL SCREEN ]</div>
+      </article>
+
+      <article class="card">
+        <h2>GPU</h2>
+        <div class="row"><span class="k">UTIL</span><span class="v" id="gpuUtil">&mdash;</span></div>
+        <div class="bar"><i id="gpuBar"></i></div>
+        <div class="row"><span class="k">VRAM</span><span class="v" id="gpuMem">&mdash;</span></div>
+        <div class="bar"><i id="vramBar"></i></div>
+        <div class="row"><span class="k">TEMP</span><span class="v" id="gpuTemp">&mdash;</span></div>
+        <div class="row"><span class="k">POWER</span><span class="v" id="gpuPower">&mdash;</span></div>
+        <div class="row"><span class="k">CLOCK</span><span class="v" id="gpuClock">&mdash;</span></div>
+      </article>
+
+      <article class="card">
+        <h2>Host</h2>
+        <div class="row"><span class="k">CPU</span><span class="v" id="cpu">&mdash;</span></div>
+        <div class="bar"><i id="cpuBar"></i></div>
+        <div class="row"><span class="k">RAM</span><span class="v" id="ram">&mdash;</span></div>
+        <div class="bar"><i id="ramBar"></i></div>
+        <div class="row"><span class="k">LOAD 1m</span><span class="v" id="load">&mdash;</span></div>
+        <div class="row"><span class="k">REQUESTS</span><span class="v" id="requests">0</span></div>
+        <div class="row"><span class="k">TOTAL TOKENS</span><span class="v" id="totalTokens">0</span></div>
+        <div class="row"><span class="k">ERRORS</span><span class="v" id="errors">0</span></div>
+      </article>
+    </div>
+
+    <article class="card full" id="debugCard">
+      <div class="card-head">
+        <h2>API Request Log <span class="muted" id="debugCount"></span></h2>
+        <div class="actions">
+          <span class="pill" id="debugState">OFF</span>
+          <button id="debugToggle" type="button">ENABLE DEBUG</button>
+          <button id="debugClear" type="button">CLEAR</button>
         </div>
       </div>
-      <div class="k" id="prefillInfo" style="margin-top:6px"></div>
-      <div class="segbar" title="KV hit · prefilled this turn · remaining">
-        <i id="segHit" class="hit"></i><i id="segDone" class="done"></i><i class="remain"></i>
-      </div>
-      <div class="seg-legend">
-        <span id="segHitLabel">KV HIT 0</span>
-        <span id="segDoneLabel">PREFILLED 0</span>
-        <span id="segRemainLabel">REMAINING 0</span>
-      </div>
-      <canvas id="spark" aria-label="token speed sparkline"></canvas>
-      <div class="row" style="border:0;padding-top:0">
-        <span class="k" id="pipeFoot">IDLE</span>
-        <span class="v" id="elapsed">—</span>
+      <div class="debug-log" id="debugLog">
+        <div class="muted" id="debugEmpty">DEBUG OFF &mdash; enable to capture raw API requests.</div>
       </div>
     </article>
+  </main>
 
-    <article class="card side">
-      <div class="debug-head" style="margin-bottom:4px">
-        <h2>KV / Sessions</h2>
-        <div class="debug-actions">
-          <button id="snapNow" type="button" disabled title="capture the live prefix as a snapshot">SNAPSHOT</button>
-          <button id="snapClear" type="button" disabled title="drop every resident snapshot">CLEAR</button>
+  <!-- ============================================================ F2 -->
+  <main id="viewF2" class="view" hidden>
+    <div class="grid">
+      <article class="card reciprocal" id="dashCard" title="return to [F1] dashboard">
+        <div class="card-head">
+          <h2>Dashboard / Engine Summary</h2>
+          <button id="dashRestore" type="button">[F1] RESTORE / SWITCH</button>
         </div>
-      </div>
-      <div class="k">ACTIVE SLOT</div>
-      <div class="row"><span class="k">KV USED</span><span class="v" id="kv">—</span></div>
-      <div class="row"><span class="k">PREFIX</span><span class="pill" id="kvhit">—</span></div>
-      <div class="row"><span class="k">SOURCE</span><span class="v" id="kvSource">—</span></div>
-      <div class="row"><span class="k">AUTO-SNAP</span><span class="v" id="kvSnapAt">—</span></div>
-      <div class="k snap-head">SNAPSHOTS <span class="muted" id="snapMeta"></span></div>
-      <div class="snap-list" id="snapList"><span class="muted">none resident</span></div>
-      <div class="k snap-head" style="margin-top:10px;display:flex;justify-content:space-between;align-items:center">
-        <span>DISK <span class="muted" id="diskMeta"></span></span>
-        <button id="diskPurge" type="button" disabled title="delete unpinned disk snapshots">PURGE</button>
-      </div>
-      <div class="snap-list" id="diskList"><span class="muted">none persisted</span></div>
-      <div class="k" style="margin-top:8px" id="kvEvict">LAST RESET: none</div>
-    </article>
+        <div class="head-meta" style="margin-bottom:8px">
+          <span>MODEL <b id="dashModel">&mdash;</b></span>
+          <span>QUANT <b id="dashQuant">&mdash;</b></span>
+          <span>CTX <b id="dashCtx">&mdash;</b></span>
+          <span>PID <b id="dashPid">&mdash;</b></span>
+        </div>
+        <div class="row"><span class="k">STATUS</span><span class="v" id="dashStatus">&mdash;</span></div>
+        <div class="row"><span class="k">UDS</span><span class="v muted" id="dashUds">&mdash;</span></div>
+        <div class="row" style="border-bottom:0;gap:18px;flex-wrap:wrap">
+          <span class="v" id="dashTps">&mdash;</span>
+          <span class="v" id="dashVram">&mdash;</span>
+          <span class="v" id="dashCpu">&mdash;</span>
+          <span class="v" id="dashRam">&mdash;</span>
+        </div>
+        <div class="recip-foot">[ Press F1 to return to main dashboard ]</div>
+      </article>
 
-    <article class="card half">
-      <h2>GPU</h2>
-      <div class="row"><span class="k">UTIL</span><span class="v" id="gpuUtil">—</span></div>
-      <div class="bar"><i id="gpuBar"></i></div>
-      <div class="row"><span class="k">VRAM</span><span class="v" id="gpuMem">—</span></div>
-      <div class="bar"><i id="vramBar"></i></div>
-      <div class="row"><span class="k">TEMP</span><span class="v" id="gpuTemp">—</span></div>
-      <div class="row"><span class="k">POWER</span><span class="v" id="gpuPower">—</span></div>
-      <div class="row"><span class="k">CLOCK</span><span class="v" id="gpuClock">—</span></div>
-    </article>
+      <article class="card" id="policyCard">
+        <div class="card-head">
+          <h2>KV Storage Budget &amp; Retention Policies</h2>
+          <button id="polConfig" type="button">CONFIG</button>
+        </div>
+        <div class="row"><span class="k">TOTAL BUDGET</span><span class="v" id="polTotal">&mdash;</span></div>
+        <div class="row" style="border-bottom:0"><span class="k">DISK STORAGE</span><span class="v" id="polDisk">&mdash;</span></div>
+        <div class="bar thick"><i id="polDiskBar"></i></div>
+        <div class="row" style="margin-top:8px;border-bottom:0"><span class="k">RAM CACHE</span><span class="v" id="polRam">&mdash;</span></div>
+        <div class="bar thick"><i id="polRamBar"></i></div>
+        <div class="row" style="margin-top:10px"><span class="k">AUTO-SNAP</span>
+          <span class="seg" id="autoSeg">
+            <button type="button" disabled title="automatic snapshots cannot be disabled at runtime">OFF</button>
+            <button type="button" class="on" disabled title="the engine rewrites one snapshot per session key">AUTO-REWRITE</button>
+            <button type="button" disabled title="append mode is not implemented">APPEND</button>
+          </span>
+        </div>
+        <div class="row"><span class="k">RETENTION</span><span class="v" id="polRetention">&mdash;</span></div>
+        <div class="row" style="border-bottom:0"><span class="k">ACTIONS</span>
+          <span class="actions">
+            <button id="polPrune" type="button" title="delete unpinned snapshots past TTL">PRUNE STALE</button>
+            <button id="polPurge" type="button" title="delete every unpinned disk snapshot">PURGE ALL DISK</button>
+            <button id="polDry" type="button" title="simulate a prune without deleting">DRY RUN</button>
+          </span>
+        </div>
+      </article>
 
-    <article class="card half">
-      <h2>Host</h2>
-      <div class="row"><span class="k">CPU</span><span class="v" id="cpu">—</span></div>
-      <div class="bar"><i id="cpuBar"></i></div>
-      <div class="row"><span class="k">RAM</span><span class="v" id="ram">—</span></div>
-      <div class="bar"><i id="ramBar"></i></div>
-      <div class="row"><span class="k">LOAD 1m</span><span class="v" id="load">—</span></div>
-      <div class="row"><span class="k">REQUESTS</span><span class="v" id="requests">0</span></div>
-      <div class="row"><span class="k">TOTAL TOKENS</span><span class="v" id="totalTokens">0</span></div>
-      <div class="row"><span class="k">ERRORS</span><span class="v" id="errors">0</span></div>
-    </article>
-  </section>
+      <article class="card" id="sessionsCard">
+        <div class="card-head">
+          <h2>Sessions &amp; Workspaces</h2>
+          <button id="sesNew" type="button" title="capture the live prefix as a snapshot">NEW SESSION</button>
+        </div>
+        <input id="sesSearch" type="search" placeholder="filter sessions..." style="width:100%;margin-bottom:6px" />
+        <div id="sesGroups"><div class="session-empty">no sessions</div></div>
+        <div class="session-totals" id="sesTotals">&mdash;</div>
+      </article>
 
-  <article class="card full" id="debugCard">
-    <div class="debug-head">
-      <h2>API Request Log <span class="muted" id="debugCount"></span></h2>
-      <div class="debug-actions">
-        <span class="pill" id="debugState">OFF</span>
-        <button id="debugToggle" type="button">ENABLE DEBUG</button>
-        <button id="debugClear" type="button">CLEAR</button>
-      </div>
+      <article class="card" id="inspectorCard">
+        <div class="card-head">
+          <h2 id="inspTitle">Active Session Inspector</h2>
+        </div>
+        <div class="row"><span class="k">KEY / PREFIX</span><span class="v" id="inspKey">&mdash;</span></div>
+        <div class="row"><span class="k">SOURCE</span><span class="v muted" id="inspSource">&mdash;</span></div>
+        <div class="row"><span class="k">HIT RATE</span><span class="v" id="inspHit">&mdash;</span></div>
+        <div class="row"><span class="k">LAST ACCESS</span><span class="v" id="inspAccess">&mdash;</span></div>
+        <div class="row"><span class="k">TIER</span><span class="v" id="inspTier">&mdash;</span></div>
+        <div class="actions" style="margin-top:10px">
+          <button id="inspSave" type="button">SAVE SNAPSHOT</button>
+          <button id="inspPin" type="button">PIN</button>
+          <button id="inspOffload" type="button">OFFLOAD TO DISK</button>
+          <button id="inspLoad" type="button">LOAD TO RAM</button>
+          <button id="inspDelete" type="button">&times;</button>
+        </div>
+        <div class="k" style="margin-top:14px">SNAPSHOT TIMELINE &amp; REVISION HISTORY</div>
+        <div id="inspTimeline"><div class="session-empty">select a session</div></div>
+        <div class="k" style="margin-top:12px">CACHED PREFIX PREVIEW (METADATA)</div>
+        <div class="preview" id="inspPreview"><span class="pl">token text is not sent to the HUD</span></div>
+      </article>
     </div>
-    <div class="debug-log" id="debugLog">
-      <div class="muted" id="debugEmpty">DEBUG OFF — enable to capture raw API requests.</div>
-    </div>
-  </article>
 
-  <footer>
-    <span id="foot">NO TELEMETRY YET</span>
-    <span id="uptime">UPTIME —</span>
+    <article class="card full" id="auditCard">
+      <div class="card-head">
+        <h2>KV Subsystem Audit Log</h2>
+        <button id="auditClear" type="button">CLEAR</button>
+      </div>
+      <div class="audit" id="auditLog"><div class="line muted">no events yet</div></div>
+    </article>
+  </main>
+
+  <footer class="statusbar">
+    <span id="foot">IDLE &mdash; WAITING FOR A ZED TURN</span>
+    <span id="uptime">UPTIME &mdash;</span>
   </footer>
+
+  <div class="modal" id="configModal" hidden>
+    <div class="sheet">
+      <h3>Retention Configuration</h3>
+      <div class="field"><span class="k">DISK BUDGET (MiB)</span><input id="cfgBudget" type="number" min="0" step="64" /></div>
+      <div class="field"><span class="k">TTL (hours)</span><input id="cfgTtl" type="number" min="1" step="1" /></div>
+      <div class="field"><span class="k">HIGH-WATER (%)</span><input id="cfgHigh" type="number" min="50" max="100" step="1" /></div>
+      <div class="field"><span class="k">CACHE PATH</span><span class="v muted" id="cfgPath">&mdash;</span></div>
+      <div class="field"><span class="k">RAM SLOTS</span><span class="v muted" id="cfgRamSlots">&mdash;</span></div>
+      <div class="field"><span class="k">COMPRESSION</span><span class="v muted">none</span></div>
+      <div class="actions">
+        <button id="cfgCancel" type="button">CANCEL</button>
+        <button id="cfgSave" type="button">SAVE POLICY</button>
+      </div>
+    </div>
+  </div>
 
 <script>
 (() => {
@@ -444,16 +618,34 @@
   const token = new URLSearchParams(location.search).get("token");
   const wsUrl = (location.protocol === "https:" ? "wss://" : "ws://") + location.host +
     "/ws/telemetry" + (token ? "?token=" + encodeURIComponent(token) : "");
+  const reduceMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const MIB = 1048576;
+  const GIB = 1073741824;
 
   let socket = null;
   let retry = 0;
   let timer = null;
-  let last = null;
+  let lastFrame = null;
+  let cacheState = null;
+  let logPolicy = null;
+  let cachePollBusy = false;
+  let currentView = "f1";
+  let selectedKey = "";
+  let hudBusy = false;
+  let engineLinked = false;
+  let snapError = "";
+  let footOverride = "";
   const rateHistory = [];
   let lastRateAt = 0;
   let lastReqId = "";
   let wasDecoding = false;
+  let lastDiskCount = -1;
+  let lastSnapCount = -1;
+  let lastAuditReq = "";
 
+  const audit = [];
+
+  // ---- debug state
   const debugLog = $("debugLog");
   const debugEmpty = $("debugEmpty");
   const debugState = $("debugState");
@@ -463,6 +655,7 @@
   let debugSince = 0;
   const debugNodes = new Map();
 
+  // ---- control refs
   const ctrlState = $("ctrlState");
   const ctrlStart = $("ctrlStart");
   const ctrlStop = $("ctrlStop");
@@ -481,44 +674,37 @@
   const pipeRateLabel = $("pipeRateLabel");
   const pipeFoot = $("pipeFoot");
   const etaEl = $("eta");
-  const kvSource = $("kvSource");
-  const kvSnapAt = $("kvSnapAt");
-  const snapList = $("snapList");
-  const snapMeta = $("snapMeta");
-  const snapNow = $("snapNow");
-  const snapClear = $("snapClear");
-  const diskList = $("diskList");
-  const diskMeta = $("diskMeta");
-  const diskPurge = $("diskPurge");
-  let cacheState = null;
-  let hudBusy = false;
-  let engineLinked = false;
-  let snapError = "";
-  const kvEvict = $("kvEvict");
+
   let lastCtrlLog = "";
   let lastArtifactSig = "";
   let lastControlCore = "";
 
   function fmt(value, digits) {
-    if (value === null || value === undefined || Number.isNaN(value)) return "—";
+    if (value === null || value === undefined || Number.isNaN(value)) return "\u2014";
     return Number(value).toFixed(digits === undefined ? 0 : digits);
   }
-
+  function fmtMiB(bytes) {
+    if (bytes === null || bytes === undefined) return "\u2014";
+    return Math.round(Number(bytes) / MIB) + " MiB";
+  }
+  function fmtGiB(bytes) {
+    if (bytes === null || bytes === undefined || !Number.isFinite(Number(bytes))) return "\u2014";
+    return (Number(bytes) / GIB).toFixed(2) + " GiB";
+  }
   function setBar(id, pct) {
     const el = $(id);
     if (!el) return;
     const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
     el.style.width = clamped.toFixed(1) + "%";
   }
-
   function setPhase(phase) {
-    for (const pill of document.querySelectorAll(".pill")) {
+    for (const pill of document.querySelectorAll("#phases .pill")) {
       pill.classList.toggle("on", pill.dataset.phase === phase);
     }
   }
-
   function drawSpark(values) {
     const canvas = $("spark");
+    if (!canvas) return;
     const ratio = window.devicePixelRatio || 1;
     const width = Math.max(1, canvas.clientWidth);
     const height = Math.max(1, canvas.clientHeight);
@@ -529,7 +715,6 @@
     const ctx = canvas.getContext("2d");
     ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
     ctx.clearRect(0, 0, width, height);
-
     ctx.strokeStyle = "#171717";
     ctx.lineWidth = 1;
     for (let i = 1; i < 4; i++) {
@@ -539,10 +724,8 @@
       ctx.lineTo(width, y);
       ctx.stroke();
     }
-
     const series = Array.isArray(values) ? values : [];
     if (series.length < 2) return;
-
     const max = Math.max(10, ...series);
     const step = width / (series.length - 1);
     const points = series.map((value, index) => {
@@ -550,7 +733,6 @@
       const y = height - (Math.max(0, value) / max) * (height - 4) - 2;
       return [x, y];
     });
-
     ctx.beginPath();
     ctx.moveTo(0, height);
     for (const [x, y] of points) ctx.lineTo(x, y);
@@ -558,40 +740,71 @@
     ctx.closePath();
     ctx.fillStyle = "rgba(255,255,255,0.055)";
     ctx.fill();
-
     ctx.beginPath();
-    points.forEach(([x, y], index) => {
-      if (index === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+    points.forEach(([x, y], index) => { if (index === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
     ctx.strokeStyle = "#ededed";
     ctx.lineWidth = 1.25;
     ctx.stroke();
-
     const [lx, ly] = points[points.length - 1];
     ctx.fillStyle = "#ffffff";
     ctx.beginPath();
     ctx.arc(lx, ly, 2, 0, Math.PI * 2);
     ctx.fill();
-
     ctx.fillStyle = "#6f6f6f";
     ctx.font = "10px ui-monospace, Menlo, monospace";
     ctx.fillText(Math.round(max) + " tok/s", 6, 11);
   }
-
   function apiUrl(pathname) {
     const url = new URL(pathname, location.origin);
     if (token) url.searchParams.set("token", token);
     return url;
   }
+  function shortReq(id) {
+    return typeof id === "string" && id.length > 8 ? id.slice(-6) : (id || "");
+  }
+  function fmtEta(seconds) {
+    if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds < 0) return "\u2014";
+    if (seconds < 90) return Math.max(1, Math.round(seconds)) + "s";
+    const m = Math.floor(seconds / 60);
+    return m + "m " + Math.round(seconds - m * 60) + "s";
+  }
+  function fmtElapsed(ms) {
+    if (ms === null || ms === undefined || !Number.isFinite(ms)) return "\u2014";
+    const seconds = Math.max(0, ms / 1000);
+    return seconds < 90 ? seconds.toFixed(2) + " s" : fmtEta(seconds);
+  }
+  function sampleRate(rate) {
+    if (rate === null || rate === undefined || !Number.isFinite(rate)) return;
+    const now = performance.now();
+    if (now - lastRateAt < 500) {
+      if (rateHistory.length > 0) rateHistory[rateHistory.length - 1] = rate;
+      return;
+    }
+    lastRateAt = now;
+    rateHistory.push(rate);
+    if (rateHistory.length > 120) rateHistory.shift();
+  }
+  function ago(secs) {
+    if (!secs || secs <= 0) return "\u2014";
+    const diff = Math.max(0, Math.floor(Date.now() / 1000 - secs));
+    if (diff < 60) return diff + "s ago";
+    if (diff < 3600) return Math.floor(diff / 60) + "m ago";
+    if (diff < 86400) return Math.floor(diff / 3600) + "h ago";
+    return Math.floor(diff / 86400) + "d ago";
+  }
+  function clock() {
+    const d = new Date();
+    return [d.getHours(), d.getMinutes(), d.getSeconds()]
+      .map((n) => String(n).padStart(2, "0")).join(":");
+  }
 
+  // ------------------------------------------------------ debug log
   function prettyBody(text) {
     if (!text) return "";
     const trimmed = text.trim();
     if (!(trimmed.startsWith("{") || trimmed.startsWith("["))) return text;
     try { return JSON.stringify(JSON.parse(trimmed), null, 2); } catch { return text; }
   }
-
   function applyDebugState(enabled) {
     debugEnabled = enabled;
     debugState.textContent = enabled ? "ON" : "OFF";
@@ -607,7 +820,6 @@
       debugEmpty.hidden = true;
     }
   }
-
   async function setDebug(enabled) {
     try {
       const res = await fetch(apiUrl("/debug/enable"), {
@@ -619,19 +831,16 @@
       applyDebugState(Boolean(data.enabled));
     } catch { /* ignore */ }
   }
-
   function metaText(entry) {
     const bits = ["#" + entry.seq, entry.ts, entry.duration_ms + "ms", entry.bytes_out + "B"];
     if (entry.sse) bits.push(entry.finished ? "SSE done" : "SSE live");
     if (entry.truncated) bits.push("truncated");
-    return bits.join(" · ");
+    return bits.join(" \u00b7 ");
   }
-
   function clipped(body, truncated) {
     const text = prettyBody(body);
-    return truncated ? text + "\n… [truncated at debug cap]" : text;
+    return truncated ? text + "\n\u2026 [truncated at debug cap]" : text;
   }
-
   function buildEntry(entry) {
     const el = document.createElement("div");
     el.className = "debug-entry";
@@ -641,7 +850,7 @@
     line.className = "reqline";
     const status = document.createElement("span");
     status.className = "status " + (ok ? "ok" : "bad");
-    status.textContent = String(entry.status || "—");
+    status.textContent = String(entry.status || "\u2014");
     const method = document.createElement("strong");
     method.textContent = entry.method || "?";
     const path = document.createElement("span");
@@ -651,17 +860,14 @@
     meta.textContent = metaText(entry);
     line.append(status, method, path, meta);
     el.append(line);
-
     if (entry.error) {
       const pre = document.createElement("pre");
       pre.className = "error";
       pre.textContent = "ERROR: " + entry.error;
       el.append(pre);
     }
-
     const headers = entry.request_headers && Object.keys(entry.request_headers).length
-      ? Object.entries(entry.request_headers).map(([k, v]) => k + ": " + v).join("\n")
-      : "";
+      ? Object.entries(entry.request_headers).map(([k, v]) => k + ": " + v).join("\n") : "";
     if (headers) {
       const lbl = document.createElement("div");
       lbl.className = "lbl";
@@ -690,7 +896,6 @@
     }
     return el;
   }
-
   function updateEntry(el, entry) {
     const meta = el.querySelector(".meta");
     if (meta) meta.textContent = metaText(entry);
@@ -713,7 +918,6 @@
       if (resp.textContent !== text) resp.textContent = text;
     }
   }
-
   function renderDebugEntries(entries) {
     if (!Array.isArray(entries) || entries.length === 0) return;
     const nearBottom = debugLog.scrollTop + debugLog.clientHeight >= debugLog.scrollHeight - 48;
@@ -739,7 +943,6 @@
     debugCount.textContent = "(" + debugLog.querySelectorAll(".debug-entry").length + ")";
     if (nearBottom) debugLog.scrollTop = debugLog.scrollHeight;
   }
-
   async function pollDebug() {
     if (!debugEnabled) return;
     try {
@@ -752,6 +955,7 @@
     } catch { /* ignore */ }
   }
 
+  // ------------------------------------------------------ engine control
   function renderControl(control) {
     if (!control || !control.supported) {
       ctrlState.textContent = "EXTERNAL";
@@ -767,8 +971,8 @@
     ctrlState.textContent = state.toUpperCase();
     ctrlState.classList.toggle("on", state === "running");
     ctrlState.classList.toggle("err", state === "error");
-    ctrlPid.textContent = control.pid === null || control.pid === undefined ? "—" : String(control.pid);
-    $("ctx").textContent = control.ctx ? formatter.format(control.ctx) : "—";
+    ctrlPid.textContent = control.pid === null || control.pid === undefined ? "\u2014" : String(control.pid);
+    $("ctx").textContent = control.ctx ? formatter.format(control.ctx) : "\u2014";
     ctrlStart.disabled = state === "starting" || state === "running" || state === "stopping";
     ctrlStop.disabled = state === "stopped" || state === "stopping";
     ctrlRestart.disabled = state === "starting" || state === "stopping";
@@ -785,14 +989,8 @@
           ctrlArtifact.appendChild(opt);
         }
         lastArtifactSig = sig;
-        // Repopulating clears the selection; keep the user's pending choice when
-        // it is still present in the new list.
         if (prior && arts.includes(prior)) ctrlArtifact.value = prior;
       }
-      // Only follow the server's core when it actually changes (the engine
-      // started/stopped on another artifact). Telemetry refreshes at ~10 Hz, so
-      // writing it every frame would revert a selection that has not been
-      // started yet.
       const core = typeof control.core === "string" ? control.core : "";
       const coreChanged = core !== lastControlCore;
       lastControlCore = core;
@@ -803,6 +1001,21 @@
     }
     const lines = Array.isArray(control.log) ? control.log : [];
     const text = lines.length ? lines.join("\n") : "engine not started";
+    // Fallback policy readout while `cache_state` is unavailable (e.g. the
+    // gateway reconnected mid-prefill and the engine cannot answer commands
+    // until the turn ends). The engine prints this once at startup.
+    const diskLine = text.match(/kv disk: dir=(\S+) snapshots=(\d+) used=(\d+) MiB budget=(\d+) MiB ttl=(\d+)h high=(\d+)% low=(\d+)%/);
+    if (diskLine) {
+      logPolicy = {
+        dir: diskLine[1],
+        snapshots: Number(diskLine[2]),
+        used: Number(diskLine[3]),
+        budget: Number(diskLine[4]),
+        ttl: Number(diskLine[5]),
+        high: Number(diskLine[6]),
+        low: Number(diskLine[7]),
+      };
+    }
     if (text !== lastCtrlLog) {
       const nearBottom = ctrlLog.scrollTop + ctrlLog.clientHeight >= ctrlLog.scrollHeight - 24;
       ctrlLog.textContent = text;
@@ -810,7 +1023,6 @@
       if (nearBottom) ctrlLog.scrollTop = ctrlLog.scrollHeight;
     }
   }
-
   async function controlAction(action) {
     try {
       const opts = { method: "POST" };
@@ -824,187 +1036,132 @@
     } catch { /* ignore */ }
   }
 
-  function fmtEta(seconds) {
-    if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds < 0) return "—";
-    if (seconds < 90) return Math.max(1, Math.round(seconds)) + "s";
-    const m = Math.floor(seconds / 60);
-    return m + "m " + Math.round(seconds - m * 60) + "s";
+  // ------------------------------------------------------ audit log
+  function logAudit(msg) {
+    audit.push({ t: clock(), msg });
+    if (audit.length > 80) audit.shift();
+    renderAudit();
   }
-
-  function fmtElapsed(ms) {
-    if (ms === null || ms === undefined || !Number.isFinite(ms)) return "—";
-    const seconds = Math.max(0, ms / 1000);
-    return seconds < 90 ? seconds.toFixed(2) + " s" : fmtEta(seconds);
-  }
-
-  function sampleRate(rate) {
-    if (rate === null || rate === undefined || !Number.isFinite(rate)) return;
-    const now = performance.now();
-    if (now - lastRateAt < 500) {
-      if (rateHistory.length > 0) rateHistory[rateHistory.length - 1] = rate;
+  function renderAudit() {
+    const el = $("auditLog");
+    if (!el) return;
+    const nearBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 24;
+    if (audit.length === 0) {
+      el.replaceChildren(Object.assign(document.createElement("div"), {
+        className: "line muted", textContent: "no events yet",
+      }));
       return;
     }
-    lastRateAt = now;
-    rateHistory.push(rate);
-    if (rateHistory.length > 120) rateHistory.shift();
+    const rows = audit.slice(-60).map((e) => {
+      const line = document.createElement("div");
+      line.className = "line";
+      const ts = document.createElement("span");
+      ts.className = "ts";
+      ts.textContent = e.t;
+      line.append(ts, document.createTextNode(e.msg));
+      return line;
+    });
+    el.replaceChildren(...rows);
+    if (nearBottom) el.scrollTop = el.scrollHeight;
   }
 
-  function shortReq(id) {
-    return typeof id === "string" && id.length > 8 ? id.slice(-6) : (id || "");
+  // ------------------------------------------------------ cache model
+  function ramBudget() { return cacheState ? Number(cacheState.budget_bytes || 0) : 0; }
+  function ramUsed() {
+    if (!cacheState || !Array.isArray(cacheState.snapshots)) return 0;
+    return cacheState.snapshots.reduce((sum, s) => sum + (Number(s.bytes) || 0), 0);
+  }
+  function diskUsed() { return cacheState ? Number(cacheState.disk_bytes || 0) : 0; }
+  function diskBudget() { return cacheState ? Number(cacheState.disk_budget_bytes || 0) : 0; }
+  function ttlSecs() { return cacheState ? Number(cacheState.disk_ttl_secs || 0) : 0; }
+  function ttlHours() { const s = ttlSecs(); return s > 0 ? Math.round(s / 3600) : 0; }
+  function isStale(e) {
+    const ttl = ttlSecs();
+    if (ttl <= 0 || !e || !e.mtime || e.pinned) return false;
+    return Date.now() / 1000 - Number(e.mtime) > ttl;
+  }
+  function ramSessions() {
+    const snaps = cacheState && Array.isArray(cacheState.snapshots) ? cacheState.snapshots : [];
+    return snaps.map((s) => ({
+      kind: "ram", key: "ram:" + s.slot, slot: Number(s.slot), id: "",
+      pos: Number(s.pos || 0), system: Boolean(s.system), pinned: Boolean(s.pinned),
+      bytes: Number(s.bytes || 0), tokens: Number(s.pos || 0), mtime: 0, created: 0, stale: false,
+    }));
+  }
+  function diskSessions() {
+    const d = cacheState && Array.isArray(cacheState.disk_snapshots) ? cacheState.disk_snapshots : [];
+    return d.map((e) => ({
+      kind: "disk", key: "disk:" + e.id, slot: -1, id: String(e.id),
+      pos: Number(e.pos || 0), system: Boolean(e.system), pinned: Boolean(e.pinned),
+      bytes: Number(e.bytes || 0), tokens: Number(e.tokens || e.pos || 0),
+      mtime: Number(e.mtime || 0), created: Number(e.created || 0),
+      stale: isStale(e),
+    }));
+  }
+  function allSessions() {
+    return [...ramSessions(), ...diskSessions()];
+  }
+  function selectedSession() {
+    const all = allSessions();
+    return all.find((s) => s.key === selectedKey) || null;
+  }
+  function sessionLabel(s) {
+    if (s.kind === "ram") return (s.system ? "sys" : "turn") + " @ " + formatter.format(s.pos) + " [RAM " + s.slot + "]";
+    return s.id;
   }
 
-  function renderSnapshots(src) {
-    const snaps = src && Array.isArray(src.snapshots) ? src.snapshots : [];
-    const slots = src ? Number(src.slot_count || 0) : 0;
-    const budget = src ? Number(src.budget_bytes || 0) : 0;
-    const used = snaps.reduce((sum, sn) => sum + (Number(sn.bytes) || 0), 0);
-    const budgetLabel = slots > 0
-      ? "RAM " + snaps.length + " / " + slots + " \u00b7 " +
-        (used / 1048576).toFixed(0) + " / " + (budget / 1048576).toFixed(0) + " MiB"
-      : "—";
-    const enabled = engineLinked && !hudBusy;
-    const live = src ? Number(src.cached || 0) : 0;
-    snapNow.disabled = !enabled || live === 0;
-    snapClear.disabled = !enabled || snaps.length === 0;
-    if (snaps.length === 0) {
-      snapMeta.textContent = snapError ? "ERR: " + snapError : budgetLabel;
-      snapList.replaceChildren(Object.assign(document.createElement("span"), {
-        className: "muted", textContent: "none resident",
-      }));
+  // ------------------------------------------------------ tabs / view
+  function setTabSubs(frame) {
+    const f1 = $("tabF1Sub");
+    const f2 = $("tabF2Sub");
+    if (currentView === "f1") {
+      f1.textContent = "[F1] ACTIVE";
     } else {
-      const rows = snaps.map((sn) => {
-        const row = document.createElement("div");
-        row.className = "snap-item";
-        const label = document.createElement("span");
-        label.textContent = (sn.system ? "sys" : "turn") + "-" + formatter.format(sn.pos);
-        const meta = document.createElement("span");
-        meta.className = "muted";
-        meta.textContent = ((Number(sn.bytes) || 0) / 1048576).toFixed(0) + " MiB" +
-          (sn.pinned ? " \u00b7 PINNED" : "");
-        const acts = document.createElement("span");
-        acts.className = "acts";
-        const actions = [
-          ["LOAD", "load this RAM snapshot into live KV", () => cacheAction("load", { slot: sn.slot })],
-          [sn.pinned ? "UNPIN" : "PIN",
-            "protect this RAM snapshot from auto-eviction",
-            () => cacheAction(sn.pinned ? "unpin" : "pin", { slot: sn.slot })],
-          ["\u00d7", "free this RAM slot (disk copy stays)", () => cacheAction("drop", { slot: sn.slot })],
-        ];
-        for (const [text, title, action] of actions) {
-          const b = document.createElement("button");
-          b.type = "button";
-          b.textContent = text;
-          b.title = title;
-          b.disabled = !enabled;
-          b.addEventListener("click", action);
-          acts.appendChild(b);
-        }
-        row.append(label, meta, acts);
-        return row;
-      });
-      snapList.replaceChildren(...rows);
-      snapMeta.textContent = snapError ? "ERR: " + snapError : budgetLabel;
+      const rate = lastFrame && lastFrame.session ? Number(lastFrame.session.tok_per_s || 0) : 0;
+      const gpu = lastFrame && lastFrame.hw && lastFrame.hw.gpu;
+      const vram = gpu && gpu.mem_total_mib ? Math.round((gpu.mem_used_mib / gpu.mem_total_mib) * 100) : 0;
+      const phase = lastFrame && lastFrame.session ? (lastFrame.session.phase || "IDLE") : "IDLE";
+      f1.textContent = fmt(rate, 1) + " t/s \u00b7 VRAM " + vram + "% \u00b7 " + (hudBusy ? phase : "IDLE");
     }
-
-    const dsnaps = src && Array.isArray(src.disk_snapshots) ? src.disk_snapshots : [];
-    const dbytes = src ? Number(src.disk_bytes || 0) : 0;
-    const dbudget = src ? Number(src.disk_budget_bytes || 0) : 0;
-    diskMeta.textContent = dbudget > 0
-      ? dsnaps.length + " \u00b7 " + (dbytes / 1048576).toFixed(0) + " / " +
-        (dbudget / 1048576).toFixed(0) + " MiB"
-      : "—";
-    diskMeta.title = src && src.disk_dir ? src.disk_dir : "";
-    diskPurge.disabled = !enabled || !dsnaps.some((d) => !d.pinned);
-    if (dsnaps.length === 0) {
-      diskList.replaceChildren(Object.assign(document.createElement("span"), {
-        className: "muted", textContent: "none persisted",
-      }));
+    if (currentView === "f2") {
+      f2.textContent = "[F2] ACTIVE";
     } else {
-      const rows = dsnaps.map((d) => {
-        const row = document.createElement("div");
-        row.className = "snap-item";
-        const label = document.createElement("span");
-        label.textContent = "[DSK] " + d.id;
-        label.title = d.id;
-        const meta = document.createElement("span");
-        meta.className = "muted";
-        meta.textContent = formatter.format(d.tokens || d.pos) + " tok \u00b7 " +
-          ((Number(d.bytes) || 0) / 1048576).toFixed(0) + " MiB" +
-          (d.pinned ? " \u00b7 PINNED" : "");
-        const acts = document.createElement("span");
-        acts.className = "acts";
-        const actions = [
-          ["LOAD", "restore this disk snapshot into live KV", () => cacheAction("load", { id: d.id })],
-          [d.pinned ? "UNPIN" : "PIN",
-            "protect this disk snapshot from LRU eviction",
-            () => cacheAction(d.pinned ? "unpin" : "pin", { id: d.id })],
-          ["\u00d7", "delete this disk snapshot", () => cacheAction("drop", { id: d.id })],
-        ];
-        for (const [text, title, action] of actions) {
-          const b = document.createElement("button");
-          b.type = "button";
-          b.textContent = text;
-          b.title = title;
-          b.disabled = !enabled;
-          b.addEventListener("click", action);
-          acts.appendChild(b);
-        }
-        row.append(label, meta, acts);
-        return row;
-      });
-      diskList.replaceChildren(...rows);
-    }
-  }
-
-  async function cacheAction(action, target) {
-    const payload = { action };
-    if (target && typeof target === "object") {
-      if (target.slot !== undefined) payload.slot = target.slot;
-      if (target.id !== undefined) payload.id = target.id;
-    }
-    const opts = {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(payload),
-    };
-    try {
-      const res = await fetch(apiUrl("/control/cache"), opts);
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        const msg = body && body.error && body.error.message
-          ? body.error.message
-          : res.status + " " + res.statusText;
-        throw new Error(msg);
+      const p = policyView();
+      if (p.source === "none") {
+        f2.textContent = "awaiting engine\u2026";
+      } else {
+        const used = (p.dUsed || 0) + (p.rUsed || 0);
+        const snaps = cacheState ? (Number(cacheState.snapshot_count || 0) + Number(cacheState.disk_count || 0))
+          : (logPolicy ? logPolicy.snapshots : null);
+        f2.textContent = fmtGiB(used) + " \u00b7 " + (snaps === null ? "\u2014" : snaps + " snaps") + " \u00b7 AUTO-REWRITE";
       }
-      cacheState = body;
-      snapError = "";
-      renderSnapshots(cacheState);
-    } catch (err) {
-      console.warn("cache action failed", action, err);
-      snapError = err && err.message ? err.message : String(err);
-      snapMeta.textContent = "ERR: " + snapError;
+    }
+  }
+  function applyView(view) {
+    currentView = view;
+    document.body.dataset.view = view;
+    $("viewF1").hidden = view !== "f1";
+    $("viewF2").hidden = view !== "f2";
+    $("tabF1").classList.toggle("active", view === "f1");
+    $("tabF2").classList.toggle("active", view === "f2");
+    setTabSubs(lastFrame);
+  }
+  function setView(view) {
+    if (view === currentView) return;
+    if (reduceMotion || typeof document.startViewTransition !== "function") {
+      applyView(view);
+      return;
+    }
+    try {
+      document.startViewTransition(() => applyView(view));
+    } catch {
+      applyView(view);
     }
   }
 
-  function render(frame) {
-    last = frame;
-    if (frame.debug) applyDebugState(Boolean(frame.debug.enabled));
-    renderControl(frame.control);
-    const engine = frame.engine || {};
+  // ------------------------------------------------------ render: F1
+  function renderPipeline(frame) {
     const session = frame.session || {};
-    const hw = frame.hw || {};
-    const gpu = hw.gpu || null;
-    const host = hw.host || null;
-    const totals = frame.totals || {};
-    hudBusy = Array.isArray(frame.sessions) && frame.sessions.length > 0;
-    engineLinked = Boolean(engine.connected);
-
-    $("dot").classList.toggle("on", Boolean(engine.connected));
-    $("connText").textContent = engine.connected ? "ENGINE LINKED" : "ENGINE OFFLINE";
-    $("model").textContent = engine.model_id || "—";
-    $("quant").textContent = engine.quant || "—";
-    $("ctx").textContent = engine.max_ctx ? formatter.format(engine.max_ctx) : "—";
-
     if (session && session.tokens !== undefined) {
       const phase = session.phase || "PREFILL";
       const prefix = session.prefix || null;
@@ -1024,31 +1181,22 @@
         lastRateAt = 0;
         wasDecoding = false;
       }
-      if (decoding && !wasDecoding) {
-        rateHistory.length = 0;
-        lastRateAt = 0;
-      }
+      if (decoding && !wasDecoding) { rateHistory.length = 0; lastRateAt = 0; }
       wasDecoding = decoding;
       sampleRate(rate);
 
-      $("tps").innerHTML =
-        (rate === null || rate === undefined ? "—" : fmt(rate, 1)) + '<span class="unit">tok/s</span>';
+      $("tps").innerHTML = (rate === null || rate === undefined ? "\u2014" : fmt(rate, 1)) + '<span class="unit">tok/s</span>';
       pipeRateLabel.textContent = decoding ? "DECODE RATE" : "PREFILL RATE";
       pipeReq.textContent = session.req_id ? "REQ " + shortReq(session.req_id) : "";
-      etaEl.textContent = !decoding && rate > 0 ? fmtEta(remaining / rate) : "—";
+      etaEl.textContent = !decoding && rate > 0 ? fmtEta(remaining / rate) : "\u2014";
       $("tokens").textContent = formatter.format(session.tokens || 0);
       $("ttft").textContent = session.ttft_ms === null || session.ttft_ms === undefined
-        ? "—" : formatter.format(session.ttft_ms) + " ms";
+        ? "\u2014" : formatter.format(session.ttft_ms) + " ms";
       $("elapsed").textContent = (() => {
         const peak = rateHistory.length ? Math.max(...rateHistory) : null;
-        const avg = rateHistory.length
-          ? rateHistory.reduce((sum, value) => sum + value, 0) / rateHistory.length
-          : null;
-        return avg === null
-          ? "—"
-          : "AVG " + fmt(avg, 1) + " \u00b7 PEAK " + fmt(peak, 1) + " tok/s";
+        const avg = rateHistory.length ? rateHistory.reduce((s, v) => s + v, 0) / rateHistory.length : null;
+        return avg === null ? "\u2014" : "AVG " + fmt(avg, 1) + " \u00b7 PEAK " + fmt(peak, 1) + " tok/s";
       })();
-
       if (prompt > 0) {
         const pct = 100 / prompt;
         segHit.style.width = (hit * pct) + "%";
@@ -1066,84 +1214,23 @@
         segRemainLabel.textContent = "REMAINING 0";
         $("prefillInfo").textContent = "";
       }
-
-      const ctx = Number(engine.max_ctx || 0);
-      $("kv").textContent = ctx > 0
-        ? formatter.format(current) + " / " + formatter.format(ctx) +
-          " (" + Math.round((current / ctx) * 100) + "%)"
-        : (current ? formatter.format(current) + " tok" : "—");
-
-      let hitPct = prefix && prompt > 0
-        ? Math.round((hit / prompt) * 100)
-        : (session.kv_hit_pct === null || session.kv_hit_pct === undefined
-          ? null : Number(session.kv_hit_pct));
-      let badge = "—";
-      let badgeClass = "pill";
-      const coldStart = Boolean(prefix && prefix.reset && Number(prefix.cached) === 0);
-      if (prefix) {
-        if (coldStart) {
-          badge = "COLD START";
-        } else if (prefix.reset && prefix.diverge) {
-          badge = "RESET @ " + formatter.format(prefix.diverge_at);
-          badgeClass += " warn";
-        } else if (prefix.restored) {
-          badge = "RESTORED @ " + formatter.format(prefix.start);
-          badgeClass += " ok";
-        } else if (hit > 0) {
-          badge = "HIT " + (hitPct === null ? 0 : hitPct) + "%";
-          badgeClass += " on";
-        } else {
-          badge = "COLD";
-        }
-      } else if (hitPct !== null) {
-        badge = "HIT " + Number(hitPct).toFixed(1) + "%";
-        badgeClass += " on";
+      // Audit once per request when the cache decision arrives.
+      if (prefix && session.req_id && session.req_id !== lastAuditReq) {
+        lastAuditReq = session.req_id;
+        if (prefix.restored) logAudit("Cache hit: restored snapshot at " + formatter.format(prefix.start) + " tok (" + formatter.format(hit) + " hit)");
+        else if (prefix.reset && prefix.diverge) logAudit("Cold reset: diverged at " + formatter.format(prefix.diverge_at) + " tok");
+        else if (hit > 0) logAudit("Prefix hit: " + formatter.format(hit) + " tok reused");
       }
-      $("kvhit").textContent = badge;
-      $("kvhit").className = badgeClass;
-      $("kvhit").title = prefix
-        ? "cached=" + prefix.cached + " lcp=" + prefix.lcp + " diverge " +
-          prefix.cached_tok + "\u2192" + prefix.new_tok
-        : "";
-
-      if (prefix) {
-        kvSource.textContent = coldStart
-          ? "cold start"
-          : prefix.restored
-            ? "snapshot @ " + formatter.format(prefix.start)
-            : (prefix.reset
-              ? "cold (reset @ " + formatter.format(prefix.diverge_at) + ")"
-              : "live \u00b7 lcp " + formatter.format(prefix.lcp));
-        kvSnapAt.textContent = prefix.snap_at > 0 ? formatter.format(prefix.snap_at) + " tok" : "—";
-        kvEvict.textContent = !coldStart && prefix.reset && prefix.diverge
-          ? "LAST RESET: " + formatter.format(prefix.cached) + " tok cached lost (diverge @ " +
-            formatter.format(prefix.diverge_at) + ")"
-          : "LAST RESET: none";
-      } else {
-        kvSource.textContent = session.kv_used === null || session.kv_used === undefined ? "—" : "live";
-        kvSnapAt.textContent = "—";
-        kvEvict.textContent = "LAST RESET: none";
-      }
-      renderSnapshots(frame.cache || prefix);
       pipeFoot.textContent = "ELAPSED " + fmtElapsed(session.elapsed_ms);
       setPhase(phase);
-      $("foot").textContent = (session.req_id || "REQUEST") +
-        (session.done ? " // " + (session.finish_reason || "done") : " // streaming");
     } else {
       $("tps").innerHTML = '0.0<span class="unit">tok/s</span>';
       pipeRateLabel.textContent = "WAITING";
       pipeReq.textContent = "";
-      etaEl.textContent = "—";
+      etaEl.textContent = "\u2014";
       $("tokens").textContent = "0";
-      $("ttft").textContent = "—";
-      $("elapsed").textContent = "—";
-      $("kv").textContent = "—";
-      $("kvhit").textContent = "—";
-      $("kvhit").className = "pill";
-      kvSource.textContent = "—";
-      kvSnapAt.textContent = "—";
-      kvEvict.textContent = "LAST RESET: none";
-      renderSnapshots(frame.cache);
+      $("ttft").textContent = "\u2014";
+      $("elapsed").textContent = "\u2014";
       $("prefillInfo").textContent = "";
       segHit.style.width = "0%";
       segDone.style.width = "0%";
@@ -1152,55 +1239,517 @@
       segRemainLabel.textContent = "REMAINING 0";
       pipeFoot.textContent = "IDLE";
       setPhase(null);
-      $("foot").textContent = "IDLE \u2014 WAITING FOR A ZED TURN";
     }
+  }
 
+  function activeSessionText(frame) {
+    const s = selectedSession();
+    const session = frame.session;
+    if (session && session.req_id) return "LIVE " + shortReq(session.req_id) + (s && s.kind === "ram" ? " (RAM Slot " + s.slot + ")" : "");
+    if (s) return sessionLabel(s);
+    return "\u2014";
+  }
+
+  function renderKVSummary(frame) {
+    const session = frame.session || {};
+    const snapCount = cacheState ? Number(cacheState.snapshot_count || 0) : 0;
+    const dCount = cacheState ? Number(cacheState.disk_count || 0) : 0;
+    $("sumSession").textContent = activeSessionText(frame);
+
+    const ctx = Number(frame.engine && frame.engine.max_ctx ? frame.engine.max_ctx : 0);
+    const used = session && session.tokens !== undefined
+      ? Number((session.prefix && session.prefix.prompt) || session.prompt_tokens || 0)
+      : (cacheState ? Number(cacheState.live_pos || 0) : 0);
+    const hitPct = session && session.kv_hit_pct !== null && session.kv_hit_pct !== undefined
+      ? Number(session.kv_hit_pct) : null;
+    const mib = ramUsed() / MIB;
+    $("sumKv").textContent = (used ? formatter.format(used) + " tok" : "\u2014") +
+      (mib > 0 ? " \u00b7 " + Math.round(mib) + " MiB" : "") +
+      (hitPct !== null ? " (HIT " + hitPct.toFixed(1) + "%)" : "") +
+      (ctx > 0 ? " / " + formatter.format(ctx) : "");
+
+    const pv = policyView();
+    $("sumTtl").textContent = pv.ttlH !== null && pv.ttlH > 0 ? "TTL: " + pv.ttlH + "h" : "";
+    const totalCap = pv.dCap !== null || pv.rCap !== null ? (pv.dCap || 0) + (pv.rCap || 0) : null;
+    const totalUse = pv.dUsed !== null || pv.rUsed !== null ? (pv.dUsed || 0) + (pv.rUsed || 0) : null;
+    if (totalCap !== null) {
+      const pct = totalCap > 0 ? (((totalUse || 0) / totalCap) * 100) : 0;
+      $("sumBudget").textContent = fmtGiB(totalUse) + " / " + fmtGiB(totalCap) + " (" + pct.toFixed(1) + "%)";
+      setBar("sumBudgetBar", pct);
+    } else {
+      $("sumBudget").textContent = "awaiting engine\u2026";
+      setBar("sumBudgetBar", 0);
+    }
+    $("sumTierRam").textContent = cacheState
+      ? "RAM " + Math.round(ramUsed() / MIB) + " MiB (" + snapCount + " slots)" : "RAM \u2014";
+    $("sumTierDisk").textContent = pv.dUsed !== null
+      ? "DISK " + Math.round(pv.dUsed / MIB) + " MiB" + (cacheState ? " (" + dCount + " snaps)" : "")
+      : "DISK \u2014";
+
+    const resident = $("sumResident");
+    const all = allSessions();
+    if (all.length === 0) {
+      resident.replaceChildren(Object.assign(document.createElement("span"), { className: "muted", textContent: "none resident" }));
+    } else {
+      const ram = all.filter((s) => s.kind === "ram");
+      const nodes = ram.map((s) => {
+        const line = document.createElement("div");
+        line.className = "kv-line";
+        const label = document.createElement("span");
+        label.className = "label";
+        label.textContent = (s.pinned ? "\u2605 " : "\u2022 ") + sessionLabel(s);
+        const meta = document.createElement("span");
+        meta.className = "muted";
+        meta.textContent = Math.round(s.bytes / MIB) + " MiB";
+        line.append(label, meta);
+        return line;
+      });
+      if (ram.length === 0) {
+        nodes.push(Object.assign(document.createElement("div"), { className: "kv-line muted", textContent: "no RAM slots resident" }));
+      }
+      if (dCount > 0) {
+        nodes.push(Object.assign(document.createElement("div"), {
+          className: "kv-line muted",
+          textContent: "+ " + dCount + " on disk  [ " + all.length + " sessions total ]",
+        }));
+      }
+      resident.replaceChildren(...nodes);
+    }
+  }
+
+  function renderGPU(frame) {
+    const gpu = frame.hw && frame.hw.gpu;
     if (gpu) {
       const has = (v) => v !== null && v !== undefined;
-      $("gpuUtil").textContent = has(gpu.util_pct) ? fmt(gpu.util_pct) + " %" : "—";
+      $("gpuUtil").textContent = has(gpu.util_pct) ? fmt(gpu.util_pct) + " %" : "\u2014";
       setBar("gpuBar", has(gpu.util_pct) ? gpu.util_pct : 0);
-      $("gpuMem").textContent =
-        (has(gpu.mem_used_mib) ? formatter.format(gpu.mem_used_mib) : "—") + " / " +
-        (has(gpu.mem_total_mib) ? formatter.format(gpu.mem_total_mib) : "—") + " MiB";
+      $("gpuMem").textContent = (has(gpu.mem_used_mib) ? formatter.format(gpu.mem_used_mib) : "\u2014") + " / " +
+        (has(gpu.mem_total_mib) ? formatter.format(gpu.mem_total_mib) : "\u2014") + " MiB";
       setBar("vramBar", has(gpu.mem_used_mib) && has(gpu.mem_total_mib) && gpu.mem_total_mib > 0
         ? (gpu.mem_used_mib / gpu.mem_total_mib) * 100 : 0);
-      $("gpuTemp").textContent = has(gpu.temp_c) ? fmt(gpu.temp_c) + " °C" : "—";
-      $("gpuPower").textContent = has(gpu.power_w) ? fmt(gpu.power_w) + " W" : "—";
-      $("gpuClock").textContent = has(gpu.clock_mhz) ? fmt(gpu.clock_mhz) + " MHz" : "—";
+      $("gpuTemp").textContent = has(gpu.temp_c) ? fmt(gpu.temp_c) + " \u00b0C" : "\u2014";
+      $("gpuPower").textContent = has(gpu.power_w) ? fmt(gpu.power_w) + " W" : "\u2014";
+      $("gpuClock").textContent = has(gpu.clock_mhz) ? fmt(gpu.clock_mhz) + " MHz" : "\u2014";
     } else {
-      for (const id of ["gpuUtil", "gpuMem", "gpuTemp", "gpuPower", "gpuClock"]) $(id).textContent = "—";
+      for (const id of ["gpuUtil", "gpuMem", "gpuTemp", "gpuPower", "gpuClock"]) $(id).textContent = "\u2014";
       setBar("gpuBar", 0);
       setBar("vramBar", 0);
     }
-
+  }
+  function renderHost(frame) {
+    const host = frame.hw && frame.hw.host;
+    const totals = frame.totals || {};
     if (host) {
       $("cpu").textContent = fmt(host.cpu_pct, 1) + " %";
       setBar("cpuBar", host.cpu_pct);
-      $("ram").textContent = formatter.format(host.mem_used_mib) + " / " +
-        formatter.format(host.mem_total_mib) + " MiB";
+      $("ram").textContent = formatter.format(host.mem_used_mib) + " / " + formatter.format(host.mem_total_mib) + " MiB";
       setBar("ramBar", host.mem_total_mib > 0 ? (host.mem_used_mib / host.mem_total_mib) * 100 : 0);
       $("load").textContent = Number(host.load1 || 0).toFixed(2);
     } else {
-      for (const id of ["cpu", "ram", "load"]) $(id).textContent = "—";
+      for (const id of ["cpu", "ram", "load"]) $(id).textContent = "\u2014";
       setBar("cpuBar", 0);
       setBar("ramBar", 0);
     }
-
     $("requests").textContent = formatter.format(totals.requests || 0);
     $("totalTokens").textContent = formatter.format(totals.tokens || 0);
     $("errors").textContent = formatter.format(totals.errors || 0);
-    $("uptime").textContent = "UPTIME " + fmt(frame.uptime_s) + " s";
-    const sparkValues = rateHistory.length >= 2
-      ? rateHistory.slice()
-      : (Array.isArray(frame.spark) ? frame.spark : rateHistory);
-    drawSpark(sparkValues);
   }
 
-  function connect() {
-    if (timer !== null) {
-      clearTimeout(timer);
-      timer = null;
+  // ------------------------------------------------------ render: F2
+  function renderDashboard(frame) {
+    const engine = frame.engine || {};
+    const control = frame.control || {};
+    const gpu = frame.hw && frame.hw.gpu;
+    const host = frame.hw && frame.hw.host;
+    $("dashModel").textContent = engine.model_id || "\u2014";
+    $("dashQuant").textContent = engine.quant || "\u2014";
+    $("dashCtx").textContent = engine.max_ctx ? formatter.format(engine.max_ctx) : "\u2014";
+    $("dashPid").textContent = control.pid === null || control.pid === undefined ? "\u2014" : String(control.pid);
+    const state = (control.state || "stopped").toUpperCase();
+    $("dashStatus").textContent = state + (hudBusy ? "" : " (IDLE)");
+    $("dashUds").textContent = control.socket || "\u2014";
+    const rate = frame.session ? Number(frame.session.tok_per_s || 0) : 0;
+    $("dashTps").textContent = fmt(rate, 1) + " tok/s";
+    $("dashVram").textContent = gpu
+      ? "VRAM " + formatter.format(gpu.mem_used_mib) + " / " + formatter.format(gpu.mem_total_mib) + " MiB"
+      : "VRAM \u2014";
+    $("dashCpu").textContent = host ? "CPU " + fmt(host.cpu_pct, 1) + "%" : "CPU \u2014";
+    $("dashRam").textContent = host
+      ? "RAM " + formatter.format(host.mem_used_mib) + " / " + formatter.format(host.mem_total_mib) + " MiB"
+      : "RAM \u2014";
+  }
+
+  function policyView() {
+    if (cacheState) {
+      return {
+        source: "engine",
+        dCap: diskBudget(), rCap: ramBudget(), dUsed: diskUsed(), rUsed: ramUsed(),
+        ttlH: ttlHours(), high: Number(cacheState.disk_high_water_pct || 0),
+        dir: cacheState.disk_dir || "",
+      };
     }
+    if (logPolicy) {
+      return {
+        source: "log",
+        dCap: logPolicy.budget * MIB, rCap: null, dUsed: logPolicy.used * MIB, rUsed: null,
+        ttlH: logPolicy.ttl, high: logPolicy.high, dir: logPolicy.dir,
+      };
+    }
+    return { source: "none", dCap: null, rCap: null, dUsed: null, rUsed: null, ttlH: null, high: null, dir: "" };
+  }
+  function pctOf(used, cap) {
+    if (used === null || used === undefined || !cap || cap <= 0) return 0;
+    return (Number(used) / Number(cap)) * 100;
+  }
+  function renderPolicy() {
+    const p = policyView();
+    $("polTotal").textContent = fmtMiB(p.dCap) + " (DISK) \u00b7 " + fmtMiB(p.rCap) + " (RAM)";
+    const dPct = pctOf(p.dUsed, p.dCap);
+    $("polDisk").textContent = fmtGiB(p.dUsed) + " / " + fmtGiB(p.dCap) +
+      (p.dCap ? " (" + dPct.toFixed(1) + "%)" : "");
+    setBar("polDiskBar", dPct);
+    $("polDiskBar").parentElement.classList.toggle("warn", dPct >= 90);
+    const rPct = pctOf(p.rUsed, p.rCap);
+    $("polRam").textContent = fmtMiB(p.rUsed) + " / " + fmtMiB(p.rCap) +
+      (p.rCap ? " (" + rPct.toFixed(1) + "%)" : "");
+    setBar("polRamBar", rPct);
+    const ttlText = p.ttlH === null ? "\u2014" : (p.ttlH > 0 ? p.ttlH + "h" : "off");
+    $("polRetention").textContent = "TTL: " + ttlText + " \u00b7 EVICTION: TTL + LRU" +
+      (p.high ? " \u00b7 HIGH-WATER: " + p.high + "%" : "");
+    $("polRetention").title = p.source === "log"
+      ? "cache_state pending (engine busy); values parsed from the engine log" : "";
+    updateActionDisabled();
+  }
+
+  function updateActionDisabled() {
+    const can = engineLinked && !hudBusy;
+    const sel = selectedSession();
+    $("polPrune").disabled = !can;
+    $("polPurge").disabled = !can || (cacheState ? Number(cacheState.disk_count || 0) === 0 : true);
+    $("polDry").disabled = !cacheState;
+    $("sesNew").disabled = !can || !cacheState || Number(cacheState.cached || 0) === 0 && ramUsed() === 0;
+    $("inspSave").disabled = !can || !cacheState;
+    $("inspPin").disabled = !can || !sel;
+    $("inspDelete").disabled = !can || !sel;
+    $("inspOffload").hidden = !sel || sel.kind !== "ram";
+    $("inspLoad").hidden = !sel || sel.kind !== "disk";
+    $("inspOffload").disabled = !can;
+    $("inspLoad").disabled = !can;
+  }
+
+  function renderSessions() {
+    const filter = ($("sesSearch").value || "").trim().toLowerCase();
+    const ram = ramSessions();
+    const disk = diskSessions();
+    const activePinned = [...ram, ...disk.filter((s) => s.pinned && !s.stale)];
+    const warm = disk.filter((s) => !s.pinned && !s.stale);
+    const stale = disk.filter((s) => s.stale);
+    const match = (s) => !filter || sessionLabel(s).toLowerCase().includes(filter) || (s.id && s.id.toLowerCase().includes(filter));
+
+    const groupsEl = $("sesGroups");
+    groupsEl.replaceChildren();
+    const groups = [
+      ["ACTIVE / PINNED", activePinned],
+      ["WARM DISK CACHE", warm],
+      ["EXPIRED / STALE", stale],
+    ];
+    let total = 0;
+    for (const [title, list] of groups) {
+      const shown = list.filter(match);
+      if (shown.length === 0) continue;
+      total += shown.length;
+      const group = document.createElement("div");
+      group.className = "session-group";
+      const head = document.createElement("div");
+      head.className = "session-head";
+      head.textContent = title;
+      group.append(head);
+      for (const s of shown) {
+        const row = document.createElement("div");
+        row.className = "session-row" +
+          (s.key === selectedKey ? " selected" : "") +
+          (s.pinned ? " pinned" : "") +
+          (s.stale ? " stale" : "");
+        const icon = document.createElement("span");
+        icon.textContent = s.pinned ? "\u2605" : "\u2022";
+        const key = document.createElement("span");
+        key.className = "key";
+        key.textContent = sessionLabel(s);
+        key.title = s.id || "";
+        const tok = document.createElement("span");
+        tok.className = "num";
+        tok.textContent = formatter.format(s.tokens) + " tok";
+        const size = document.createElement("span");
+        size.className = "num";
+        size.textContent = Math.round(s.bytes / MIB) + " MiB";
+        const status = document.createElement("span");
+        status.className = "status";
+        const tag = s.kind === "ram" ? "[RAM]" : (s.stale ? "[EXP]" : "[DSK]");
+        const label = s.pinned ? "PINNED" : (s.stale ? "STALE" : (s.kind === "ram" ? "ACTIVE" : "WARM"));
+        status.textContent = tag + " " + label;
+        row.append(icon, key, tok, size, status);
+        row.addEventListener("click", () => {
+          selectedKey = s.key;
+          renderSessions();
+          renderInspector();
+        });
+        row.addEventListener("dblclick", () => {
+          selectedKey = s.key;
+          void (s.kind === "disk" ? cacheAction("load", { id: s.id }, "LOAD") : cacheAction("load", { slot: s.slot }, "LOAD"));
+        });
+        group.append(row);
+      }
+      groupsEl.append(group);
+    }
+    if (total === 0) {
+      groupsEl.append(Object.assign(document.createElement("div"), {
+        className: "session-empty", textContent: filter ? "no matching sessions" : "no sessions",
+      }));
+    }
+
+    const used = diskUsed() + ramUsed();
+    $("sesTotals").textContent = "TOTAL: " + formatter.format(ram.length + disk.length) + " SESSIONS ( " +
+      ram.length + " RAM \u00b7 " + disk.length + " DISK \u00b7 " + stale.length + " STALE ) \u00b7 " + fmtGiB(used) + " USED";
+    updateActionDisabled();
+  }
+
+  function renderInspector() {
+    const s = selectedSession();
+    const title = $("inspTitle");
+    const tl = $("inspTimeline");
+    const pv = $("inspPreview");
+    if (!s) {
+      title.textContent = "Active Session Inspector";
+      $("inspKey").textContent = "\u2014";
+      $("inspSource").textContent = "\u2014";
+      $("inspHit").textContent = "\u2014";
+      $("inspAccess").textContent = "\u2014";
+      $("inspTier").textContent = "\u2014";
+      tl.replaceChildren(Object.assign(document.createElement("div"), { className: "session-empty", textContent: "select a session" }));
+      pv.replaceChildren(Object.assign(document.createElement("span"), { className: "pl", textContent: "token text is not sent to the HUD" }));
+      updateActionDisabled();
+      return;
+    }
+    title.textContent = "Active Session Inspector: " + sessionLabel(s);
+    $("inspKey").textContent = (s.id || sessionLabel(s)) + (s.system ? " (SYSTEM)" : " (TURN)");
+    $("inspSource").textContent = s.kind === "ram"
+      ? "live prefix (RAM slot " + s.slot + ")"
+      : (cacheState && cacheState.disk_dir ? cacheState.disk_dir : "\u2014");
+    const hit = lastFrame && lastFrame.session && lastFrame.session.kv_hit_pct !== null && lastFrame.session.kv_hit_pct !== undefined
+      ? Number(lastFrame.session.kv_hit_pct).toFixed(1) + "%" : "\u2014";
+    $("inspHit").textContent = hit;
+    $("inspAccess").textContent = s.mtime ? ago(s.mtime) : (s.kind === "ram" ? "live" : "\u2014");
+    $("inspTier").textContent = s.kind === "ram" ? "RAM Slot " + s.slot : (s.stale ? "Disk (STALE)" : "Disk");
+    $("inspPin").textContent = s.pinned ? "UNPIN" : "PIN";
+
+    const rev = document.createElement("div");
+    rev.className = "rev";
+    const head = document.createElement("div");
+    head.className = "rev-head";
+    const left = document.createElement("span");
+    left.textContent = "REV 01 (CURRENT)" + (s.pinned ? " [PINNED]" : "");
+    const right = document.createElement("span");
+    right.textContent = formatter.format(s.tokens) + " tok \u00b7 " + Math.round(s.bytes / MIB) + " MiB \u00b7 " +
+      (s.kind === "ram" ? "RAM" : "DSK");
+    head.append(left, right);
+    const note = document.createElement("div");
+    note.className = "rev-note";
+    note.textContent = (s.created ? new Date(s.created * 1000).toLocaleTimeString() : (s.kind === "ram" ? "live" : "\u2014")) +
+      " \u00b7 " + (s.system ? "system/tools prefix" : "agentic turn prefix");
+    rev.append(head, note);
+    tl.replaceChildren(rev);
+
+    const hash = (s.id.split("-").pop() || "").slice(0, 8);
+    const lines = [
+      "> SESSION: " + sessionLabel(s),
+      "> KIND: " + (s.system ? "SYSTEM" : "TURN") + " \u00b7 POS: " + formatter.format(s.pos) + " tok",
+      "> PREFIX HASH: " + (hash || "\u2014") + " \u00b7 TOKENS: " + formatter.format(s.tokens),
+      "> TIER: " + (s.kind === "ram" ? "RAM Slot " + s.slot : "Disk") + (s.pinned ? " \u00b7 PINNED" : ""),
+    ];
+    const pl = document.createElement("div");
+    pl.className = "pl";
+    pl.textContent = lines.join("\n");
+    pv.replaceChildren(pl);
+    updateActionDisabled();
+  }
+
+  // ------------------------------------------------------ cache actions
+  async function cacheAction(action, target, label) {
+    const payload = { action };
+    if (target && typeof target === "object") {
+      if (target.slot !== undefined) payload.slot = target.slot;
+      if (target.id !== undefined) payload.id = target.id;
+      if (target.policy) Object.assign(payload, target.policy);
+    }
+    const beforeDisk = cacheState ? Number(cacheState.disk_count || 0) : 0;
+    try {
+      const res = await fetch(apiUrl("/control/cache"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = body && body.error && body.error.message ? body.error.message : res.status + " " + res.statusText;
+        throw new Error(msg);
+      }
+      cacheState = body;
+      snapError = "";
+      const afterDisk = Number(body.disk_count || 0);
+      auditAction(action, target, beforeDisk, afterDisk);
+      // Fold the fresh state into the last telemetry frame so render() does not
+      // overwrite it with the pre-action cache snapshot.
+      lastFrame = Object.assign({}, lastFrame || {}, { cache: body });
+      render(lastFrame);
+    } catch (err) {
+      snapError = err && err.message ? err.message : String(err);
+      logAudit("ERROR " + action + ": " + snapError);
+    }
+  }
+
+  function auditAction(action, target, beforeDisk, afterDisk) {
+    const sel = selectedSession();
+    const tier = target && target.id ? target.id : (target && target.slot !== undefined ? "RAM slot " + target.slot : "");
+    const tag = action.toUpperCase();
+    if (action === "snap") logAudit("Snapshot created from live prefix");
+    else if (action === "load") logAudit("Loaded " + (tier || "snapshot") + " into RAM");
+    else if (action === "pin") logAudit("Pinned " + (tier || "session"));
+    else if (action === "unpin") logAudit("Unpinned " + (tier || "session"));
+    else if (action === "drop") logAudit("Dropped " + (tier || "session"));
+    else if (action === "clear") logAudit("Cleared all RAM snapshots");
+    else if (action === "purge") logAudit("Purged all unpinned disk snapshots (" + beforeDisk + " \u2192 " + afterDisk + ")");
+    else if (action === "prune") logAudit("Auto-prune: " + Math.max(0, beforeDisk - afterDisk) + " expired, " + afterDisk + " remaining");
+    else if (action === "policy") logAudit("Retention policy updated");
+    else logAudit(tag + " " + (tier || ""));
+  }
+
+  // ------------------------------------------------------ policy actions
+  async function runPrune() {
+    const disk = diskSessions();
+    const stale = disk.filter((s) => s.stale);
+    if (stale.length === 0) { logAudit("Auto-prune scan complete: 0 items expired"); return; }
+    footOverride = "PRUNING";
+    await cacheAction("prune", undefined, "PRUNE");
+    footOverride = "";
+    updateFoot(lastFrame || {});
+  }
+  async function runPurge() {
+    await cacheAction("purge", undefined, "PURGE");
+  }
+  function runDry() {
+    const disk = diskSessions();
+    const stale = disk.filter((s) => s.stale);
+    const reclaim = stale.reduce((sum, s) => sum + s.bytes, 0);
+    if (stale.length === 0) {
+      logAudit("DRY RUN: 0 expired snapshots \u00b7 0 MiB reclaimable");
+    } else {
+      const names = stale.map((s) => s.id).join(", ");
+      logAudit("DRY RUN: " + stale.length + " expired (" + Math.round(reclaim / MIB) + " MiB reclaimable) \u2192 " + names);
+    }
+  }
+
+  function openConfig() {
+    if (!cacheState) return;
+    $("cfgBudget").value = String(Math.round(diskBudget() / MIB));
+    $("cfgTtl").value = String(ttlHours() > 0 ? ttlHours() : 1);
+    $("cfgHigh").value = String(Number(cacheState.disk_high_water_pct || 90));
+    $("cfgPath").textContent = cacheState.disk_dir || "\u2014";
+    $("cfgRamSlots").textContent = String(cacheState.slot_count || 0);
+    $("configModal").hidden = false;
+  }
+  function closeConfig() { $("configModal").hidden = true; }
+  async function saveConfig() {
+    const budget = Math.max(0, parseInt($("cfgBudget").value, 10) || 0);
+    const ttl = Math.max(1, parseInt($("cfgTtl").value, 10) || 1);
+    const high = Math.min(100, Math.max(50, parseInt($("cfgHigh").value, 10) || 90));
+    closeConfig();
+    await cacheAction("policy", { policy: { budget_mb: budget, ttl_h: ttl, high_water_pct: high } }, "POLICY");
+  }
+
+  // ------------------------------------------------------ footer / master render
+  function harnessState(frame) {
+    if (footOverride) return footOverride;
+    const s = frame.session;
+    if (s && s.tokens !== undefined) {
+      const phase = s.phase || "PREFILL";
+      if (s.done) return "DONE \u2014 " + (s.finish_reason || "stop");
+      if (phase === "PREFILL") return "PREFILLING";
+      if (phase === "THINK") return "THINKING";
+      if (phase === "TOOL") return "TOOL CALL";
+      return "GENERATING";
+    }
+    return "IDLE \u2014 WAITING FOR A ZED TURN";
+  }
+  function updateFoot(frame) {
+    $("foot").textContent = harnessState(frame);
+    $("uptime").textContent = "UPTIME " + fmt(frame.uptime_s) + " s";
+    $("topUptime").textContent = "UPTIME " + fmt(frame.uptime_s) + " s";
+  }
+
+  function render(frame) {
+    frame = frame || lastFrame || {};
+    lastFrame = frame;
+    if (frame.debug) applyDebugState(Boolean(frame.debug.enabled));
+    if (frame.cache) cacheState = frame.cache;
+    renderControl(frame.control);
+
+    const engine = frame.engine || {};
+    engineLinked = Boolean(engine.connected);
+    hudBusy = Array.isArray(frame.sessions) && frame.sessions.length > 0;
+
+    $("dot").classList.toggle("on", Boolean(engine.connected));
+    $("connText").textContent = engine.connected ? "ENGINE LINKED" : "ENGINE OFFLINE";
+    $("model").textContent = engine.model_id || "\u2014";
+    $("quant").textContent = engine.quant || "\u2014";
+    $("ctx").textContent = engine.max_ctx ? formatter.format(engine.max_ctx) : "\u2014";
+
+    renderPipeline(frame);
+    renderKVSummary(frame);
+    renderGPU(frame);
+    renderHost(frame);
+    renderDashboard(frame);
+    renderPolicy();
+    renderSessions();
+    renderInspector();
+    setTabSubs(frame);
+    updateFoot(frame);
+
+    const sparkValues = rateHistory.length >= 2 ? rateHistory.slice() : (Array.isArray(frame.spark) ? frame.spark : rateHistory);
+    drawSpark(sparkValues);
+
+    // Log disk-count transitions (auto snapshots) once per change.
+    if (cacheState) {
+      const dc = Number(cacheState.disk_count || 0);
+      const sc = Number(cacheState.snapshot_count || 0);
+      if (lastDiskCount >= 0 && dc > lastDiskCount) logAudit("Disk snapshot written (" + dc + " on disk)");
+      lastDiskCount = dc;
+      lastSnapCount = sc;
+    }
+  }
+
+  // ------------------------------------------------------ cache seed
+  // Seed cache state when the gateway reconnects with no cached snapshot
+  // (e.g. it was restarted while the engine was mid-prefill). Skipped while a
+  // request is active so we don't queue commands the engine cannot service yet.
+  async function refreshCache() {
+    if (cacheState || cachePollBusy || hudBusy || !engineLinked) return;
+    cachePollBusy = true;
+    try {
+      const res = await fetch(apiUrl("/control/cache"));
+      if (!res.ok) return;
+      const body = await res.json();
+      if (body && body.op === "cache_state") {
+        cacheState = body;
+        lastFrame = Object.assign({}, lastFrame || {}, { cache: body });
+        render(lastFrame);
+      }
+    } catch { /* busy or offline; retry on the next interval */ }
+    finally { cachePollBusy = false; }
+  }
+
+  // ------------------------------------------------------ connection
+  function connect() {
+    if (timer !== null) { clearTimeout(timer); timer = null; }
     try {
       socket = new WebSocket(wsUrl);
     } catch {
@@ -1210,13 +1759,10 @@
     socket.onopen = () => {
       retry = 0;
       $("connText").textContent = "LINKED";
+      void refreshCache();
     };
     socket.onmessage = (event) => {
-      try {
-        render(JSON.parse(event.data));
-      } catch {
-        // ignore malformed frame
-      }
+      try { render(JSON.parse(event.data)); } catch { /* ignore malformed frame */ }
     };
     socket.onclose = () => {
       socket = null;
@@ -1224,20 +1770,15 @@
       $("connText").textContent = "RECONNECTING";
       schedule();
     };
-    socket.onerror = () => {
-      try { socket && socket.close(); } catch { /* ignore */ }
-    };
+    socket.onerror = () => { try { socket && socket.close(); } catch { /* ignore */ } };
   }
-
   function schedule() {
     if (timer !== null) return;
     const delay = Math.min(5000, 250 * Math.pow(2, Math.min(retry++, 5)));
-    timer = setTimeout(() => {
-      timer = null;
-      connect();
-    }, delay);
+    timer = setTimeout(() => { timer = null; connect(); }, delay);
   }
 
+  // ------------------------------------------------------ wiring
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && (socket === null || socket.readyState > 1)) connect();
   });
@@ -1249,30 +1790,101 @@
     debugSince = 0;
     debugCount.textContent = "";
     debugEmpty.hidden = false;
-    debugEmpty.textContent = debugEnabled
-      ? "DEBUG ON \u2014 waiting for requests\u2026"
-      : "DEBUG OFF \u2014 enable to capture raw API requests.";
+    debugEmpty.textContent = debugEnabled ? "DEBUG ON \u2014 waiting for requests\u2026" : "DEBUG OFF \u2014 enable to capture raw API requests.";
   });
   setInterval(() => { void pollDebug(); }, 1000);
+  setInterval(() => { void refreshCache(); }, 3000);
   applyDebugState(false);
+  renderAudit();
 
   ctrlStart.addEventListener("click", () => { void controlAction("start"); });
   ctrlStop.addEventListener("click", () => { void controlAction("stop"); });
   ctrlRestart.addEventListener("click", () => { void controlAction("restart"); });
-  snapNow.addEventListener("click", () => { void cacheAction("snap"); });
-  snapClear.addEventListener("click", () => { void cacheAction("clear"); });
-  diskPurge.addEventListener("click", () => { void cacheAction("purge"); });
   ctrlLogToggle.addEventListener("click", () => {
     const collapsed = ctrlLog.classList.toggle("collapsed");
     ctrlLogToggle.textContent = collapsed ? "LOGS \u25be" : "LOGS \u25b4";
   });
 
-  connect();
-  setInterval(() => {
-    if (socket && socket.readyState === 1) {
-      try { socket.send("ping"); } catch { /* ignore */ }
+  // view switching
+  $("tabF1").addEventListener("click", () => setView("f1"));
+  $("tabF2").addEventListener("click", () => setView("f2"));
+  $("sumExpand").addEventListener("click", (e) => { e.stopPropagation(); setView("f2"); });
+  $("kvSummaryCard").addEventListener("click", (e) => {
+    if (e.target.closest("button")) return;
+    setView("f2");
+  });
+  $("dashRestore").addEventListener("click", (e) => { e.stopPropagation(); setView("f1"); });
+  $("dashCard").addEventListener("click", (e) => {
+    if (e.target.closest("button")) return;
+    setView("f1");
+  });
+
+  // policy / inspector actions
+  $("polConfig").addEventListener("click", openConfig);
+  $("cfgCancel").addEventListener("click", closeConfig);
+  $("cfgSave").addEventListener("click", () => { void saveConfig(); });
+  $("configModal").addEventListener("click", (e) => { if (e.target === $("configModal")) closeConfig(); });
+  $("polPrune").addEventListener("click", () => { void runPrune(); });
+  $("polPurge").addEventListener("click", () => { void runPurge(); });
+  $("polDry").addEventListener("click", runDry);
+  $("sesNew").addEventListener("click", () => { void cacheAction("snap", undefined, "SNAP"); });
+  $("sesSearch").addEventListener("input", renderSessions);
+  $("inspSave").addEventListener("click", () => { void cacheAction("snap", undefined, "SNAP"); });
+  $("inspPin").addEventListener("click", () => {
+    const s = selectedSession();
+    if (!s) return;
+    if (s.kind === "ram") void cacheAction(s.pinned ? "unpin" : "pin", { slot: s.slot }, s.pinned ? "UNPIN" : "PIN");
+    else void cacheAction(s.pinned ? "unpin" : "pin", { id: s.id }, s.pinned ? "UNPIN" : "PIN");
+  });
+  $("inspOffload").addEventListener("click", () => {
+    const s = selectedSession();
+    if (s && s.kind === "ram") void cacheAction("drop", { slot: s.slot }, "OFFLOAD");
+  });
+  $("inspLoad").addEventListener("click", () => {
+    const s = selectedSession();
+    if (s && s.kind === "disk") void cacheAction("load", { id: s.id }, "LOAD");
+  });
+  $("inspDelete").addEventListener("click", () => {
+    const s = selectedSession();
+    if (!s) return;
+    if (s.kind === "ram") void cacheAction("drop", { slot: s.slot }, "DROP");
+    else void cacheAction("drop", { id: s.id }, "DROP");
+    selectedKey = "";
+  });
+  $("auditClear").addEventListener("click", () => { audit.length = 0; renderAudit(); });
+
+  // keyboard
+  function isTyping(el) {
+    const tag = el && el.tagName ? el.tagName.toLowerCase() : "";
+    return tag === "input" || tag === "textarea" || tag === "select" || (el && el.isContentEditable);
+  }
+  document.addEventListener("keydown", (e) => {
+    if (isTyping(e.target)) {
+      if (e.key === "Escape") { e.target.blur(); }
+      return;
     }
-  }, 5000);
+    if ($("configModal").hidden === false) {
+      if (e.key === "Escape") { e.preventDefault(); closeConfig(); }
+      return;
+    }
+    if (e.key === "F1" || (e.altKey && e.key === "1") || e.key === "1") {
+      e.preventDefault(); setView("f1");
+    } else if (e.key === "F2" || (e.altKey && e.key === "2") || e.key === "2") {
+      e.preventDefault(); setView("f2");
+    } else if (e.key === "/") {
+      e.preventDefault();
+      const focus = () => { setView("f2"); setTimeout(() => $("sesSearch").focus(), 0); };
+      focus();
+    } else if (e.key === "Escape") {
+      const search = $("sesSearch");
+      if (search.value) { search.value = ""; renderSessions(); }
+      else if (currentView === "f2") setView("f1");
+    }
+  });
+
+  setTabSubs(null);
+  render(null);
+  connect();
 })();
 </script>
 </body>

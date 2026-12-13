@@ -19,7 +19,7 @@
 
 import type { ServerWebSocket } from "bun";
 import { DebugLog, type DebugEntry } from "./debug-log";
-import { EngineClient, type InferenceEngine } from "./engine-client";
+import { EngineClient, type CachePolicy, type InferenceEngine } from "./engine-client";
 import { EngineSupervisor, type EngineControl } from "./engine-supervisor";
 import { HttpError, errorBody } from "./errors";
 import { HwMetrics, type HwSnapshot } from "./hw-metrics";
@@ -54,7 +54,18 @@ const CORS_HEADERS: Record<string, string> = {
   "access-control-allow-methods": "GET, POST, OPTIONS",
 };
 
-const CACHE_ACTIONS = new Set(["state", "snap", "load", "pin", "unpin", "drop", "clear", "purge"]);
+const CACHE_ACTIONS = new Set([
+  "state",
+  "snap",
+  "load",
+  "pin",
+  "unpin",
+  "drop",
+  "clear",
+  "purge",
+  "prune",
+  "policy",
+]);
 
 export interface GatewayConfig {
   port?: number;
@@ -330,6 +341,7 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
       sessions: view.sessions,
       totals: view.totals,
       spark: view.spark,
+      cache: view.cache,
       debug: { enabled: debug.enabled, count: debug.count },
       control: controlView(),
       hw: (hw?.snapshot() ?? null) as HwSnapshot | null,
@@ -1074,8 +1086,16 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
           let action = "";
           let slot: number | undefined;
           let id: string | undefined;
+          const policy: CachePolicy = {};
           try {
-            const body = (await req.json()) as { action?: unknown; slot?: unknown; id?: unknown } | null;
+            const body = (await req.json()) as {
+              action?: unknown;
+              slot?: unknown;
+              id?: unknown;
+              budget_mb?: unknown;
+              ttl_h?: unknown;
+              high_water_pct?: unknown;
+            } | null;
             if (body !== null && typeof body.action === "string") action = body.action;
             if (body !== null && typeof body.id === "string" && body.id !== "") id = body.id;
             if (body !== null && body.slot !== undefined) {
@@ -1083,6 +1103,14 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
                 throw new HttpError(400, "invalid_slot", "slot must be a non-negative integer");
               }
               slot = body.slot;
+            }
+            for (const key of ["budget_mb", "ttl_h", "high_water_pct"] as const) {
+              const value = body?.[key];
+              if (value === undefined) continue;
+              if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+                throw new HttpError(400, "invalid_policy", `${key} must be a non-negative integer`);
+              }
+              policy[key] = value;
             }
           } catch (err) {
             if (err instanceof HttpError) throw err;
@@ -1102,7 +1130,7 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
               "snapshot control is idle-only; wait for the current request to finish",
             );
           }
-          const state = await engine.cache(action as CacheAction, slot, id);
+          const state = await engine.cache(action as CacheAction, slot, id, policy);
           hub.cacheState(state);
           if (!state.ok) {
             throw new HttpError(

@@ -460,10 +460,14 @@ describe("T12 HUD + telemetry websocket", () => {
     expect(html).toContain('id="spark"');
     expect(html).toContain("data-phase=\"PREFILL\"");
     expect(html).toContain("Pipeline");
-    expect(html).toContain("KV / Sessions");
     expect(html).toContain('id="segHit"');
-    expect(html).toContain('id="snapList"');
     expect(html).toContain('id="eta"');
+    // Two-view redesign: F1 dashboard + F2 KV workspace with reciprocal cards.
+    expect(html).toContain('id="viewF1"');
+    expect(html).toContain('id="viewF2"');
+    expect(html).toContain('id="kvSummaryCard"');
+    expect(html).toContain('id="sesGroups"');
+    expect(html).toContain('id="polRetention"');
   });
 
   it("exposes idle-only snapshot control over /control/cache", async () => {
@@ -484,6 +488,9 @@ describe("T12 HUD + telemetry websocket", () => {
       disk_count: 0,
       disk_bytes: 0,
       disk_budget_bytes: 0,
+      disk_ttl_secs: 0,
+      disk_high_water_pct: 90,
+      disk_low_water_pct: 80,
       disk_dir: "",
     };
     const gateway = await startGateway(engine);
@@ -523,6 +530,34 @@ describe("T12 HUD + telemetry websocket", () => {
     });
     expect(purge.status).toBe(200);
     expect(engine.cacheCalls[engine.cacheCalls.length - 1]).toEqual({ action: "purge" });
+
+    const prune = await fetch(`${gateway.url}/control/cache`, {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({ action: "prune" }),
+    });
+    expect(prune.status).toBe(200);
+    expect(engine.cacheCalls[engine.cacheCalls.length - 1]).toEqual({ action: "prune" });
+
+    const policy = await fetch(`${gateway.url}/control/cache`, {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({ action: "policy", budget_mb: 4096, ttl_h: 24, high_water_pct: 85 }),
+    });
+    expect(policy.status).toBe(200);
+    expect(engine.cacheCalls[engine.cacheCalls.length - 1]).toEqual({
+      action: "policy",
+      budget_mb: 4096,
+      ttl_h: 24,
+      high_water_pct: 85,
+    });
+
+    const badPolicy = await fetch(`${gateway.url}/control/cache`, {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({ action: "policy", budget_mb: -1 }),
+    });
+    expect(badPolicy.status).toBe(400);
 
     const bad = await fetch(`${gateway.url}/control/cache`, {
       method: "POST",
@@ -624,6 +659,14 @@ describe("T12 HUD + telemetry websocket", () => {
     });
     const totals = withRequest["totals"] as Record<string, number>;
     expect(totals["requests"]).toBeGreaterThanOrEqual(1);
+
+    // Seeding via GET /control/cache must flow into the telemetry frame so the
+    // HUD can render KV state even when the engine only reports on demand.
+    await fetch(`${gateway.url}/control/cache`, { headers: AUTH });
+    const withCache = await waitFor((frame) => frame["cache"] !== null && frame["cache"] !== undefined);
+    const cache = withCache["cache"] as Record<string, unknown>;
+    expect(cache["op"]).toBe("cache_state");
+    expect(cache["disk_high_water_pct"]).toBe(90);
 
     const before = frames.length;
     await Bun.sleep(250);

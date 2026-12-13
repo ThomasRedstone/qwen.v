@@ -188,7 +188,9 @@ export type CacheAction =
   | "unpin"
   | "drop"
   | "clear"
-  | "purge";
+  | "purge"
+  | "prune"
+  | "policy";
 
 /** Gateway -> engine control command; handled between generate requests. */
 export interface CacheCommandFrame {
@@ -197,6 +199,9 @@ export interface CacheCommandFrame {
   action: CacheAction;
   slot?: number;
   id?: string;
+  budget_mb?: number;
+  ttl_h?: number;
+  high_water_pct?: number;
 }
 
 export interface DiskSnapInfo {
@@ -227,6 +232,9 @@ export interface CacheStateFrame {
   disk_count: number;
   disk_bytes: number;
   disk_budget_bytes: number;
+  disk_ttl_secs: number;
+  disk_high_water_pct: number;
+  disk_low_water_pct: number;
   disk_dir: string;
 }
 

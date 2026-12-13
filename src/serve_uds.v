@@ -211,6 +211,19 @@ fn (mut m Model) handle_cache_command(mut server uds.Server, cmd uds.CacheComman
 		'purge' {
 			m.prefix.disk_purge_unpinned()
 		}
+		'prune' {
+			m.prefix.disk_enforce_ttl()
+			m.prefix.disk_enforce_budget() or {
+				ok = false
+				err_msg = err.str()
+			}
+		}
+		'policy' {
+			m.prefix.apply_policy(cmd.budget_mb, cmd.ttl_h, cmd.high_water_pct) or {
+				ok = false
+				err_msg = err.str()
+			}
+		}
 		else {
 			ok = false
 			err_msg = 'unknown cache action ${cmd.action}'
@@ -566,6 +579,19 @@ fn (mut rt GgufRuntime) handle_cache_command(mut server uds.Server, cmd uds.Cach
 		}
 		'purge' {
 			rt.prefix.disk_purge_unpinned()
+		}
+		'prune' {
+			rt.prefix.disk_enforce_ttl()
+			rt.prefix.disk_enforce_budget() or {
+				ok = false
+				err_msg = err.str()
+			}
+		}
+		'policy' {
+			rt.prefix.apply_policy(cmd.budget_mb, cmd.ttl_h, cmd.high_water_pct) or {
+				ok = false
+				err_msg = err.str()
+			}
 		}
 		else {
 			ok = false

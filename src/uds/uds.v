@@ -49,10 +49,13 @@ pub:
 /// snapshot buffers, so these cannot run concurrently with a generate.
 pub struct CacheCommand {
 pub:
-	cmd_id string
-	action string
-	slot   int
-	id     string
+	cmd_id          string
+	action          string
+	slot            int
+	id              string
+	budget_mb       int
+	ttl_h           int
+	high_water_pct  int
 }
 
 pub struct CacheState {
@@ -67,11 +70,14 @@ pub:
 	budget_bytes      u64
 	live_pos          int
 	cached            int
-	disk_snapshots    [64]DiskSnapInfo
-	disk_count        int
-	disk_bytes        u64
-	disk_budget_bytes u64
-	disk_dir          string
+	disk_snapshots      [64]DiskSnapInfo
+	disk_count          int
+	disk_bytes          u64
+	disk_budget_bytes   u64
+	disk_ttl_secs       i64
+	disk_high_water_pct int
+	disk_low_water_pct  int
+	disk_dir            string
 }
 
 pub struct DiskSnapInfo {
@@ -214,6 +220,9 @@ struct WireFrame {
 	action            string
 	slot              int
 	id                string
+	budget_mb         int
+	ttl_h             int
+	high_water_pct    int
 	prompt            string
 	prompt_ids        []u32
 	snapshot_at       int
@@ -502,10 +511,13 @@ fn (mut s Server) handle_line(line string) {
 				return
 			}
 			cmd := CacheCommand{
-				cmd_id: wf.cmd_id
-				action: wf.action
-				slot:   wf.slot
-				id:     wf.id
+				cmd_id:         wf.cmd_id
+				action:         wf.action
+				slot:           wf.slot
+				id:             wf.id
+				budget_mb:      wf.budget_mb
+				ttl_h:          wf.ttl_h
+				high_water_pct: wf.high_water_pct
 			}
 			if s.cmd_ch.try_push(cmd) != .success {
 				s.send_cache_state(CacheState{
@@ -578,7 +590,7 @@ fn (mut s Server) write_frame(f Frame) {
 				disk += '{"id":"${json_escape(d.id)}","pos":${d.pos},"system":${d.system},"pinned":${d.pinned},"bytes":${d.bytes},"created":${d.created},"mtime":${d.mtime},"tokens":${d.tokens}}'
 			}
 			disk += ']'
-			'{"op":"cache_state","cmd_id":"${json_escape(f.cache.cmd_id)}","ok":${f.cache.ok},"error":"${json_escape(f.cache.error)}","action":"${json_escape(f.cache.action)}","snapshots":${snaps},"snapshot_count":${f.cache.snapshot_count},"slot_count":${f.cache.slot_count},"budget_bytes":${f.cache.budget_bytes},"live_pos":${f.cache.live_pos},"cached":${f.cache.cached},"disk_snapshots":${disk},"disk_count":${f.cache.disk_count},"disk_bytes":${f.cache.disk_bytes},"disk_budget_bytes":${f.cache.disk_budget_bytes},"disk_dir":"${json_escape(f.cache.disk_dir)}"}\n'
+			'{"op":"cache_state","cmd_id":"${json_escape(f.cache.cmd_id)}","ok":${f.cache.ok},"error":"${json_escape(f.cache.error)}","action":"${json_escape(f.cache.action)}","snapshots":${snaps},"snapshot_count":${f.cache.snapshot_count},"slot_count":${f.cache.slot_count},"budget_bytes":${f.cache.budget_bytes},"live_pos":${f.cache.live_pos},"cached":${f.cache.cached},"disk_snapshots":${disk},"disk_count":${f.cache.disk_count},"disk_bytes":${f.cache.disk_bytes},"disk_budget_bytes":${f.cache.disk_budget_bytes},"disk_ttl_secs":${f.cache.disk_ttl_secs},"disk_high_water_pct":${f.cache.disk_high_water_pct},"disk_low_water_pct":${f.cache.disk_low_water_pct},"disk_dir":"${json_escape(f.cache.disk_dir)}"}\n'
 		}
 		.token {
 			if f.kv_hit_pct >= 0 {

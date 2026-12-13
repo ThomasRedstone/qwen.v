@@ -68,12 +68,13 @@
  * generate: req_id, prompt, prompt_ids, snapshot_at, temperature, top_p,
  *           top_k, max_tokens, stop, preserve_thinking, protocol
  * cancel:   req_id
- * cache:    cmd_id, action (state|snap|load|pin|unpin|drop|clear|purge),
- *           slot (RAM tier) or id (disk tier)
+ * cache:    cmd_id, action (state|snap|load|pin|unpin|drop|clear|purge|prune|policy),
+ *           slot (RAM tier), id (disk tier), or budget_mb/ttl_h/high_water_pct (policy)
  * cache_state: cmd_id, ok, error, action, snapshots[{slot,pos,system,pinned,bytes}],
  *           snapshot_count, slot_count, budget_bytes, live_pos, cached,
  *           disk_snapshots[{id,pos,system,pinned,bytes,created,mtime,tokens}],
- *           disk_count, disk_bytes, disk_budget_bytes, disk_dir
+ *           disk_count, disk_bytes, disk_budget_bytes, disk_ttl_secs,
+ *           disk_high_water_pct, disk_low_water_pct, disk_dir
  * meta:     model_id, quant, max_ctx, engine_version (optional: vocab_size,
  *           layers, experts, expert_quant, max_batch, tokenizer, think_open,
  *           think_close)

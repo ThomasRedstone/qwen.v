@@ -142,6 +142,14 @@ fn test_cache_command_roundtrip() ! {
 	assert event2.cmd.action == 'load'
 	assert event2.cmd.id == 'turn-64-1a2b3c4d'
 
+	// Retention policy updates carry numeric overrides.
+	c.write_string('{"op":"cache","cmd_id":"c3","action":"policy","budget_mb":4096,"ttl_h":24,"high_water_pct":85}\n')!
+	event3 := s.next_event() or { panic('no third event') }
+	assert event3.cmd.action == 'policy'
+	assert event3.cmd.budget_mb == 4096
+	assert event3.cmd.ttl_h == 24
+	assert event3.cmd.high_water_pct == 85
+
 	mut disk := [64]DiskSnapInfo{}
 	disk[0] = DiskSnapInfo{
 		id:      'turn-64-1a2b3c4d'
@@ -162,10 +170,13 @@ fn test_cache_command_roundtrip() ! {
 		live_pos:          100
 		cached:            100
 		disk_snapshots:    disk
-		disk_count:        1
-		disk_bytes:        443
-		disk_budget_bytes: 2048
-		disk_dir:          '/tmp/qwen4-kv'
+		disk_count:          1
+		disk_bytes:          443
+		disk_budget_bytes:   2048
+		disk_ttl_secs:       86400
+		disk_high_water_pct: 90
+		disk_low_water_pct:  80
+		disk_dir:            '/tmp/qwen4-kv'
 	})
 	line := read_line(mut c)
 	assert line.contains('"op":"cache_state"')
@@ -176,6 +187,9 @@ fn test_cache_command_roundtrip() ! {
 	assert line.contains('"disk_count":1')
 	assert line.contains('"disk_bytes":443')
 	assert line.contains('"disk_budget_bytes":2048')
+	assert line.contains('"disk_ttl_secs":86400')
+	assert line.contains('"disk_high_water_pct":90')
+	assert line.contains('"disk_low_water_pct":80')
 	assert line.contains('"disk_dir":"/tmp/qwen4-kv"')
 	assert line.contains('"id":"turn-64-1a2b3c4d"')
 	assert line.contains('"tokens":64')
