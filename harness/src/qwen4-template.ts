@@ -284,6 +284,36 @@ function escapeControlTokensIn(text: string): string {
   return out;
 }
 
+interface ControlTokenPolicy {
+  allowControlTokens: boolean;
+  escapeControlTokens: boolean;
+  warn: (message: string) => void;
+}
+
+/**
+ * Neutralizes reserved structural strings in free-form text. Escaping is the
+ * default because file contents, tool output, and replayed assistant turns may
+ * legitimately contain them; rejecting would make the conversation permanently
+ * unusable (the offending text is already in the history). `escapeControlTokens:
+ * false` restores the strict 400 for callers that want to audit prompt text.
+ */
+function sanitizeControlTokens(text: string, where: string, opts: ControlTokenPolicy): string {
+  if (opts.allowControlTokens) return text;
+  const hit = CONTROL_TOKENS.find((token) => text.includes(token));
+  if (hit === undefined) return text;
+  if (!opts.escapeControlTokens) {
+    throw new HttpError(
+      400,
+      "control_token_injection",
+      `${where} contains the reserved control token ${JSON.stringify(hit)}; ` +
+        "escaping is disabled (QWEN4_ESCAPE_CONTROL_TOKENS=0). Remove it, or set " +
+        "QWEN4_ALLOW_CONTROL_TOKENS=1 only for trusted debugging",
+    );
+  }
+  opts.warn(`${where}: escaped reserved control token(s) in free-form text`);
+  return escapeControlTokensIn(text);
+}
+
 function normalizeMessages(
   value: unknown,
   opts: {
@@ -304,30 +334,18 @@ function normalizeMessages(
     const where = `messages[${i}]`;
     let content = contentToText(m["content"], `messages[${i}]`);
 
-    if (
-      !opts.allowControlTokens &&
-      (role === "user" || role === "system" || role === "developer" || (opts.guardToolResults && role === "tool"))
-    ) {
-      const hit = CONTROL_TOKENS.find((token) => content.includes(token));
-      if (hit !== undefined) {
-        if (!opts.escapeControlTokens) {
-          throw new HttpError(
-            400,
-            "control_token_injection",
-            `${where} contains the reserved control token ${JSON.stringify(hit)}; ` +
-              "escape or remove it, or set QWEN4_ESCAPE_CONTROL_TOKENS=1 to neutralize it " +
-              "(QWEN4_ALLOW_CONTROL_TOKENS=1 is only for trusted debugging and lets it become a real token)",
-          );
-        }
-        content = escapeControlTokensIn(content);
-        opts.warn(`${where}: escaped reserved control token(s) in free-form text`);
-      }
+    // Tool results are data, not structure. Assistant text is included too:
+    // replayed generated tokens must not be able to forge a turn boundary.
+    if (role !== "tool" || opts.guardToolResults) {
+      content = sanitizeControlTokens(content, where, opts);
     }
 
     const msg: NormalizedMessage = { role, content };
     if (role === "assistant") {
       const reasoning = m["reasoning_content"] ?? m["reasoning"];
-      if (typeof reasoning === "string" && reasoning !== "") msg.reasoning = reasoning;
+      if (typeof reasoning === "string" && reasoning !== "") {
+        msg.reasoning = sanitizeControlTokens(reasoning, `${where}.reasoning_content`, opts);
+      }
     }
     if (typeof m["name"] === "string" && m["name"] !== "") msg.name = m["name"];
     if (role === "tool") {
@@ -340,6 +358,19 @@ function normalizeMessages(
     }
     if (role === "assistant") {
       const calls = normalizeToolCalls(m["tool_calls"], where);
+      for (const call of calls) {
+        for (const [key, value] of Object.entries(call.arguments)) {
+          // String arguments are rendered verbatim inside `<parameter>`, so
+          // they are another echo channel for generated control tokens.
+          if (typeof value === "string") {
+            call.arguments[key] = sanitizeControlTokens(
+              value,
+              `${where}.tool_calls[${call.id}].function.arguments.${key}`,
+              opts,
+            );
+          }
+        }
+      }
       if (calls.length > 0) msg.tool_calls = calls;
     }
     out.push(msg);
@@ -751,8 +782,11 @@ export function prepareChatRequest(
 
   const allowControlTokens =
     options.allowControlTokens ?? process.env["QWEN4_ALLOW_CONTROL_TOKENS"] === "1";
+  // Escaping is the default: file/tool content and replayed assistant turns may
+  // contain reserved strings without bricking the conversation. Set
+  // QWEN4_ESCAPE_CONTROL_TOKENS=0 to restore the strict 400.
   const escapeControlTokens =
-    options.escapeControlTokens ?? process.env["QWEN4_ESCAPE_CONTROL_TOKENS"] === "1";
+    options.escapeControlTokens ?? process.env["QWEN4_ESCAPE_CONTROL_TOKENS"] !== "0";
   const guardToolResults = options.guardToolResults ?? true;
 
   const messages = normalizeMessages(req["messages"], {

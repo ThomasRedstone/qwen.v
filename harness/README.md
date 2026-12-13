@@ -102,7 +102,7 @@ Point an OpenAI-compatible agent at `http://127.0.0.1:8000/v1` with model id
 | `QWEN4_THINK_OPEN` | `<think>` | Pipe-separated open markers to strip |
 | `QWEN4_THINK_CLOSE` | `</think>` | Reasoning close marker |
 | `QWEN4_ALLOW_CONTROL_TOKENS` | unset | `1` disables the injection guard entirely (the tokenizer then emits real control ids; trusted debugging only) |
-| `QWEN4_ESCAPE_CONTROL_TOKENS` | unset | `1` neutralizes reserved tokens in user/system/tool text with a zero-width non-joiner instead of rejecting the request |
+| `QWEN4_ESCAPE_CONTROL_TOKENS` | `1` | `0` restores hard rejection (400) of reserved tokens; the default neutralizes them in free-form text with a zero-width non-joiner |
 | `QWEN4_ENFORCE_MODEL` | `0` | `1` rejects a `model` id that does not match `meta.model_id` (404); `0` accepts any id (single-model local servers, e.g. Zed's display name) |
 | `QWEN4_DEBUG` | unset | `1` captures raw HTTP exchanges for the HUD request log |
 | `QWEN4_DEBUG_MAX_BYTES` | `131072` | Per-body cap for the debug log (raise for long agent prompts) |
@@ -191,9 +191,12 @@ frame followed by `[DONE]`, because the status line is already committed.
   This is required for KV prefix reuse: a generated reply must be an exact
   prefix of the next request's prompt. `tests/spec.test.ts` asserts that
   `turn1 + reply` is a prefix of `turn2`.
-  `<|im_end|>`, `<tool_call>`, `<tool_response>` or think markers is rejected
-  with `400 control_token_injection`. Set `QWEN4_ALLOW_CONTROL_TOKENS=1` when
-  developing the harness itself and pasting its source into a prompt.
+  Any free-form text containing `<|im_start|>`, `<|im_end|>`, `<tool_call>`,
+  `<tool_response>`, or think markers is neutralized with a zero-width
+  non-joiner by default (user, system, tool, assistant, reasoning, and replayed
+  string tool arguments). Set `QWEN4_ESCAPE_CONTROL_TOKENS=0` to reject with
+  `400 control_token_injection` instead, or `QWEN4_ALLOW_CONTROL_TOKENS=1` to
+  pass the raw tokens through (trusted debugging only).
 
 ## Tests (T1–T12)
 
