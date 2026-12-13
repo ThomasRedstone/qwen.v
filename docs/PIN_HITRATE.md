@@ -134,11 +134,49 @@ Note: `make determinism` now defaults to the canonical
 `$(HOME)/qwen4/qwen4_core.q4e` (it checks bit-identity only; override with
 `CORE_BIN=...` for synthetic/checkpoint workflows).
 
-## Known pitfall: do not regenerate `route_cal.json` from prefill `ROUTE_DUMP`
+## Router telemetry is decode-only (by design)
 
-`.q4e` **batched prefill** records a single router packet per layer for the whole
-prompt (`src/model.v` prefill `route_record` loop), so a `--serve ROUTE_DUMP` over a
-long prompt writes one packet repeated for every token. Any histogram built from it
-shows only ~8 experts/layer and pins to near-100% self-coverage. Use the committed
-`build/route_cal.json` (a real 1835-token calibration); token-by-token decode traces
-are the only valid source for a new calibration.
+`.q4e` records the router histogram only for `B=1` decode steps
+(`forward_token` → `route_record`). **Batched prefill does not record**: the
+per-token loop that used to live in `pf_moe` was removed, so a `ROUTE_DUMP` taken
+after a prompt contains exactly the generated tokens — a decode trace by
+construction. (`pf_moe` did iterate the per-token packets, so the older note here
+claiming it wrote "one packet repeated for every token" was inaccurate — but the
+loop is gone anyway, so prompt tokens cannot enter a calibration.)
+
+One sharp edge: `GEN` sends prompts shorter than 32 ids through the per-token
+decode path, which *is* recorded. Calibration prompts must be **≥ 32 ids** (all
+three seeds below are 43–56).
+
+### Balanced decode-only `route_cal` A/B (2026-12) — no gain, keep the shipped table
+
+Built `build/eval/route_cal_balanced.json` from three greedy 500-token
+continuations (fresh prose/code/math seeds, zero overlap with the held-out
+eval prompts), decode-only tracing, 1,500 tokens total, **8,957 nonzero**
+`(layer, expert)` entries vs the shipped 9,561 — schema-identical.
+
+Held-out decode hit % (16 decode tokens, `--profile-stages`, engine
+`QWEN4_PIN_FILE`), `cpu_moe` = mean of the three prompts:
+
+| ctx | cal | prose | code | math | mean | cpu_moe ms/tok |
+|---|---|---|---|---|---|---|
+| 4096 | shipped | 38.9 | 22.1 | 31.3 | **30.8** | 17.08 |
+| 4096 | balanced | 21.5 | 16.7 | 34.5 | 24.2 | 19.13 |
+| 32768 | shipped | 38.1 | 21.9 | 31.5 | **30.5** | 21.19 |
+| 32768 | balanced | 24.2 | 16.8 | 32.3 | 24.4 | 21.45 |
+
+**Verdict: no speedup — the shipped `build/route_cal.json` stays.** The balanced
+pin set shares only **37.5 %** (540/1440) of the shipped experts and is *more*
+concentrated on its own trace (self-coverage 52.9 % vs 44.1 %), because 500 greedy
+tokens from a single seed are self-similar (the math continuation had 128 unique
+tokens in 500, max single-token repeat 48). Cross-coverage is ~27–29 % both ways.
+Three seeds are too few to cover held-out routing; the negative result is about
+the corpus, not the decode-only method.
+
+Notes: shipped hit % reproduces the committed baseline exactly (38.9/22.1/31.3 at
+4k), which validates the harness. Runs started from `loadavg 0.90` / 22.5 GiB but
+the engine's own 6 threads pushed 1m to 2.2–4.3 during the matrix, so `cpu_moe` is
+noisier than the hit rates (routing is deterministic; hit % is exact). Greedy
+token streams diverge between the two pin sets at token 7/64 — the pinned experts
+run on the GPU Q3_K path instead of CPU AVX2, so the arithmetic path (not the
+routing) differs.

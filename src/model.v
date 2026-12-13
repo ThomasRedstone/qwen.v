@@ -1741,23 +1741,17 @@ fn (mut m Model) pf_moe(l int, n int) ! {
 	m.kt.qwen4_shared_expert_gate_batch(m.drv, u32(n), 1, 1, 256, 1, 1, 0, m.compute,
 		shared + u64(shared_gate_scale_off), pv.moe_q8, pv.moe_d8, pv.shared_out, n, d_model)!
 
-	// routed experts
+	// Routed experts
 	layer_stride := i64(n_experts) * i64(a.expert_stride)
 	layer_exp := u64(a.h_experts) + u64(i64(l) * layer_stride)
 	packets_host := a.h_prefill_stg
 	m.drv.memcpy_dtoh_async(packets_host, pv.moe_pkt_dev, u64(n) * 2624, m.compute)!
 	m.drv.stream_sync(m.compute)!
-	if m.route_enabled {
-		// Prompt tokens route through the same telemetry (packets are on the
-		// host already, before the staging loop overwrites this buffer).
-		mut rids := [top_k]i32{}
-		mut rws := [top_k]f32{}
-		for t in 0 .. n {
-			C.qw4_packet_experts(unsafe { voidptr(u64(packets_host) + u64(t) * 2624) },
-				unsafe { &rids[0] }, unsafe { &rws[0] })
-			m.route_record(l, unsafe { &rids[0] })
-		}
-	}
+	// Router telemetry is decode-only on purpose: `route_cal.json` calibrates the
+	// pin set for generated tokens, so prompt tokens are deliberately excluded
+	// here (they are recorded by `forward_token` when a caller decodes them
+	// one by one). This also makes a `ROUTE_DUMP` taken after a batched prefill
+	// impossible to mistake for a decode trace.
 	exp_stride := u64(a.expert_stride)
 	// GPU gemm_q3k streaming (Q3_K only); CPU chunk is the bit-exact fallback.
 	// Small buckets (< 32 tokens) go through the CPU chunk: the per-expert PCIe
