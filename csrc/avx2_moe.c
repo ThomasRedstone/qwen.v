@@ -778,8 +778,10 @@ static void run_slice_iq(avx2_moe_pool_t *p, int tid, uint64_t gen) {
         const uint8_t *ub = (const uint8_t *)job->iq_up + (size_t)job->pkt->expert_id[e] * ustride;
         float *dst = &p->mid[e][r];
         for (int j = 0; j < 4; j++) {
-            const float g = avx2_moe_dot_iq(job->iq_gt, gb + (size_t)(r + j) * nbi * bbg, p->xk, nbi);
-            const float u = avx2_moe_dot_iq(job->iq_ut, ub + (size_t)(r + j) * nbi * bbu, p->xk, nbi);
+            float g, u;
+            avx2_moe_dot_iq2(job->iq_gt, job->iq_ut,
+                             gb + (size_t)(r + j) * nbi * bbg,
+                             ub + (size_t)(r + j) * nbi * bbu, p->xk, nbi, &g, &u);
             dst[j] = silu_f32(g) * u;
         }
     }

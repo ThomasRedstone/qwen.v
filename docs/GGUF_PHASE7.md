@@ -351,3 +351,79 @@ rather than by omission.
 Throwaway harness (gitignored): `build/eval/bench_run.py`, `build/eval/bench_final.py`,
 `build/eval/uds_bench.py`, raw data in `build/eval/final_rounds.json`,
 `build/eval/uds_{gguf,q4e}.json`.
+
+## 9. Phase 7c result — gather latency hiding in the IQ dots
+
+### What changed (`csrc/avx2_iq.h`, `csrc/avx2_moe.c`)
+
+- **Step 1 — 2× `c`-loop unroll** in `dot1_iq3_s`, `dot1_iq2_s`, `dot1_iq3_xxs`,
+  `dot1_iq2_xxs`, `dot1_iq2_xs`: both `vpgatherdd` issued before either is
+  consumed. Per-block `acc +=` stays in `k` order; integer accumulation is
+  associative, so results are **bit-identical**.
+  `#pragma GCC unroll 1` on `dot1_iq3_s` is required: without it GCC fully
+  unrolled the loop (8 gathers) and spilled two YMM accumulators (7 stack moves).
+- **Step 2 — fused `gate+up`** (`dot2_iq3_s/iq2_s/iq3_xxs/iq2_xxs/iq2_xs`,
+  `avx2_moe_dot_iq2()`): one `x.qs` load per super-block, gate and up gathers
+  back-to-back, two integer accumulators. Kept at **1× `c`** (it already has two
+  gathers in flight; 2× `c` on top would exceed 16 YMM). Dispatched from
+  `run_slice_iq` Phase 1 when `gate_t == up_t` (true for all 40 layers); IQ1_M
+  (2 tensors, ~1 % of routed bytes) and mixed pairs fall back to two `dot1` calls.
+  `down` (36 % of routed bytes) uses the Step 1 dots.
+
+### `objdump -d` spill gate (0 added stack moves)
+
+| kernel | insns | gathers | stack `vmov` |
+|---|---|---|---|
+| `dot1_iq3_s` | 109 | 2 | **0** |
+| `dot1_iq2_s` | 164 | 2 | **0** |
+| `dot1_iq3_xxs` | 170 | 2 | **0** |
+| `dot1_iq2_xxs` | 184 | 2 | **0** |
+| `dot1_iq2_xs` | 174 | 2 | **0** |
+| `run_slice_iq` (fused `dot2_*` inlined) | 3,478 | 31 | **0** |
+
+(Pre-7c: `run_slice` 4,208 insns / 47 gathers / 1 stack move. 4× unroll was not
+attempted — 2× already meets the gather-overlap goal and 4× is the configuration
+that spilled in the first attempt.)
+
+### A/B — `--bench-iq` 6T, interleaved, median of 3 (loadavg 1m 0.49)
+
+| | old (`735565d`) | 7c | Δ |
+|---|---|---|---|
+| 120-tensor mix | **36.2 ms** / 10.47 GB/s | **34.6 ms** / 10.95 GB/s | **−4.4 %** |
+| mix (best run) | 36.0 / 10.50 | 34.3 / 11.04 | −4.7 % |
+
+Per-type median GB/s:
+
+| type | old | 7c | Δ |
+|---|---|---|---|
+| IQ3_S | 13.47 | 14.46 | +7.4 % |
+| IQ2_S | 8.35 | 8.64 | +3.5 % |
+| IQ3_XXS | 9.76 | 10.43 | +6.9 % |
+| IQ2_XXS | 6.37 | 6.60 | +3.6 % |
+| IQ2_XS | 7.10 | 7.42 | +4.5 % |
+| IQ1_M | 2.81 | 2.81 | 0 (control — not fused) |
+
+### A/B — real `IQ3_XXS` (512-token held-out prompt, ctx 4096, balanced pin table)
+
+| | old | 7c |
+|---|---|---|
+| `moe_cpu` ms/tok (`--gguf-profile`, 2 interleaved rounds) | 38.48 / 40.07 | 38.68 / 40.34 |
+| other stages | hc 7.42–7.43, gdn 14.72–14.73, qsa 4.57–4.58, head 7.33 | identical (hc 7.43–7.46, gdn 14.72–14.74, qsa 4.58–4.59, head 7.33) |
+| greedy tokens, 64 tok | `2539373480582268146` | **identical** |
+
+⇒ The fusion wins ~4.4 % where the working set fits in cache (the microbenchmark
+uses 8 experts ≈ 11 MB) and is **neutral on real decode**, which streams the full
+~12 GB routed set: there the limit is DRAM latency/bandwidth, not instruction or
+gather-port throughput. This is the same split predicted in §7.2.
+
+### Step 3 — `_mm_prefetch` probe: **dropped**
+
+1–2 super-blocks ahead on both rows of the fused dots, built out-of-tree
+(`build/pf/`): min 82.6 ms vs 82.3 ms for 7c alone (load 3.7, 3 interleaved rounds)
+— neutral within noise, and cache-resident `--bench-iq` cannot show prefetch value
+anyway. Not committed.
+
+### Gates (all green)
+
+`test_gguf.py` 22/22 · `make gate0` **170 passed** · `make driver` G1.1 clean ·
+`gpu_parity all` PASS · `make determinism` bit-identical.
