@@ -57,6 +57,22 @@ QW4_KERNEL void qwen4_hc_up(const uint8_t *w, const int8_t *q8,
 QW4_KERNEL void qwen4_hc_reduce(const float *u, const float *xn,
                                 float *mixed, int d, int streams);
 
+// B1: fused decode-path HC glue. Same arithmetic and fp32 order as the kernels
+// they replace, so logits are unchanged.
+//
+// qwen4_hc_down_inj: qwen4_hc_down + qwen4_hc_inject in one launch (they share
+// the Q8_1 activations); grid = ceil(n_out/32) + streams blocks.
+QW4_KERNEL void qwen4_hc_down_inj(const uint8_t *w_down, const uint8_t *w_inj,
+                                  const int8_t *q8, const float *d8,
+                                  int n_in, int n_out, float *bn, float *inj,
+                                  int streams);
+
+// qwen4_hc_reduce_quant: mixed = mean_s u[s]*xn[s] plus Q8_1 of mixed, so the
+// consumer (GDN/QSA/LM-head GEMV) can skip its own quantise kernel.
+QW4_KERNEL void qwen4_hc_reduce_quant(const float *u, const float *xn,
+                                      float *mixed, int8_t *q, float *dq,
+                                      float *sq, int n, int streams);
+
 QW4_KERNEL void qwen4_hc_inject(const uint8_t *w, const int8_t *q8,
                                 const float *d8, float *inj, int n,
                                 int streams);
@@ -279,6 +295,17 @@ QW4_KERNEL void qwen4_axpy_f32(float *y, const float *x, float w, int n);
 
 QW4_KERNEL void qwen4_swiglu_f32(const float *g, const float *u, float *y,
                                  int n);
+
+// B1: silu(g)*u plus Q8_1 of the result (was qwen4_swiglu_f32 +
+// qwen4_quant_q8_1). One CTA handles the whole d_ff row through shared memory.
+QW4_KERNEL void qwen4_swiglu_quant_q8_1(const float *g, const float *u,
+                                        float *y, int8_t *q, float *dq,
+                                        float *sq, int n);
+
+// B1: out = a + (b + c) in one launch (was add_residual twice; the fp32 order
+// is (b + c) then + a, identical to the two-call chain).
+QW4_KERNEL void qwen4_moe_add3(const float *a, const float *b, const float *c,
+                               float *y, int n);
 
 // y = silu(x * scale); y = out_scale * sigmoid(x * in_scale). GGUF HC post-ops.
 QW4_KERNEL void qwen4_silu_scale(const float *x, float *y, int n, float scale);

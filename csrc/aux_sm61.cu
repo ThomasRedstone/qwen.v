@@ -253,3 +253,57 @@ qwen4_argmax_f32(const float *__restrict__ x, int *__restrict__ out, int n) {
         *out = bidx;
     }
 }
+
+// ------------------------------------------------------------- B1 fusions
+
+// y = silu(g) * u, and Q8_1 of y, in one launch. d_ff is 512, so the CTA keeps
+// the whole row in shared memory and threads 0..15 quantise their 32-element
+// block with the exact qwen4_quant_q8_1 recipe.
+extern "C" __global__ void __launch_bounds__(256, 4)
+qwen4_swiglu_quant_q8_1(const float *__restrict__ g, const float *__restrict__ u,
+                        float *__restrict__ y, int8_t *__restrict__ q,
+                        float *__restrict__ dq, float *__restrict__ sq, int n) {
+    static_assert(QWEN4_D_FF == 512, "swiglu_quant assumes one CTA per d_ff row");
+    __shared__ float sh[QWEN4_D_FF];
+    const int t = threadIdx.x;
+    for (int i = t; i < n; i += blockDim.x) {
+        const float v = silu(g[i]) * u[i];
+        y[i] = v;
+        sh[i] = v;
+    }
+    __syncthreads();
+
+    const int nb = n >> 5;
+    if (t >= nb) return;
+    const float *xb = &sh[t * 32];
+    float amax = 0.0f;
+    for (int j = 0; j < 32; ++j) {
+        const float a = fabsf(xb[j]);
+        if (a > amax) amax = a;
+    }
+    if (amax == 0.0f) {
+        dq[t] = 0.0f;
+        sq[t] = 0.0f;
+        for (int j = 0; j < 32; ++j) q[(size_t)t * 32 + j] = 0;
+        return;
+    }
+    const float db = amax / 127.0f;
+    const float id = 127.0f / amax;
+    int isum = 0;
+    for (int j = 0; j < 32; ++j) {
+        int v = __float2int_rn(xb[j] * id);
+        v = v > 127 ? 127 : (v < -128 ? -128 : v);
+        q[(size_t)t * 32 + j] = (int8_t)v;
+        isum += v;
+    }
+    dq[t] = db;
+    sq[t] = db * (float)isum;
+}
+
+// y[i] = a[i] + (b[i] + c[i]). Same fp32 add order as add_residual(b,c)+add(a).
+extern "C" __global__ void __launch_bounds__(256, 4)
+qwen4_moe_add3(const float *__restrict__ a, const float *__restrict__ b,
+               const float *__restrict__ c, float *__restrict__ y, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = a[i] + (b[i] + c[i]);
+}

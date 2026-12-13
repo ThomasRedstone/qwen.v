@@ -1240,19 +1240,22 @@ fn quant_kv_q4(src &f32, n int, dst &u8) {
 // ------------------------------------------------------------ HC blocks
 
 // Pre-block GatedResidual mix: xn -> 256 bottleneck -> mixed 2048, plus inj[4].
+// Five dependent launches (norm+quant, down+inject, quant, up, reduce+quant),
+// down from seven; the fp32 arithmetic is identical to the old chain.
 fn (mut m Model) hc_pre(norm_w u64, down_w u64, up_w u64, inj_w u64, x_dst u64) ! {
 	sc := m.arena.scratch
-	m.rmsnorm_g(sc.h_streams, norm_w, sc.hc_xn, hc_streams, d_model)!
-	m.quant(sc.hc_xn, hc_streams * d_model)!
-	m.kt.qwen4_hc_down(m.drv, u32(cdiv(hc_lowrank, 32)), 1, 1, 256, 1, 1, 0, m.compute,
-		down_w, sc.q8_buf, sc.d8_buf, hc_streams * d_model, hc_lowrank, sc.hc_mid)!
-	m.kt.qwen4_hc_inject(m.drv, u32(hc_streams), 1, 1, 256, 1, 1, 0, m.compute, inj_w,
-		sc.q8_buf, sc.d8_buf, sc.hc_inj, hc_streams * d_model, hc_streams)!
+	m.kt.qwen4_hc_norm_quant(m.drv, u32(hc_streams), 1, 1, 256, 1, 1, 0, m.compute,
+		sc.h_streams, norm_w, sc.hc_xn, sc.q8_buf, sc.d8_buf, sc.s8_buf, hc_streams, d_model,
+		m.eps)!
+	m.kt.qwen4_hc_down_inj(m.drv, u32(cdiv(hc_lowrank, 32) + hc_streams), 1, 1, 256, 1, 1, 0,
+		m.compute, down_w, inj_w, sc.q8_buf, sc.d8_buf, hc_streams * d_model, hc_lowrank,
+		sc.hc_mid, sc.hc_inj, hc_streams)!
 	m.quant(sc.hc_mid, hc_lowrank)!
 	m.kt.qwen4_hc_up(m.drv, u32(cdiv(hc_streams * d_model, 32)), 1, 1, 256, 1, 1, 0,
 		m.compute, up_w, sc.q8_buf, sc.d8_buf, hc_lowrank, hc_streams * d_model, sc.hc_u)!
-	m.kt.qwen4_hc_reduce(m.drv, u32(cdiv(d_model, 256)), 1, 1, 256, 1, 1, 0, m.compute,
-		sc.hc_u, sc.hc_xn, x_dst, d_model, hc_streams)!
+	// Also quantises the block input, so GDN/QSA skip their own quant kernel.
+	m.kt.qwen4_hc_reduce_quant(m.drv, u32(cdiv(d_model, 256)), 1, 1, 256, 1, 1, 0, m.compute,
+		sc.hc_u, sc.hc_xn, x_dst, sc.q8_buf, sc.d8_buf, sc.s8_buf, d_model, hc_streams)!
 }
 
 fn (mut m Model) hc_post(y_src u64) ! {
@@ -1276,7 +1279,7 @@ fn (mut m Model) run_gdn(l int, x_in u64) ! {
 	qkv_dim := 2 * key_dim + value_dim
 
 	t_qkvz := C.qw4_now_us()
-	m.quant(x_in, d_model)!
+	// x_in is already Q8_1 (fused into hc_reduce_quant), so no quant here.
 	m.gemv(soff(layer, dense_gdn_qkv[l]), sc.q8_buf, sc.d8_buf, d_model, qkv_dim, sc.gdn_qkv)!
 	m.gemv(soff(layer, dense_gdn_z[l]), sc.q8_buf, sc.d8_buf, d_model, value_dim, sc.gdn_z)!
 	m.prof_gdn_qkvz_us += m.mark(t_qkvz)!
@@ -1355,7 +1358,7 @@ fn (mut m Model) run_qsa(l int, x_in u64) ! {
 	idx_layer := a.d_qsa_idx_k + u64(qsa_idx) * m.idx_layer_stride
 	roll_sum := sc.idx_roll_sum + u64(qsa_idx) * u64(indexer_head_dim) * 4
 
-	m.quant(x_in, d_model)!
+	// x_in is already Q8_1 (fused into hc_reduce_quant).
 	m.gemv(soff(layer, dense_qsa_q[l]), sc.q8_buf, sc.d8_buf, d_model, qsa_hq * qsa_head_dim * 2,
 		sc.q_gate)!
 	m.gemv(soff(layer, dense_qsa_k[l]), sc.q8_buf, sc.d8_buf, d_model, qsa_hkv * qsa_head_dim,
@@ -1624,9 +1627,9 @@ fn (mut m Model) run_moe(l int, x_in u64) ! {
 	pkt_d8 := sc.moe_pkt + u64(d_model)
 	m.gemv(shared + u64(shared_gate_off), pkt_q8, pkt_d8, d_model, d_ff, sc.ffn_gate)!
 	m.gemv(shared + u64(shared_up_off), pkt_q8, pkt_d8, d_model, d_ff, sc.ffn_up)!
-	m.kt.qwen4_swiglu_f32(m.drv, u32(cdiv(d_ff, 256)), 1, 1, 256, 1, 1, 0, m.compute,
-		sc.ffn_gate, sc.ffn_up, sc.ffn_gate, d_ff)!
-	m.quant(sc.ffn_gate, d_ff)!
+	// silu*up + its Q8_1 in one launch (the down GEMV consumes q8/d8 directly).
+	m.kt.qwen4_swiglu_quant_q8_1(m.drv, 1, 1, 1, 256, 1, 1, 0, m.compute, sc.ffn_gate,
+		sc.ffn_up, sc.ffn_gate, sc.q8_buf, sc.d8_buf, sc.s8_buf, d_ff)!
 	m.gemv(shared + u64(shared_down_off), sc.q8_buf, sc.d8_buf, d_ff, d_model, sc.y_shared)!
 	m.kt.qwen4_shared_expert_gate(m.drv, 1, 1, 1, 256, 1, 1, 0, m.compute,
 		shared + u64(shared_gate_scale_off), pkt_q8, pkt_d8, sc.y_shared, d_model)!
@@ -1773,9 +1776,10 @@ fn (mut m Model) run_moe(l int, x_in u64) ! {
 		m.drv.memcpy_htod_async(sc.y_delta, a.h_y_delta, u64(d_model) * 4, m.dma)!
 		m.drv.event_record(m.ev_delta, m.dma)!
 		m.drv.stream_wait_event(m.compute, m.ev_delta)!
-		// y_delta (CPU misses) += y_gpu, then x_out = y_shared + y_delta.
-		m.add_res(sc.y_delta, m.d_dec_y_gpu, sc.y_delta, d_model)!
-		m.add_res(sc.y_shared, sc.y_delta, sc.x_out, d_model)!
+		// x_out = y_shared + (y_delta + y_gpu) in one launch; the fp32 add order
+		// matches the old add_residual(y_delta,y_gpu) + add_residual(y_shared,…).
+		m.kt.qwen4_moe_add3(m.drv, u32(cdiv(d_model, 256)), 1, 1, 256, 1, 1, 0, m.compute,
+			sc.y_shared, sc.y_delta, m.d_dec_y_gpu, sc.x_out, d_model)!
 	} else {
 		// All hits: no CPU call, no 8 KiB HtoD; x_out = y_shared + y_gpu.
 		m.add_res(sc.y_shared, m.d_dec_y_gpu, sc.x_out, d_model)!
@@ -1917,16 +1921,19 @@ fn (mut m Model) mark(t0 u64) !u64 {
 fn (mut m Model) hc_final() ! {
 	sc := m.arena.scratch
 	layer := m.arena.d_dense
-	m.rmsnorm_g(sc.h_streams, soff(layer, final_hc_norm), sc.hc_xn, hc_streams, d_model)!
-	m.quant(sc.hc_xn, hc_streams * d_model)!
+	m.kt.qwen4_hc_norm_quant(m.drv, u32(hc_streams), 1, 1, 256, 1, 1, 0, m.compute,
+		sc.h_streams, soff(layer, final_hc_norm), sc.hc_xn, sc.q8_buf, sc.d8_buf, sc.s8_buf,
+		hc_streams, d_model, m.eps)!
 	m.kt.qwen4_hc_down(m.drv, u32(cdiv(hc_lowrank, 32)), 1, 1, 256, 1, 1, 0, m.compute,
-		soff(layer, final_hc_down), sc.q8_buf, sc.d8_buf, hc_streams * d_model, hc_lowrank, sc.hc_mid)!
+		soff(layer, final_hc_down), sc.q8_buf, sc.d8_buf, hc_streams * d_model, hc_lowrank,
+		sc.hc_mid)!
 	m.quant(sc.hc_mid, hc_lowrank)!
 	m.kt.qwen4_hc_up(m.drv, u32(cdiv(hc_streams * d_model, 32)), 1, 1, 256, 1, 1, 0,
 		m.compute, soff(layer, final_hc_up), sc.q8_buf, sc.d8_buf, hc_lowrank, hc_streams * d_model,
 		sc.hc_u)!
-	m.kt.qwen4_hc_reduce(m.drv, u32(cdiv(d_model, 256)), 1, 1, 256, 1, 1, 0, m.compute,
-		sc.hc_u, sc.hc_xn, sc.x_out, d_model, hc_streams)!
+	// mixed + its Q8_1 (the LM head consumes q8/d8 directly).
+	m.kt.qwen4_hc_reduce_quant(m.drv, u32(cdiv(d_model, 256)), 1, 1, 256, 1, 1, 0, m.compute,
+		sc.hc_u, sc.hc_xn, sc.x_out, sc.q8_buf, sc.d8_buf, sc.s8_buf, d_model, hc_streams)!
 }
 
 // Single-token decode. ZERO heap allocations.
@@ -1993,11 +2000,11 @@ pub fn (mut m Model) forward_token(token_id u32, temperature f32) !u32 {
 		m.prof_hc_post_us += m.mark(t_post2)!
 	}
 
-	// final HC mixer collapse -> 2048 vector, then untied LM head
+	// final HC mixer collapse -> 2048 vector, then untied LM head (hc_final
+	// already publishes the Q8_1 of the collapsed vector).
 	m.dyn_select()!
 	t_head := C.qw4_now_us()
 	m.hc_final()!
-	m.quant(sc.x_out, d_model)!
 	m.gemv(a.d_lm_head, sc.q8_buf, sc.d8_buf, d_model, vocab, sc.logits)!
 	m.prof_head_us += m.mark(t_head)!
 	// Overlap the swap copies with the head: the GPU is busy with the 248k-row
@@ -2938,6 +2945,31 @@ fn bench_gemv_shape(drv &CudaDriver, kt &KernelTable, stream voidptr, w u64, q8 
 	return bytes * f64(iters) / (f64(t1 - t0) / 1e6) / 1e9
 }
 
+// Dedicated HC kernels (8 lanes/row) on their production shapes.
+fn bench_hc_shape(drv &CudaDriver, kt &KernelTable, stream voidptr, w u64, q8 u64, d8 u64, y u64, n_in int, n_out int, up bool, iters int) !f64 {
+	grid := u32(cdiv(n_out, 32))
+	for _ in 0 .. 3 {
+		if up {
+			kt.qwen4_hc_up(drv, grid, 1, 1, 256, 1, 1, 0, stream, w, q8, d8, n_in, n_out, y)!
+		} else {
+			kt.qwen4_hc_down(drv, grid, 1, 1, 256, 1, 1, 0, stream, w, q8, d8, n_in, n_out, y)!
+		}
+	}
+	drv.stream_sync(stream)!
+	t0 := C.qw4_now_us()
+	for _ in 0 .. iters {
+		if up {
+			kt.qwen4_hc_up(drv, grid, 1, 1, 256, 1, 1, 0, stream, w, q8, d8, n_in, n_out, y)!
+		} else {
+			kt.qwen4_hc_down(drv, grid, 1, 1, 256, 1, 1, 0, stream, w, q8, d8, n_in, n_out, y)!
+		}
+	}
+	drv.stream_sync(stream)!
+	t1 := C.qw4_now_us()
+	bytes := f64(u64(n_out) * u64(n_in / 32 * 18))
+	return bytes * f64(iters) / (f64(t1 - t0) / 1e6) / 1e9
+}
+
 // G1.2: measure the GDDR5 ceiling, then SoA Q4_0 GEMV bandwidth on three
 // production shapes, then verify Tier-A parity on a small matrix.
 pub fn cmd_bench_gemv(rest []string) {
@@ -2964,13 +2996,13 @@ pub fn cmd_bench_gemv(rest []string) {
 	C.qw4_memset0(host, wb)
 	drv.memcpy_htod(w, host, wb) or { println('HtoD w: ${err}'); exit(1) }
 	sink := drv.mem_alloc(256) or { println('alloc sink: ${err}'); exit(1) }
-	q8 := drv.mem_alloc(2048) or { println('alloc q8: ${err}'); exit(1) }
-	d8 := drv.mem_alloc(64 * 4) or { println('alloc d8: ${err}'); exit(1) }
+	q8 := drv.mem_alloc(8192) or { println('alloc q8: ${err}'); exit(1) }
+	d8 := drv.mem_alloc(256 * 4) or { println('alloc d8: ${err}'); exit(1) }
 	y := drv.mem_alloc(u64(n_out_big) * 4) or { println('alloc y: ${err}'); exit(1) }
-	mut hq := [2048]u8{}
-	mut hd := [64]f32{}
-	drv.memcpy_htod(q8, unsafe { voidptr(&hq[0]) }, 2048) or { println('q8: ${err}'); exit(1) }
-	drv.memcpy_htod(d8, unsafe { voidptr(&hd[0]) }, 256) or { println('d8: ${err}'); exit(1) }
+	mut hq := [8192]u8{}
+	mut hd := [256]f32{}
+	drv.memcpy_htod(q8, unsafe { voidptr(&hq[0]) }, 8192) or { println('q8: ${err}'); exit(1) }
+	drv.memcpy_htod(d8, unsafe { voidptr(&hd[0]) }, 1024) or { println('d8: ${err}'); exit(1) }
 
 	ceil := bench_stream(&drv, &kt, stream, w, wb, sink, iters) or {
 		println('stream: ${err}')
@@ -2978,7 +3010,7 @@ pub fn cmd_bench_gemv(rest []string) {
 	}
 	println('stream ceiling: ${ceil:.1f} GB/s on ${wb / 1048576} MiB (uint4, ${iters} iters)')
 
-	shapes := [[2048, 466033], [2048, 512], [512, 2048]]!
+	shapes := [[2048, 466033], [2048, 512], [512, 2048], [2048, 8], [8192, 256], [256, 8192]]!
 	for sh in shapes {
 		ni := sh[0]
 		no := sh[1]
@@ -2988,6 +3020,17 @@ pub fn cmd_bench_gemv(rest []string) {
 		}
 		per_ms := f64(u64(no) * u64(ni / 32 * 18)) / (gbs * 1e9) * 1e3
 		println('gemv SoA ${ni:5d} -> ${no:6d}: ${gbs:6.1f} GB/s  ${per_ms:6.3f} ms/launch')
+	}
+	for pair in [[256, 8192], [8192, 256]]! {
+		ni := pair[0]
+		no := pair[1]
+		up := ni == 256
+		gbs := bench_hc_shape(&drv, &kt, stream, w, q8, d8, y, ni, no, up, iters) or {
+			println('hc gemv: ${err}')
+			exit(1)
+		}
+		per_ms := f64(u64(no) * u64(ni / 32 * 18)) / (gbs * 1e9) * 1e3
+		println('hc ${if up { 'up  ' } else { 'down' }} ${ni:5d} -> ${no:6d}: ${gbs:6.1f} GB/s  ${per_ms:6.3f} ms/launch')
 	}
 
 	// Parity on a small matrix against a CPU reconstruction of the same bytes.

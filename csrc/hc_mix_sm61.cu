@@ -267,3 +267,110 @@ qwen4_hc_sig_reduce(const float *__restrict__ u, const float *__restrict__ xn,
     }
     mixed[j] = acc / (float)streams;
 }
+
+// ------------------------------------------------------------- B1 fusions
+//
+// The decode HC block is a chain of tiny dependent kernels: each hop costs a
+// full launch-to-completion latency (~6 us on the GP107) even though it moves
+// only a few KiB. These three kernels remove hops without changing a single
+// fp32 operation, so the results are bit-identical.
+
+// qwen4_hc_down + qwen4_hc_inject in one launch (both read the same Q8_1
+// activations). blockIdx < down_blocks runs the bottleneck rows; the next
+// `streams` blocks run the injection reduction exactly as qwen4_hc_inject.
+extern "C" __global__ void __launch_bounds__(256, 3)
+qwen4_hc_down_inj(const uint8_t *__restrict__ w_down,
+                  const uint8_t *__restrict__ w_inj,
+                  const int8_t *__restrict__ q8,
+                  const float *__restrict__ d8,
+                  int n_in, int n_out,
+                  float *__restrict__ bn,
+                  float *__restrict__ inj,
+                  int streams) {
+    const int nb = n_in >> 5;
+    const int down_blocks = (n_out + 31) >> 5;
+    const int t = threadIdx.x;
+
+    if (blockIdx.x >= (unsigned)down_blocks) {
+        __shared__ float red[32];
+        const int s = blockIdx.x - down_blocks;
+        const uint8_t *row = w_inj + (size_t)s * (size_t)nb * 16;
+        const uint16_t *rowd = reinterpret_cast<const uint16_t *>(
+                                   w_inj + (size_t)streams * (size_t)nb * 16) +
+                               (size_t)s * nb;
+        float acc = 0.0f;
+        for (int b = t; b < nb; b += blockDim.x) {
+            acc += (float)q4_dot32_soa(row + (size_t)b * 16, q8 + ((size_t)b << 5)) *
+                   q4_scale_soa(rowd + b) * d8[b];
+        }
+        acc = warp_sum(acc);
+        if ((t & 31) == 0) red[t >> 5] = acc;
+        __syncthreads();
+        if (t == 0) {
+            float sum = 0.0f;
+            for (int i = 0; i < (int)(blockDim.x >> 5); ++i) sum += red[i];
+            inj[s] = 2.0f / (1.0f + __expf(-sum / (float)streams));
+        }
+        return;
+    }
+
+    const int rl = (t & 31) & 7;
+    const int rw = (t & 31) >> 3;
+    const int row = blockIdx.x * 32 + (t >> 5) * 4 + rw;
+    const int r = row < n_out ? row : 0;
+    const uint8_t *rowqs = w_down + (size_t)r * (size_t)nb * 16;
+    const uint16_t *rowd = reinterpret_cast<const uint16_t *>(
+                               w_down + (size_t)n_out * (size_t)nb * 16) +
+                           (size_t)r * nb;
+    const float acc = row_reduce8(q4_soa_row_part(rowqs, rowd, q8, d8, nb, rl));
+    if (row < n_out && rl == 0) bn[row] = silu(acc / (float)QWEN4_HC_STREAMS);
+}
+
+// mixed[j] = mean_s u[s,j] * xn[s,j], then Q8_1 of `mixed`. One CTA covers 256
+// mixed elements = 8 quant blocks; the mixed values go through shared memory so
+// the quantiser sees exactly the fp32 values qwen4_quant_q8_1 would have read.
+extern "C" __global__ void __launch_bounds__(256, 4)
+qwen4_hc_reduce_quant(const float *__restrict__ u, const float *__restrict__ xn,
+                      float *__restrict__ mixed, int8_t *__restrict__ q,
+                      float *__restrict__ dq, float *__restrict__ sq,
+                      int n, int streams) {
+    __shared__ float sh[256];
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    float acc = 0.0f;
+    if (j < n) {
+        for (int s = 0; s < streams; ++s) acc += u[(size_t)s * n + j] * xn[(size_t)s * n + j];
+        acc = acc / (float)streams;
+        mixed[j] = acc;
+    }
+    sh[threadIdx.x] = acc;
+    __syncthreads();
+
+    const int nb_local = blockDim.x >> 5;
+    const int tq = threadIdx.x;
+    if (tq >= nb_local) return;
+    const int boff = blockIdx.x * nb_local + tq;
+    if (boff * 32 >= n) return;
+    const float *xb = &sh[tq * 32];
+    float amax = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+        const float a = fabsf(xb[i]);
+        if (a > amax) amax = a;
+    }
+    if (amax == 0.0f) {
+        dq[boff] = 0.0f;
+        sq[boff] = 0.0f;
+        for (int i = 0; i < 32; ++i) q[(size_t)boff * 32 + i] = 0;
+        return;
+    }
+    const float db = amax / 127.0f;
+    const float id = 127.0f / amax;
+    int isum = 0;
+    for (int i = 0; i < 32; ++i) {
+        int v = __float2int_rn(xb[i] * id);
+        v = v > 127 ? 127 : (v < -128 ? -128 : v);
+        q[(size_t)boff * 32 + i] = (int8_t)v;
+        isum += v;
+    }
+    dq[boff] = db;
+    sq[boff] = db * (float)isum;
+}

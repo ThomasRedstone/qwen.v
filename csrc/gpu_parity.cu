@@ -64,6 +64,26 @@ static void report(const char *name, const float *gpu, const double *ref, int n,
     if (!ok) g_fail = 1;
 }
 
+// Exact parity: the fused kernel must reproduce the unfused chain bit-for-bit.
+static void report_exact(const char *name, const float *gpu, const float *ref, int n) {
+    double mx = 0;
+    int bad = 0;
+    for (int i = 0; i < n; ++i) {
+        double d = fabs((double)gpu[i] - ref[i]);
+        if (d > mx) mx = d;
+        if (gpu[i] != ref[i]) ++bad;
+    }
+    printf("  %-34s max|d|=%.3e  mism=%d/%d  %s\n", name, mx, bad, n, bad ? "FAIL" : "OK");
+    if (bad) g_fail = 1;
+}
+
+static void report_exact_i8(const char *name, const int8_t *gpu, const int8_t *ref, int n) {
+    int bad = 0;
+    for (int i = 0; i < n; ++i) if (gpu[i] != ref[i]) ++bad;
+    printf("  %-34s mism=%d/%d  %s\n", name, bad, n, bad ? "FAIL" : "OK");
+    if (bad) g_fail = 1;
+}
+
 // ---- SoA Q4_0 helpers (must mirror repack.py's GPU layout) ----------------
 static std::vector<uint8_t> soa_weights(int n_out, int n_in) {
     int nb = n_in / 32;
@@ -222,6 +242,73 @@ static int hcple() {
         for (int i=0;i<HCN;++i){ int s=i/D; rp[i]=h[i]+inj[s]*yv[i-s*D]; }
         report("hc_post (h+=inj*y)", hh.data(), rp.data(), HCN, 0.9999);
         cudaFree(du);cudaFree(dxn);cudaFree(dout);cudaFree(dinj);cudaFree(dh);cudaFree(dyv);
+    }
+    // ---- B1 fused HC glue: exact parity vs the kernels they replace ------ //
+    {
+        // down + inject in one launch (identical inputs).
+        auto wd = soa_weights(LR, HCN);
+        auto wi = soa_weights(HC, HCN);
+        std::vector<int8_t> q8(HCN); std::vector<float> d8(HCN / 32);
+        for (int i = 0; i < HCN; ++i) q8[i] = (int8_t)((int)(rnd() % 255) - 127);
+        for (int b = 0; b < HCN / 32; ++b) d8[b] = 0.01f * (b % 5 + 1);
+        uint8_t *dwd, *dwi; int8_t *dq; float *dd, *dbn, *dinj;
+        CK(cudaMalloc(&dwd, wd.size())); CK(cudaMalloc(&dwi, wi.size()));
+        CK(cudaMalloc(&dq, HCN)); CK(cudaMalloc(&dd, (HCN / 32) * 4));
+        CK(cudaMalloc(&dbn, LR * 4)); CK(cudaMalloc(&dinj, HC * 4));
+        CK(cudaMemcpy(dwd, wd.data(), wd.size(), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dwi, wi.data(), wi.size(), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dq, q8.data(), HCN, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dd, d8.data(), (HCN / 32) * 4, cudaMemcpyHostToDevice));
+
+        qwen4_hc_down_inj<<<LR / 32 + HC, 256>>>(dwd, dwi, dq, dd, HCN, LR, dbn, dinj, HC);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> bn_f(LR), inj_f(HC);
+        CK(cudaMemcpy(bn_f.data(), dbn, LR * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(inj_f.data(), dinj, HC * 4, cudaMemcpyDeviceToHost));
+
+        qwen4_hc_down<<<LR / 32, 256>>>(dwd, dq, dd, HCN, LR, dbn);
+        qwen4_hc_inject<<<HC, 256>>>(dwi, dq, dd, dinj, HCN, HC);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> bn_s(LR), inj_s(HC);
+        CK(cudaMemcpy(bn_s.data(), dbn, LR * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(inj_s.data(), dinj, HC * 4, cudaMemcpyDeviceToHost));
+        report_exact("hc_down_inj bn (== down)", bn_f.data(), bn_s.data(), LR);
+        report_exact("hc_down_inj inj (== inject)", inj_f.data(), inj_s.data(), HC);
+        cudaFree(dwd); cudaFree(dwi); cudaFree(dq); cudaFree(dd); cudaFree(dbn); cudaFree(dinj);
+    }
+    {
+        // reduce+quant vs hc_reduce then quant_q8_1: mixed, q8, d and s exact.
+        std::vector<float> u(HCN), xn(HCN);
+        for (int i = 0; i < HCN; ++i) { u[i] = rf(); xn[i] = rf(); }
+        float *du, *dxn, *dm1, *dm2;
+        int8_t *dq1, *dq2; float *dd1, *ds1, *dd2, *ds2;
+        CK(cudaMalloc(&du, HCN * 4)); CK(cudaMalloc(&dxn, HCN * 4));
+        CK(cudaMalloc(&dm1, D * 4)); CK(cudaMalloc(&dm2, D * 4));
+        CK(cudaMalloc(&dq1, D)); CK(cudaMalloc(&dq2, D));
+        CK(cudaMalloc(&dd1, (D / 32) * 4)); CK(cudaMalloc(&ds1, (D / 32) * 4));
+        CK(cudaMalloc(&dd2, (D / 32) * 4)); CK(cudaMalloc(&ds2, (D / 32) * 4));
+        CK(cudaMemcpy(du, u.data(), HCN * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dxn, xn.data(), HCN * 4, cudaMemcpyHostToDevice));
+        qwen4_hc_reduce<<<(D + 255) / 256, 256>>>(du, dxn, dm1, D, HC);
+        qwen4_quant_q8_1<<<(D / 32 + 255) / 256, 256>>>(dm1, dq1, dd1, ds1, D);
+        qwen4_hc_reduce_quant<<<(D + 255) / 256, 256>>>(du, dxn, dm2, dq2, dd2, ds2, D, HC);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> m1(D), m2(D), e1(D / 32), e2(D / 32), g1(D / 32), g2(D / 32);
+        std::vector<int8_t> qq1(D), qq2(D);
+        CK(cudaMemcpy(m1.data(), dm1, D * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(m2.data(), dm2, D * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(qq1.data(), dq1, D, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(qq2.data(), dq2, D, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(e1.data(), dd1, (D / 32) * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(e2.data(), dd2, (D / 32) * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(g1.data(), ds1, (D / 32) * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(g2.data(), ds2, (D / 32) * 4, cudaMemcpyDeviceToHost));
+        report_exact("hc_reduce_quant mixed", m2.data(), m1.data(), D);
+        report_exact_i8("hc_reduce_quant q8", qq2.data(), qq1.data(), D);
+        report_exact("hc_reduce_quant d8", e2.data(), e1.data(), D / 32);
+        report_exact("hc_reduce_quant s8", g2.data(), g1.data(), D / 32);
+        cudaFree(du); cudaFree(dxn); cudaFree(dm1); cudaFree(dm2);
+        cudaFree(dq1); cudaFree(dq2); cudaFree(dd1); cudaFree(ds1); cudaFree(dd2); cudaFree(ds2);
     }
     // ple_gate: key/query [HCN], value [D]
     {
