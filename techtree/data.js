@@ -306,7 +306,7 @@
         "Stale docs: tasks.md now reflects the implemented Phase 1; docs/GGUF_PHASE7.md has the final scorecard (§8) and 7c result (§9).",
         "Cold prefill is measured only at 512 tokens (GGUF 12.3 t/s / 41.77 s; .q4e 37.1 t/s / 13.82 s). There is no 4K/8K/16K measurement (T0's 155 s @2k is a projection); the external 209 t/s @16K claim is unverified."
       ],
-      next: "A3 GPU dp4a GEMM; P5 partial-IQ3_S pinning; `.q4e` follow-up (sync 16–19 ms with C2). D1 endgame gated on BF16/imatrix."
+      next: "A7 prefill pf_b sweep (256/512/1024/2048 @ 2K/4K/8K/16K, also closes the cold-prefill gap); A3 GPU dp4a GEMM; P5 partial-IQ3_S pinning; `.q4e` follow-up (sync 16–19 ms with C2). D1 endgame gated on BF16/imatrix."
     },
 
     nodes: [
@@ -484,7 +484,7 @@
         effort: 5,
         rating: "Candidate (proj.)",
         verdict: "Candidate, not implemented: widen the .q4e prefill chunk from pf_b=256 to 1024/2048 by aliasing the C2 d_pin_pool as prefill scratch. decodeDelta 0; projected 4-6.5x cold prefill t/s at >=2K ctx. Needs the scratch carve moved off the 32 MiB slab plus a larger pinned host staging.",
-        mechanism: "At pf_b=256, 99.97% of all 256 experts fire every chunk, so ~54 MB/token of Q3_K expert blobs stream over PCIe with an M~8 GEMM tile. PrefillScratchViews is 25.8 MiB at pf_b=256 and scales ~82.8 KiB/token: 87.9 MiB at 1024 and 170.7 MiB at 2048. Attention is micro-chunked at pf_mc=64, so the fixed part stays 5.1 MiB (no pf_b x ctx materialization). The 2048-token scratch (170.7 MiB) fits a 1,856 MiB d_pin_pool (9.2%), so aliasing it only during prefill costs C2 decode zero permanent VRAM. pf_b=2048 cuts the 0%-pinned PCIe expert stream 8x (54.05 -> 6.76 MB/tok) and raises the expert GEMM tile M 8 -> 64. Blockers: the carve currently sits in the 32 MiB scratch slab (src/arena.v carve_prefill_scratch), and arena_pinned_prefill is 4 MiB while 2*expert_stride + pf_b*2624 needs 7.7 MiB at 2048, so pinned host staging must grow (~16 MiB). The external 209 t/s @16K is unverified; 4-6.5x is the defensible projection from this byte/tile math.",
+        mechanism: "At pf_b=256, 99.97% of all 256 experts fire every chunk, so ~54 MB/token of Q3_K expert blobs stream over PCIe with an M~8 GEMM tile. PrefillScratchViews is 25.8 MiB at pf_b=256 and scales ~82.8 KiB/token: 87.9 MiB at 1024 and 170.7 MiB at 2048. Attention is micro-chunked at pf_mc=64, so the fixed part stays 5.1 MiB (no pf_b x ctx materialization). The 2048-token scratch (170.7 MiB) fits a 1,856 MiB d_pin_pool (9.2%), so aliasing it only during prefill costs C2 decode zero permanent VRAM. pf_b=2048 cuts the 0%-pinned PCIe expert stream 8x (54.05 -> 6.76 MB/tok) and raises the expert GEMM tile M 8 -> 64. Blockers: the carve currently sits in the 32 MiB scratch slab (src/arena.v carve_prefill_scratch), and arena_pinned_prefill is 4 MiB while 2*expert_stride + pf_b*2624 needs 7.7 MiB at 2048, so pinned host staging must grow (~16 MiB). The external 209 t/s @16K is unverified; 4-6.5x is the defensible projection from this byte/tile math. Tail-aliasing: the 170.7 MiB scratch is 133 tail slots ([1307..1440) of the 1,440-slot, 1,856 MiB d_pin_pool), so aliasing only the tail preserves 1,307 slots (90.8%) of C2 hot experts across prefill -> decode with near-zero cold-start penalty. Gate: sweep pf_b in {256, 512, 1024, 2048} at 2K/4K/8K/16K context, which also closes the cold-prefill measurement gap.",
         source: "src/arena.v PrefillScratchViews / carve_prefill_scratch; src/model.v pf_moe_gpu_fill, :2346-2347"
       },
 
