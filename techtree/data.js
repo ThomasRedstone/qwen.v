@@ -481,11 +481,11 @@
         rssGiB: 0,
         pplDelta: 0,
         effort: 1.5,
-        rating: "A-Tier",
-        verdict: "Removes a ~1 MB logits DtoH copy and ~160 small launches per token.",
+        rating: "A-Tier (partial)",
+        verdict: "Greedy GPU argmax already ships in `.q4e` and GGUF; the open win is op fusion + GPU top-k (~160 launches), not a second argmax.",
         mechanism:
-          "GPU-side argmax/top-k plus fusion of the HyperConnection and GDN glue kernels. Mirrors the upstream #33707 / #33868 direction.",
-        source: "upstream #33707 / #33868 patterns"
+          "`src/model.v` already runs qwen4_argmax_f32 + a 4-byte D2H for temp=0, but temp>0 copies the 1 MB logits and samples on CPU; hc_pre/hc_post and gdn_l2norm/gates/step are still separate launches. This node covers the remaining op fusion + GPU top-k. The -2.2 ms is the unverified fusion projection.",
+        source: "src/model.v argmax path; upstream #33707 / #33868 patterns"
       },
       {
         id: "B2",
@@ -503,11 +503,11 @@
         rssGiB: 0,
         pplDelta: 0,
         effort: 3,
-        rating: "B-Tier",
-        verdict: "Cuts the remaining non-overlapped host launch latency.",
+        rating: "B-Tier (proj.)",
+        verdict: "No CUDA-graph code exists in src/ or csrc/; this is a projection for the `.q4e` ~280-launch decode loop.",
         mechanism:
-          "Replay static per-layer GPU segments instead of launching ~280 kernels per token. Only the non-overlapped portion remains after B1.",
-        source: "CUDA Graphs"
+          "Replay static per-layer GPU segments instead of launching ~280 kernels per token. Only the non-overlapped portion remains after B1. Not implemented in either engine.",
+        source: "CUDA Graphs (not implemented)"
       },
       {
         id: "B3",
@@ -727,21 +727,21 @@
       },
       {
         id: "quick",
-        engine: "gguf",
-        name: "Quick-Win Polish",
-        nodes: ["T0", "A1", "A2", "B5", "B1"],
-        expected: { ms: 70.15, tps: 14.26, days: 6.2 },
+        engine: "q4e",
+        name: "Quick-Win Polish (.q4e)",
+        nodes: ["T0", "A2", "C2", "B1"],
+        expected: { ms: 70.8, tps: 14.12, days: 7.0 },
         summary:
-          "Zero architectural risk. Cached multi-turn TTFT ~0.1 s; RSS and PPL essentially unchanged."
+          "C2 dynamic cache plus the projected B1 op-fusion/top-k work on .q4e. Cached multi-turn TTFT ~0.1 s; RSS and PPL essentially unchanged."
       },
       {
         id: "gguf",
         engine: "gguf",
         name: "Max Zero-Copy GGUF",
-        nodes: ["T0", "A1", "A2", "B5", "A3", "B1", "B2", "B3", "B4"],
-        expected: { ms: 59.85, tps: 16.71, days: 23.2 },
+        nodes: ["T0", "A1", "A2", "B5", "A3", "B3", "B4"],
+        expected: { ms: 63.85, tps: 15.66, days: 18.7 },
         summary:
-          "Decode path to 16.7 tok/s; keeps IQ3_XXS and ~3.0 GiB RSS. Includes the shipped 7a/7b GPU decode; C1/7c is retired as neutral. A4/A5 chunked prefill are withdrawn after the 6a NO-GO; A3 GPU dense batching remains pending, so uncached prefill is not claimed."
+          "Decode path to 15.7 tok/s; keeps IQ3_XXS and ~3.0 GiB RSS. Includes the shipped 7a/7b GPU decode; C1/7c is retired as neutral. B1/B2 are .q4e GPU-core items and are not in this GGUF path. A4/A5 chunked prefill are withdrawn after the 6a NO-GO; A3 GPU dense batching remains pending, so uncached prefill is not claimed."
       },
       {
         id: "q4e-baseline",
@@ -1063,8 +1063,8 @@
   // presets, traps, and HUD; shared nodes appear in both views.
   const ENGINE_OWNERS = {
     gguf: ["A1", "A3", "A4", "A5", "A6", "B3", "B4", "B5", "C1", "C3", "C4"],
-    q4e: ["C2", "D1", "D2"],
-    shared: ["T0", "A2", "B1", "B2"]
+    q4e: ["B1", "B2", "C2", "D1", "D2"],
+    shared: ["T0", "A2"]
   };
   for (const node of DATA.nodes) {
     const engines = [];

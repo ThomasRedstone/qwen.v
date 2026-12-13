@@ -70,8 +70,12 @@ chips, and inspector to one engine. Shared nodes appear in both.
 | engine | owned nodes | baseline preset | measured baseline |
 | --- | --- | --- | --- |
 | GGUF IQ3_XXS | A1, A3, A4, A5, A6, B3, B4, B5, C1, C3, C4 | GGUF Baseline | 85.2 ms / 11.73 tok/s · PPL 2.276 · 10.26 GB |
-| `.q4e` (Q3_K) | C2, D1, D2 | Current .q4e Baseline | 49.9 ms / 20.05 tok/s · PPL 2.519 · 13.94 GB |
-| shared | T0, A2, B1, B2 | — | — |
+| `.q4e` (Q3_K) | B1, B2, C2, D1, D2 | Current .q4e Baseline | 49.9 ms / 20.05 tok/s · PPL 2.519 · 13.94 GB |
+| shared | T0, A2 | — | — |
+
+`B1` is **partial**: greedy GPU argmax already ships in both engines; the node covers
+the remaining op fusion + GPU top-k. `B2` has **no CUDA-graph code** in `src/` or
+`csrc/`; it is a `.q4e` projection. Neither is in the current baseline.
 
 The HUD's **Decode Speed** is the additive model for the selected engine; the
 `measured …` badge under it is the real scorecard baseline. In the `.q4e` view the
@@ -98,8 +102,8 @@ Preset checks (validated by `validate.mjs`):
 | Path | Engine | Decode | Effort |
 | --- | --- | ---: | ---: |
 | GGUF Baseline | GGUF | 72.35 ms / 13.8 tok/s | 4.7 d |
-| Quick-Win Polish | GGUF | 70.15 ms / 14.3 tok/s | 6.2 d |
-| Max Zero-Copy GGUF | GGUF | 59.85 ms / 16.7 tok/s | 23.2 d |
+| Quick-Win Polish (.q4e) | `.q4e` | 70.8 ms / 14.1 tok/s | 7.0 d |
+| Max Zero-Copy GGUF | GGUF | 63.85 ms / 15.7 tok/s | 18.7 d |
 | Current .q4e Baseline | `.q4e` | 73.0 ms / 13.7 tok/s | 5.5 d |
 | Linear RCO Endgame | `.q4e` | 32.7 ms / 30.6 tok/s | 20.5 d |
 
