@@ -303,7 +303,8 @@
         "C2 fixed 4 correctness bugs (stale pin_slot on eviction, prefill FP order, restore/RESET pending swap, duplicate victim); =0 reproduces pre-C2, =1 is deterministic.",
         "Static calibration closed (9ade1bd): 27-seed mean 26.8 and blend 28.6 vs shipped 30.8; code hit 13.4/17.2 vs 22.1; shipped route_cal stays.",
         "Working tree: src/model.v flips C2 to default-on (QWEN4_PIN_DYNAMIC=0 opts out) and defaults K=2; uncommitted, not yet measured as default-on.",
-        "Stale docs: tasks.md now reflects the implemented Phase 1; docs/GGUF_PHASE7.md has the final scorecard (§8) and 7c result (§9)."
+        "Stale docs: tasks.md now reflects the implemented Phase 1; docs/GGUF_PHASE7.md has the final scorecard (§8) and 7c result (§9).",
+        "Cold prefill is measured only at 512 tokens (GGUF 12.3 t/s / 41.77 s; .q4e 37.1 t/s / 13.82 s). There is no 4K/8K/16K measurement (T0's 155 s @2k is a projection); the external 209 t/s @16K claim is unverified."
       ],
       next: "A3 GPU dp4a GEMM; P5 partial-IQ3_S pinning; `.q4e` follow-up (sync 16–19 ms with C2). D1 endgame gated on BF16/imatrix."
     },
@@ -415,7 +416,7 @@
         pplDelta: 0,
         effort: 4,
         rating: "NO-GO (measured)",
-        verdict: "Measured NO-GO at ad79bed: with pinning ON, chunking is reproducibly ~22% slower; with pinning OFF it is within noise. 6b is not greenlit.",
+        verdict: "Measured NO-GO at ad79bed: with pinning ON, chunking is reproducibly ~22% slower; with pinning OFF it is within noise. 6b is not greenlit. This NO-GO is the GGUF path only: the .q4e engine already ships a layer-major chunked prefill (csrc/prefill_sm61.cu, pf_b=256, CSR expert buckets, dp4a gemm_q3k).",
         mechanism:
           "avx2_moe_chunk_gguf buckets (token,rank) by expert and is bit-identical (27/27), and it is 5.4% faster in isolation at B=256. But the 6a driver loses: pin ON 10.09 / 8.00 / 7.91 tok/s at chunk 1 / 128 / 256; pin OFF flips sign (8.81 vs 7.94, 5.62 vs 6.96, 9.58 vs 8.94). Causes: amortization saturates at M≈8, the chunk path bypasses pin_slab and forfeits concurrent GPU-pinned experts, and GDN/router/shared/PLE stay per token.",
         source: "ad79bed · csrc/avx2_moe.c · src/gguf_model.v"
@@ -463,6 +464,28 @@
         mechanism:
           "Verifying B=2 touches 14.2 experts/layer (1.78x CPU weight bytes); B=3 touches 19.7 (2.46x). Add 9.2 ms per draft step for blk.40 + lm_head. Break-even needs roughly >75% acceptance; prose (~55%) is a net slowdown. Independent corroboration: vkllm reports DFlash2 regressing 5.4 → 5.1 words/s on a 4-core laptop.",
         source: "blk.40.nextn.* parsed but skipped; docs/GGUF_PHASE0.md"
+      },
+
+      {
+        id: "A7",
+        name: "Prefill pf_b Scaling (.q4e, pin-pool alias)",
+        short: ["Prefill pf_b", "d_pin_pool alias"],
+        branch: "A",
+        tier: 2,
+        kind: "normal",
+        prereqs: ["T0"],
+        decodeDelta: 0,
+        impactShort: "prefill 4-6.5x (proj.)",
+        prefill: "4-6.5x cold @ >=2K ctx (proj.)",
+        ttft: "—",
+        vramMiB: 0,
+        rssGiB: 0,
+        pplDelta: 0,
+        effort: 5,
+        rating: "Candidate (proj.)",
+        verdict: "Candidate, not implemented: widen the .q4e prefill chunk from pf_b=256 to 1024/2048 by aliasing the C2 d_pin_pool as prefill scratch. decodeDelta 0; projected 4-6.5x cold prefill t/s at >=2K ctx. Needs the scratch carve moved off the 32 MiB slab plus a larger pinned host staging.",
+        mechanism: "At pf_b=256, 99.97% of all 256 experts fire every chunk, so ~54 MB/token of Q3_K expert blobs stream over PCIe with an M~8 GEMM tile. PrefillScratchViews is 25.8 MiB at pf_b=256 and scales ~82.8 KiB/token: 87.9 MiB at 1024 and 170.7 MiB at 2048. Attention is micro-chunked at pf_mc=64, so the fixed part stays 5.1 MiB (no pf_b x ctx materialization). The 2048-token scratch (170.7 MiB) fits a 1,856 MiB d_pin_pool (9.2%), so aliasing it only during prefill costs C2 decode zero permanent VRAM. pf_b=2048 cuts the 0%-pinned PCIe expert stream 8x (54.05 -> 6.76 MB/tok) and raises the expert GEMM tile M 8 -> 64. Blockers: the carve currently sits in the 32 MiB scratch slab (src/arena.v carve_prefill_scratch), and arena_pinned_prefill is 4 MiB while 2*expert_stride + pf_b*2624 needs 7.7 MiB at 2048, so pinned host staging must grow (~16 MiB). The external 209 t/s @16K is unverified; 4-6.5x is the defensible projection from this byte/tile math.",
+        source: "src/arena.v PrefillScratchViews / carve_prefill_scratch; src/model.v pf_moe_gpu_fill, :2346-2347"
       },
 
       {
@@ -863,6 +886,23 @@
           gate:
             "Would require a multi-request serving workload with enough VRAM for the batch.",
           verdict: "Out of scope for this host."
+        },
+        {
+          id: "R5",
+          name: "Prompt Lookup Decoding (PLD)",
+          status: "conditional",
+          source: "Prompt-lookup / n-gram drafter (external 1050 Ti fork, unverified)",
+          mechanism:
+            "Zero-VRAM drafter: copy an exact prompt suffix as the draft (B=4-8) and verify on the target. No MTP head and no lm_head in the draft; the draft is a suffix match, not a learned proposal.",
+          targets: "The 9.2 ms MTP draft cost (7.4 ms lm_head + 1.8 ms MTP layer), replaced by a suffix match.",
+          upside:
+            "No draft model or extra VRAM, and acceptance can be very high on copy-heavy prompts (code, long context).",
+          risk:
+            "Inherits A6's verify amplification: B=4-8 wakes 3.3-7.2x experts (coupon collector), so it is not unblocked. A DtoD DeltaNet rollback is a new primitive: 62.8 MiB state is 1 read + 1 write = 125.6 MiB at 93.8 GB/s ~ 1.4 ms, unbuilt and unmeasured.",
+          gate:
+            "Measure accepted tokens AND the expert-union multiplier per verify on code/JSON and prose; worthwhile only if C2 hits >=60% on the draft batch.",
+          verdict:
+            "Conditional rescue, not a path node. Distinct from learned MTP (R0-R3) but the same MoE memory wall applies."
         }
       ],
       experimentPlan: [
@@ -1063,7 +1103,7 @@
   // presets, traps, and HUD; shared nodes appear in both views.
   const ENGINE_OWNERS = {
     gguf: ["A1", "A3", "A4", "A5", "A6", "B3", "B4", "B5", "C1", "C3", "C4"],
-    q4e: ["B1", "B2", "C2", "D1", "D2"],
+    q4e: ["A7", "B1", "B2", "C2", "D1", "D2"],
     shared: ["T0", "A2"]
   };
   for (const node of DATA.nodes) {

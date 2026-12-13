@@ -35,6 +35,7 @@
     A4: { x: 340, y: 128, w: 144, h: 52 },
     A5: { x: 520, y: 64, w: 140, h: 52 },
     A6: { x: 520, y: 128, w: 140, h: 52 },
+    A7: { x: 16, y: 128, w: 140, h: 52 },
     B1: { x: 160, y: 216, w: 144, h: 52 },
     B2: { x: 340, y: 216, w: 144, h: 52 },
     B3: { x: 340, y: 280, w: 144, h: 52 },
@@ -289,6 +290,14 @@
 
     if (fromId === "T0") {
       const trunk = 136;
+      if (toId === "A7") {
+        // A7 sits above T0 in the left margin; route up the margin so the edge
+        // never crosses T0's own box or the lane labels.
+        const sx = f.x + f.w / 2;
+        const bx = t.x + t.w / 2;
+        const midY = (f.y + (t.y + t.h)) / 2;
+        return `M ${sx} ${f.y} L ${sx} ${midY} L ${bx} ${midY} L ${bx} ${t.y + t.h}`;
+      }
       if (toId === "C2") {
         const topY = 350;
         const cx = t.x + t.w / 2;
