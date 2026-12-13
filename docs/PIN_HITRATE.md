@@ -180,3 +180,44 @@ noisier than the hit rates (routing is deterministic; hit % is exact). Greedy
 token streams diverge between the two pin sets at token 7/64 — the pinned experts
 run on the GPU Q3_K path instead of CPU AVX2, so the arithmetic path (not the
 routing) differs.
+
+### 27-seed decode-only `route_cal` A/B (2026-12) — still no win, shipped table stays
+
+Follow-up to the 3-seed negative result: `build/eval/route_cal_27seed.json`, built
+from **9 distinct seeds per domain × 3 domains × 100 greedy decode tokens =
+2,700 decode tokens**, every seed ≥ 49 token ids (so `GEN` takes the batched
+prefill path and prompt tokens are never recorded). Merged: **9,494 nonzero**
+`(layer, expert)` entries (shipped 9,561; target 9,000–10,000).
+
+Diversity guard: domain-level unique tokens **prose 42.7 % / code 41.4 % /
+math 33.7 %**; per-seed unique is 60–78 of 100 in every domain (min 60), and the
+math continuations decode to coherent, topic-distinct explanations — the lower
+domain figure is shared function words across 900 formula-light tokens, not
+looping.
+
+`build/eval/route_cal_blend.json` = 50/50 per-layer normalised sum of the shipped
+and 27-seed tables (each row scaled to 1e6 total before summing).
+
+Held-out decode hit % (16 tokens/prompt, `--profile-stages`, `QWEN4_PIN_FILE`):
+
+| ctx | cal | prose | code | math | mean | cpu_moe mean |
+|---|---|---|---|---|---|---|
+| 4096 | shipped | 38.9 | 22.1 | 31.3 | **30.8** | 23.32 |
+| 4096 | 27seed | 25.9 | 13.4 | 41.2 | 26.8 | 23.90 |
+| 4096 | blend | 34.7 | 17.2 | 33.9 | 28.6 | 21.00 |
+| 32768 | shipped | 38.1 | 21.9 | 31.5 | **30.5** | 17.02 |
+| 32768 | 27seed | 25.0 | 13.1 | 41.2 | 26.4 | 17.49 |
+| 32768 | blend | 34.6 | 17.5 | 31.9 | 28.0 | 19.85 |
+
+**Verdict: keep the shipped `build/route_cal.json`.** Neither candidate beats it
+on *code* hit % (22.1 vs 13.4 / 17.2) or on the 3-domain mean (30.8 vs 26.8 /
+28.6), so the commit rule did not fire and the calibration file was not replaced.
+The 27-seed table's only win is **math (+9.9 pp)**, bought with prose (−13.0 pp)
+and code (−8.7 pp): its corpus is a balanced *mixture*, while held-out routing is
+domain-correlated — a 3-domain mean maximiser is not the right objective for a
+single pin set that must serve any prompt.
+
+Unprofiled decode (round 2, same load band): shipped 25.13, 27seed 24.97, blend
+25.44 tok/s — indistinguishable, as expected: the pin sets shift `cpu_moe` by a
+couple of ms but the GPU/CPU overlap absorbs it. Static route calibration is
+closed; `build/route_cal.json` remains the shipped table.
