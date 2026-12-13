@@ -84,8 +84,8 @@ Preset checks (validated by `validate.mjs`):
 | --- | ---: | ---: |
 | Baseline + A1 + A2 + 7a/7b | 72.35 ms / 13.8 tok/s | 4.7 d |
 | Quick-Win Polish | 70.15 ms / 14.3 tok/s | 6.2 d |
-| Max Zero-Copy GGUF (decode) | 56.35 ms / 17.7 tok/s | 27.2 d |
-| Linear RCO Endgame | 28.55 ms / 35.0 tok/s | 23.7 d |
+| Max Zero-Copy GGUF (decode) | 59.85 ms / 16.7 tok/s | 23.2 d |
+| Linear RCO Endgame (`.q4e`) | 29.25 ms / 34.2 tok/s | 23.7 d |
 
 Prefill/TTFT entries are mostly per-node research figures, not a combined model.
 `A1` is measured: 12.76→13.80 tok/s on a 256-token prompt. `A2` is measured too:
@@ -119,9 +119,11 @@ layer and config verification; balanced router-frequency trace (`b3dd507`); **A1
 (`8a6ed9c`); **Phase 6a-1 grouped kernel** (`20760eb`); **Phase 6a chunked prefill**
 (`ad79bed`, measured NO-GO); stale `READY` assertion fix (`ad79bed`); **Phase 7a/7b
 GPU decode** (`9cf2027`, `2a1c22a`, −3.45 ms/tok); **Phase 7c CPU IQ* decode**
-(`f6dc4b2`, bit-identical, real decode neutral); final scorecard (`cd42a83`).
-- **In progress:** A/B benchmarks + recalibration (`P20`); the balanced `.q4e`
-  route_cal A/B (`4ef7961`) showed no gain, so keep the shipped trace. Next up: C2.
+(`f6dc4b2`, bit-identical, real decode neutral); final scorecard (`cd42a83`);
+static route calibration closed (`4ef7961`, `9ade1bd`); **C2 dynamic cache**
+(`fff7706`, `.q4e` opt-in, +7 %).
+- **In progress:** none. The working tree has an uncommitted C2 default-on flip
+  (`src/model.v`), not yet counted.
 - **Candidate:** partial-`IQ3_S` pinning for the 14 non-full layers; A3 GPU dp4a GEMM.
 - **Blocked:** the R2/R3 linear RCO build (no BF16 shards, 22 GB free, missing
   kernels); 6b until A3 or a pinned-expert path changes the balance.
@@ -198,8 +200,9 @@ GGUF mean coverage is 14.2→23.0% at 4k and 11.3→19.2% at 32k, while code sta
 `IQ3_S` misses cost more per byte. A hit still saves real time (`.q4e` ≈ 2.23 ms
 per 10% hit). Keep both engines.
 
-The `*` on `C2` (`B-Tier*`, `-3.5 ms*`) marks the measured mechanism; its per-token
-delta remains a projection. `T0` is marked with the `06d9fee` verification note.
+`C2` is now a measured `.q4e` win (opt-in), not a projection; it is in the endgame
+preset only, since the GGUF path still uses static pinning. `T0` is marked with the
+`06d9fee` verification note.
 
 ### Phase 7c shipped; CPU side closed
 
@@ -235,7 +238,28 @@ NO-GO; `A2`/`A3` warm cache).
 
 Both fit the 4 GB card; GGUF wins quality and RSS, `.q4e` wins speed. (The HUD's
 13.8 tok/s is the additive-model projection; the scorecard is the held-out benchmark.)
-Next up: **C2**.
+
+### C2 dynamic expert cache (`.q4e`, opt-in)
+
+C2 (`fff7706`) replaces static pinning with a deterministic sliding-window LRU into
+the existing 1440-slot slab. It is **opt-in** (`QWEN4_PIN_DYNAMIC=1`), **bit-exact**,
+and adds **0 VRAM** (~11 MiB host staging):
+
+| | static | C2 K=8 | C2 K=2 |
+| --- | ---: | ---: | ---: |
+| held-out coverage @4k | 29.5 % | **62.9 %** | — |
+| held-out coverage @32k | 28.5 % | **62.7 %** | — |
+| `cpu_moe` | 15.7–19.9 ms | 7.4–7.8 ms | 7.4–7.8 ms |
+| decode mean | 24.18 tok/s | 25.79 | **26.03** |
+
+`sync_ms` rises 13.5–14.0 → 16.0–18.9 ms as pinned work moves onto the GPU critical
+path. K=2 is the quiet-host optimum; K=8 is better under load (+7–27 %). Default is
+off in `fff7706`; the working tree is flipping it to default-on (uncommitted).
+Static route calibration is closed: balanced, 27-seed, and blended tables all lose
+to the shipped `route_cal.json`.
+
+Next candidates: **A3 GPU dp4a GEMM** and **P5 partial-IQ3_S pinning**; the `.q4e`
+follow-up target is now `sync` (16–19 ms with C2).
 
 ### Configuration layer
 
@@ -254,7 +278,7 @@ Verification:
   engine boots `READY engram=true layers=40 gdn=30 qsa=10 pin=912` and a real
   end-to-end run is clean.
 
-### Latest audit (`main 4ef7961`)
+### Latest audit (`main fff7706`)
 
 | check | result |
 | --- | --- |
@@ -268,7 +292,8 @@ Verification:
 | Phase 7b | 646→325 launches; −1.47 ms; 0 spills |
 | Phase 7c | −4.4 % bench-iq; real `moe_cpu` neutral; 0 spills |
 | Scorecard | GGUF 11.73 vs `.q4e` 20.05 tok/s |
-| route_cal A/B | no gain; keep shipped trace |
+| C2 | coverage 29.5→62.9 %; `cpu_moe` 7.4–7.8 ms; bit-exact |
+| route_cal 27-seed/blend | no gain; shipped table stays |
 
 Other audit notes:
 
@@ -279,7 +304,9 @@ Other audit notes:
 - A2.1 residuals from `tasks.md`: name the interrupting signal, flush prefix/fatal
   lines, choose trace gating, retest `.q4e` vs GGUF.
 - `docs/GGUF_PHASE6.md` records the NO-GO; `tasks.md` now reflects the implemented
-  Phase 1. Phase 7c landed (`f6dc4b2`); `C1` is retired as a dead end.
+  Phase 1. Phase 7c landed (`f6dc4b2`); `C1` is retired as a dead end. C2 landed
+  (`fff7706`) as an opt-in `.q4e` cache; the working tree flips it default-on
+  (uncommitted).
 
 ### Earlier post-merge gates (`main d65abdb`)
 
@@ -319,6 +346,10 @@ roughly >75% acceptance; prose is slower.
 `C3` (multi-type IQ2_S + IQ3_XXS pinning) cannot add pin bytes at 3,650 / 4,096 MiB.
 It only redistributes the same 1,176 MiB slab for about 2 ms (~+0.4 tok/s) at the cost
 of two new kernels and six dev-days.
+
+Static route calibration (`4ef7961`, `9ade1bd`) is closed: balanced, 27-seed, and
+blended tables all lose to the shipped `route_cal.json` on the held-out 3-domain
+mean. The static table stays; C2's dynamic cache is the answer.
 
 ## MTP rescue lab
 
@@ -369,7 +400,7 @@ expected ms/tok/s/dev-days matches the additive model.
 
 ## Provenance and caveats
 
-Snapshot: `main` at `4ef7961`, 2026-12-13. The measurement round is documented in
+Snapshot: `main` at `fff7706`, 2026-12-13. The measurement round is documented in
 `docs/PIN_HITRATE.md`; this dashboard only documents it.
 
 The T0 baseline is measured: 75.8 ms/token (13.2 tok/s), 155 s for a 2k prefill,

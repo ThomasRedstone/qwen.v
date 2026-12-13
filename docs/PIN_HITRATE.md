@@ -1,6 +1,6 @@
 # Held-out pinned-expert hit rate (`.q4e` vs GGUF `IQ3_XXS`)
 
-Branch `feature/gguf-iq3-xxs`. Engine instrumentation: `pin_hits` / `pin_total` /
+Branch `main` (originally `feature/gguf-iq3-xxs`). Engine instrumentation: `pin_hits` / `pin_total` /
 `ncpu_hist` in `src/model.v` and `GgufProf.{moe_hits,moe_pinnable,moe_total,ncpu_hist}`
 in `src/gguf_model.v`; `QWEN4_KV_CTX` override in `src/arena.v`. Counters are reset
 after prefill, so every number below is **decode-only** (per-token routing), not a
@@ -336,3 +336,7 @@ Default stays `QWEN4_PIN_DYNAMIC=0`; enable with
 (libcuda-only) · `./build/gpu_parity all` PASS · `make determinism` bit-identical.
 `QWEN4_PIN_DYNAMIC=0` reproduces the pre-C2 token stream exactly; `=1` is
 bit-identical across independent runs.
+
+**Working tree (uncommitted):** `src/model.v` flips C2 to **default on**
+(`QWEN4_PIN_DYNAMIC=0` opts out) and defaults `QWEN4_DYN_K=2` with a staging-ring
+depth. Not yet committed or measured as the default-on build.

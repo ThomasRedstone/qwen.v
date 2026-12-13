@@ -15,7 +15,7 @@
       subtitle: "4 GB GTX 1050 Ti + i7-8750H · GGUF IQ3_XXS path",
       snapshot: "2026-12-13",
       branch: "main",
-      head: "4ef7961",
+      head: "fff7706",
       model: "Qwen4-35B-A3B IQ3_XXS (GGUF, GSQ RCO)",
       baseline: {
         decodeMs: 75.8,
@@ -55,12 +55,12 @@
 
     progress: {
       updated: "2026-12-13",
-      head: "4ef7961",
-      gates: "gate0 170/170 · G1.1 · gpu_parity PASS · determinism bit-identical · 7c landed · route_cal A/B no gain",
+      head: "fff7706",
+      gates: "gate0 170/170 · test_gguf 22/22 · G1.1 · gpu_parity PASS · determinism bit-identical · C2 bit-exact",
       headline:
-        "GPU, CPU, and prefill are closed; 7a/7b/7c landed; next up C2.",
+        "C2 dynamic cache landed (.q4e opt-in, +7% decode); static route calibration closed; GPU/CPU/prefill closed.",
       summary:
-        "A1 (2f54603) measured prefill 12.76→13.80 tok/s, bit-identical. A2 (7ba35b8) warm TTFT 0.133 s vs 45.49 s cold, hit=99%, VRAM unchanged. A2.1 (8a6ed9c) adds token-keyed snapshots, positional QSA KV + indexer K, longest-prefix eviction, EINTR retries, GGUF ctx auto-size, and HUD pipeline. Phase 6a-1 (20760eb) groups GGUF MoE by expert bit-identically (27/27). Phase 6a (ad79bed) wires layer-major chunk prefill but is a measured NO-GO: on real IQ3_XXS (512-token prompt, ctx 4096) pin-ON chunking is reproducibly ~22% slower (10.09→8.00→7.91 tok/s at chunk 1/128/256), while pin-OFF is within noise (8.81 vs 7.94, 5.62 vs 6.96, 9.58 vs 8.94 across load levels). The isolated grouped kernel is only 5.4% faster at B=256, and amortization saturates at M≈8. Greedy tokens are bit-identical; VRAM 3,650–3,658 MiB. Gates at ad79bed: gate0 170/170, test_gguf 22/22, G1.1, parity, determinism. 6b not greenlit; chunking stays opt-in (default 1). Phase 7a (9cf2027) adds qwen4_gemv_gguf_q8_0_wide for [8192,260]: 39.6→70.2 GB/s, −1.99 ms/tok, 38 regs, 0 spills, cos=1.0000000. Phase 7b (2a1c22a) fuses the HC glue into qwen4_hc_norm_quant/down_split/sig_reduce (646→325 launches, −1.47 ms/tok mean A/B, 56/52/28 regs, 0 spills). Combined −3.45 ms/tok (13.2–13.5 → ~13.8–14.2 tok/s quiet); hc 9.40→~6–7 ms. Gates: gate0 170/170, G1.1 clean, gpu_parity all PASS, make determinism bit-identical. Phase 7c (f6dc4b2) is in: 2× c-unroll + fused gate+up, bit-identical, 0 spills. bench-iq 36.2→34.6 ms (−4.4%) only when cache-resident; real IQ3_XXS moe_cpu 38.48/40.07→38.68/40.34 ms (neutral), so CPU streaming is DRAM/TLB-bound at ~38.5–40 ms (~7.3–7.6 GB/s). Prefetch was neutral and dropped. CPU side is closed, as are GPU (−3.45 ms; ~0.1 ms left) and prefill (6a NO-GO; A2/A3 warm cache). Final scorecard (cd42a83): GGUF 11.73 tok/s / cold 41.77 s / warm 6.13 s / 10.26 GB RSS / PPL 2.276 vs .q4e 20.05 tok/s / 13.82 s / 2.44 s / 13.94 GB / 2.519. Balanced .q4e route_cal A/B (4ef7961) shows no gain; keep the shipped trace. Next up: C2.",
+        "A1 (2f54603) measured prefill 12.76→13.80 tok/s, bit-identical. A2 (7ba35b8) warm TTFT 0.133 s vs 45.49 s cold, hit=99%, VRAM unchanged. A2.1 (8a6ed9c) adds token-keyed snapshots, positional QSA KV + indexer K, longest-prefix eviction, EINTR retries, GGUF ctx auto-size, and HUD pipeline. Phase 6a-1 (20760eb) groups GGUF MoE by expert bit-identically (27/27). Phase 6a (ad79bed) wires layer-major chunk prefill but is a measured NO-GO: on real IQ3_XXS (512-token prompt, ctx 4096) pin-ON chunking is reproducibly ~22% slower (10.09→8.00→7.91 tok/s at chunk 1/128/256), while pin-OFF is within noise (8.81 vs 7.94, 5.62 vs 6.96, 9.58 vs 8.94 across load levels). The isolated grouped kernel is only 5.4% faster at B=256, and amortization saturates at M≈8. Greedy tokens are bit-identical; VRAM 3,650–3,658 MiB. Gates at ad79bed: gate0 170/170, test_gguf 22/22, G1.1, parity, determinism. 6b not greenlit; chunking stays opt-in (default 1). Phase 7a (9cf2027) adds qwen4_gemv_gguf_q8_0_wide for [8192,260]: 39.6→70.2 GB/s, −1.99 ms/tok, 38 regs, 0 spills, cos=1.0000000. Phase 7b (2a1c22a) fuses the HC glue into qwen4_hc_norm_quant/down_split/sig_reduce (646→325 launches, −1.47 ms/tok mean A/B, 56/52/28 regs, 0 spills). Combined −3.45 ms/tok (13.2–13.5 → ~13.8–14.2 tok/s quiet); hc 9.40→~6–7 ms. Gates: gate0 170/170, G1.1 clean, gpu_parity all PASS, make determinism bit-identical. Phase 7c (f6dc4b2) is in: 2× c-unroll + fused gate+up, bit-identical, 0 spills. bench-iq 36.2→34.6 ms (−4.4%) only when cache-resident; real IQ3_XXS moe_cpu 38.48/40.07→38.68/40.34 ms (neutral), so CPU streaming is DRAM/TLB-bound at ~38.5–40 ms (~7.3–7.6 GB/s). Prefetch was neutral and dropped. CPU side is closed, as are GPU (−3.45 ms; ~0.1 ms left) and prefill (6a NO-GO; A2/A3 warm cache). Final scorecard (cd42a83): GGUF 11.73 tok/s / cold 41.77 s / warm 6.13 s / 10.26 GB RSS / PPL 2.276 vs .q4e 20.05 tok/s / 13.82 s / 2.44 s / 13.94 GB / 2.519. Static route calibration is closed: balanced (4ef7961) and 27-seed + blend (9ade1bd) all lose to shipped on the held-out mean, so build/route_cal.json stays. C2 (fff7706) replaces static pinning with a deterministic sliding-window LRU: coverage 29.5→62.9% @4k / 28.5→62.7% @32k; cpu_moe 15.7–19.9→7.4–7.8 ms; decode 24.18→25.79 (K=8)/26.03 (K=2) tok/s (+7% mean, code +11–21%); bit-exact, 0 extra VRAM, ~11 MiB host. Opt-in in fff7706; the working tree flips default-on (uncommitted). Gates: 170/170, test_gguf 22/22, G1.1, parity, determinism.",
       milestones: [
         {
           id: "P1",
@@ -217,10 +217,18 @@
         {
           id: "P20",
           title: "A/B benchmarks + recalibration",
-          status: "in-progress",
-          evidence: "cd42a83 · 4ef7961 · docs/GGUF_PHASE7.md §8",
+          status: "done",
+          evidence: "cd42a83 · 4ef7961 · 9ade1bd · docs/PIN_HITRATE.md",
           detail:
-            "Final quiet-host scorecard committed (cd42a83): GGUF 11.73 tok/s, cold TTFT 41.77 s, warm 6.13 s, 10.26 GB RSS, PPL 2.276 vs .q4e 20.05 tok/s, 13.82 s, 2.44 s, 13.94 GB, 2.519. Decode-only .q4e router telemetry + balanced route_cal A/B (4ef7961) shows no gain (mean hit 30.8→24.2 at 4k); keep the shipped route_cal. Remaining: recalibration and any re-runs. Next up: C2."
+            "Final quiet-host scorecard committed (cd42a83): GGUF 11.73 tok/s, cold TTFT 41.77 s, warm 6.13 s, 10.26 GB RSS, PPL 2.276 vs .q4e 20.05 tok/s, 13.82 s, 2.44 s, 13.94 GB, 2.519. Static route calibration is closed: the balanced (4ef7961) and 27-seed + blend (9ade1bd) tables all lose to shipped on the held-out 3-domain mean (30.8 vs 24.2 / 26.8 / 28.6) and on code hit%; build/route_cal.json stays. No code."
+        },
+        {
+          id: "P21",
+          title: "C2 dynamic async expert cache",
+          status: "done",
+          evidence: "fff7706 · docs/PIN_HITRATE.md §C2",
+          detail:
+            "Deterministic sliding-window LRU into the 1440-slot slab, opt-in (QWEN4_PIN_DYNAMIC=1 in fff7706). Coverage 29.5→62.9% @4k / 28.5→62.7% @32k; cpu_moe 15.7–19.9→7.4–7.8 ms; decode 24.18→25.79 (K=8)/26.03 (K=2) tok/s (+7% mean, code +11–21%); sync_ms 13.5–14.0→16.0–18.9 ms; 0 extra VRAM, ~11 MiB host. Bit-exact: =0 reproduces pre-C2, =1 is deterministic. Gates: 170/170, test_gguf 22/22, G1.1, parity, determinism. Working tree flips default-on (uncommitted)."
         }
       ],
       measurements: {
@@ -250,6 +258,9 @@
         "GPU side is closed: 7a+7b recovered −3.45 ms/tok; only ~0.1 ms remains on ssm_beta_alpha.",
         "CPU side is closed: 7c is bit-identical and −4.4% only on the 11 MB bench-iq; real 12 GB streaming decode is neutral (moe_cpu ~38.5–40 ms), DRAM/TLB-bound.",
         "Prefill is closed: 6a was NO-GO; A2/A3 prefix caching handles warm multi-turn.",
+        "Static route calibration is closed: balanced, 27-seed, and blended traces all lose to the shipped route_cal on the held-out 3-domain mean; keep the shipped table.",
+        "C2 dynamic cache roughly doubles held-out coverage (29.5→62.9% @4k) and halves cpu_moe (15.7–19.9→7.4–7.8 ms), but quiet decode gains only ~+7% because pinned work moves onto the GPU critical path; K=2 is the quiet optimum, K=8 the under-load choice.",
+        "C2 is bit-exact, adds no VRAM, and is `.q4e`-only; the GGUF path still uses static pinning.",
         "Final scorecard: GGUF 11.73 tok/s / PPL 2.276 / 10.26 GB RSS vs .q4e 20.05 tok/s / 2.519 / 13.94 GB; both fit ~3.6 GB VRAM.",
         "Keep both engines: .q4e is the fast path; GGUF is the quality/RSS path."
       ],
@@ -265,9 +276,13 @@
         "CPU ceiling: real streaming is ~291 MB/tok at ~7.3–7.6 GB/s, bound by random DRAM/TLB across the 12 GB mmap, not AVX2 decode or gather latency.",
         "Final scorecard (cd42a83): GGUF 11.73 tok/s, cold 41.77 s, warm 6.13 s, VRAM 3,646 MiB, RSS 10.26 GB, PPL 2.276; .q4e 20.05 tok/s, 13.82 s, 2.44 s, 3,640 MiB, 13.94 GB, 2.519.",
         "Balanced .q4e route_cal A/B (4ef7961): no gain (mean hit 30.8→24.2 at 4k); keep the shipped route_cal. Decode-only telemetry records B=1 steps only.",
+        "C2 (fff7706) is `.q4e`-only and opt-in: coverage 29.5→62.9% @4k / 28.5→62.7% @32k; cpu_moe 15.7–19.9→7.4–7.8 ms; decode 24.18→25.79 (K=8)/26.03 (K=2) tok/s; sync_ms 13.5–14.0→16.0–18.9 ms; VRAM 3,292/3,644 MiB, VmSwap 0.",
+        "C2 fixed 4 correctness bugs (stale pin_slot on eviction, prefill FP order, restore/RESET pending swap, duplicate victim); =0 reproduces pre-C2, =1 is deterministic.",
+        "Static calibration closed (9ade1bd): 27-seed mean 26.8 and blend 28.6 vs shipped 30.8; code hit 13.4/17.2 vs 22.1; shipped route_cal stays.",
+        "Working tree: src/model.v flips C2 to default-on (QWEN4_PIN_DYNAMIC=0 opts out) and defaults K=2; uncommitted, not yet measured as default-on.",
         "Stale docs: tasks.md now reflects the implemented Phase 1; docs/GGUF_PHASE7.md has the final scorecard (§8) and 7c result (§9)."
       ],
-      next: "C2 Dynamic Async Topic-Adaptive Cache; then .q4e follow-up (cpu_moe 25.1 ms, sync 13.3 ms). 6b is not greenlit. P6 remains blocked."
+      next: "A3 GPU dp4a GEMM; P5 partial-IQ3_S pinning; `.q4e` follow-up (sync 16–19 ms with C2). D1 endgame gated on BF16/imatrix."
     },
 
     nodes: [
@@ -564,25 +579,25 @@
       },
       {
         id: "C2",
-        name: "Dynamic Async Topic-Adaptive Cache",
-        short: ["Dynamic Async", "Adaptive Cache"],
+        name: "Dynamic Async Expert Cache",
+        short: ["Dynamic Async", "Expert Cache"],
         branch: "C",
         tier: 2,
         kind: "normal",
         prereqs: ["T0"],
-        decodeDelta: -3.5,
-        impactShort: "-3.5 ms*",
+        decodeDelta: -2.8,
+        impactShort: "done · +7% (.q4e)",
         prefill: "—",
         ttft: "—",
         vramMiB: 0,
-        rssGiB: 0,
+        rssGiB: 0.011,
         pplDelta: 0,
         effort: 4,
-        rating: "B-Tier*",
-        verdict: "Balanced trace captured; adaptive LRU still unimplemented. Remaining gap is 17/40 coverage plus slower IQ3_S misses.",
+        rating: "S-Tier (.q4e)",
+        verdict: "Landed in fff7706 (opt-in QWEN4_PIN_DYNAMIC=1): coverage 29.5→62.9% @4k; cpu_moe 15.7–19.9→7.4–7.8 ms; decode 24.18→25.79 (K=8)/26.03 (K=2) tok/s; bit-exact, 0 extra VRAM.",
         mechanism:
-          "Held-out measurement (06d9fee) + balanced trace (b3dd507): .q4e 30.8% mean hit across all 40 layers (~31% coverage); GGUF mean coverage rose 14.2→23.0% at 4k and 11.3→19.2% at 32k. At 4k, prose hit 13.7→36.4%, math 28.9→69.7%, code 58.0→56.2%. The remaining gap is 17/40 full-IQ3_S coverage plus slower IQ3_S misses.",
-        source: "docs/PIN_HITRATE.md · b3dd507"
+          "Deterministic sliding-window LRU into the existing 1440-slot slab: ≥2 hits in 32 tokens → per-layer proposal → global top-K, LRU victim; H2D on a dedicated dsw stream, 4-thread AVX2 host copy into a double-buffered ring under the LM head; compute waits on the swap event, so runs are bit-identical. QWEN4_DYN_K=2 is the quiet-host optimum (+7.7%), K=8 the under-load choice (+7–27%). Coverage 29.5→62.9% @4k and 28.5→62.7% @32k; sync_ms rises 13.5–14.0→16.0–18.9 ms as pinned work moves to the GPU critical path. Default off in fff7706; the working tree flips default-on (uncommitted).",
+        source: "fff7706 · docs/PIN_HITRATE.md §C2"
       },
       {
         id: "C3",
@@ -697,16 +712,16 @@
       {
         id: "gguf",
         name: "Max Zero-Copy GGUF",
-        nodes: ["T0", "A1", "A2", "B5", "A3", "B1", "B2", "B3", "B4", "C2"],
-        expected: { ms: 56.35, tps: 17.75, days: 27.2 },
+        nodes: ["T0", "A1", "A2", "B5", "A3", "B1", "B2", "B3", "B4"],
+        expected: { ms: 59.85, tps: 16.71, days: 23.2 },
         summary:
-          "Decode path to 17.7 tok/s; keeps IQ3_XXS and ~3.0 GiB RSS. Includes the shipped 7a/7b GPU decode; C1/7c is retired as neutral. A4/A5 chunked prefill are withdrawn after the 6a NO-GO; A3 GPU dense batching remains pending, so uncached prefill is not claimed."
+          "Decode path to 16.7 tok/s; keeps IQ3_XXS and ~3.0 GiB RSS. Includes the shipped 7a/7b GPU decode; C1/7c is retired as neutral. C2 is .q4e-only, so it is not in this GGUF path. A4/A5 chunked prefill are withdrawn after the 6a NO-GO; A3 GPU dense batching remains pending, so uncached prefill is not claimed."
       },
       {
         id: "endgame",
         name: "Linear RCO Endgame",
         nodes: ["T0", "A1", "A2", "B5", "B1", "B2", "C2", "D1", "D2"],
-        expected: { ms: 28.55, tps: 35.03, days: 23.7 },
+        expected: { ms: 29.25, tps: 34.19, days: 23.7 },
         summary:
           "Replaces vpgather IQ* with imatrix linear K-quants. ~12.8-13.0 GiB RSS, ~2.35 PPL, ~2.0x the GGUF decode path."
       }

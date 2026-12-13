@@ -94,7 +94,9 @@ identical Engram/tokenizer and greedy decoding:
 
 **Keep both:** `.q4e` is the fast path (1.7× decode, 3× faster cold prefill); IQ3_XXS
 is the quality / low-anon-RAM path (2.276 vs 2.519 PPL, 44 MB vs 13.82 GB anonymous)
-at equal VRAM. The gateway/HUD
+at equal VRAM. C2 (`fff7706`, opt-in `QWEN4_PIN_DYNAMIC=1`) raises `.q4e` decode to
+~25.8–26.0 tok/s in its A/B; the scorecard above is the default (C2 off) build. The
+gateway/HUD
 selects the engine by **artifact**: its Engine Control card lists the `.q4e` and
 `.gguf` files found on the host, and `bin/qwen4_serve --serve-uds` infers the engine
 from the extension — so pointing `QWEN4_CORE` at a `.gguf` serves IQ3_XXS over the
@@ -187,7 +189,10 @@ Phase 7a/7b GPU decode landed (`9cf2027`, `2a1c22a`): −3.45 ms/tok combined
 (39.6→70.2 GB/s small-`n_out` kernel; HC glue 646→325 launches). Phase 7c
 (`f6dc4b2`) is bit-identical 2× c-unroll + fused gate/up: −4.4 % on the 11 MB
 bench-iq, but neutral on real 12 GB streaming decode (DRAM/TLB-bound). GPU, CPU,
-and prefill are now closed; next up is C2.
+and prefill are now closed. C2 (`fff7706`) is an opt-in `.q4e` dynamic expert cache:
+coverage 29.5→62.9 %, `cpu_moe` 15.7–19.9→7.4–7.8 ms, decode 24.18→25.79/26.03 tok/s,
+bit-exact, 0 extra VRAM. Static route calibration is closed (balanced/27-seed/blend
+all lose to shipped; `build/route_cal.json` stays).
 
 ## Docs
 

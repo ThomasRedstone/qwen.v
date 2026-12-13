@@ -2,7 +2,8 @@
 
 Status: **7a, 7b, and 7c landed and gated** (small-`n_out` Q8_0 wide GEMV, §5; HC
 glue fusion, §6; IQ-dot gather-latency hiding, §9). GPU, CPU, and prefill are now
-closed; next up is C2. Final engine scorecard: §8.
+closed; **C2 has since landed** (`fff7706`, `.q4e`-only; `docs/PIN_HITRATE.md` §C2).
+Final engine scorecard: §8.
 
 Phase 6 is closed at `ad79bed` (`docs/GGUF_PHASE6.md` §12: grouped CPU MoE is 5.4 %
 faster in isolation, but the chunked driver is reproducibly ~22% worse with pinning
@@ -99,7 +100,8 @@ IQ3_S) remains the number to optimise; any C1 change must be A/B'd on a quiet ho
 | — | `ssm_beta_alpha` split-K | ~0.1 ms (0.20 ms total) | dropped |
 
 Order: **B → A → C**. B, A, and C are all landed (7a/7b/7c); C is neutral on real
-streaming decode, so the CPU side is closed. Next up: C2.
+streaming decode, so the CPU side is closed. C2 has since landed (`fff7706`,
+`.q4e`-only; `docs/PIN_HITRATE.md` §C2).
 
 ## 4. Gates for any of the above
 
