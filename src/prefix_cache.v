@@ -60,6 +60,19 @@ mut:
 	tokens   []u32
 	valid    bool
 	alloc    bool
+	// C2 dynamic-cache state at this token position (host-resident; the VRAM
+	// slot contents are reconstructed on restore from dyn_slot_exp). Pin slots
+	// are global (0..dyn_max_slots), so this is a flat slot -> expert map.
+	dyn_ok       bool
+	dyn_tick     u32
+	dyn_freq     [n_layers][n_experts]u32
+	dyn_last     [n_layers][n_experts]u32
+	dyn_win      [dyn_w][n_layers][top_k]i16
+	dyn_slot_exp [dyn_max_slots]i16
+	// Prefill warm-burst counters: a restored session must fire its next burst
+	// with exactly the counts an organic run would have accumulated.
+	dyn_warmc    [n_layers][n_experts]u32
+	dyn_warm_tok int
 }
 
 pub struct PrefixCache {
@@ -374,6 +387,20 @@ fn (mut m Model) take_prefix_snapshot(pos int, system bool, tokens []u32) ! {
 	snap.rng = m.rng
 	snap.tokens = tokens[0..pos].clone()
 	snap.valid = true
+	// Dynamic pin state: flush in-flight swaps first so VRAM matches slot map.
+	m.dyn_commit()!
+	if m.dyn_on {
+		snap.dyn_ok = true
+		snap.dyn_tick = m.dyn_tick
+		snap.dyn_freq = m.dyn_freq
+		snap.dyn_last = m.dyn_last
+		snap.dyn_win = m.dyn_win
+		snap.dyn_slot_exp = m.dyn_slot_exp
+		snap.dyn_warmc = m.dyn_warmc
+		snap.dyn_warm_tok = m.dyn_warm_tok
+	} else {
+		snap.dyn_ok = false
+	}
 }
 
 fn (mut m Model) restore_prefix_snapshot(slot int) ! {
@@ -394,6 +421,16 @@ fn (mut m Model) restore_prefix_snapshot(slot int) ! {
 	m.rng = snap.rng
 	m.pos = snap.pos
 	m.ple_pending = false
+	// Dynamic pin state must be restored with the recurrent state; otherwise a
+	// restored run would pin a different expert set and diverge numerically from
+	// the cold prefill it is compared against.
+	if m.dyn_on {
+		if snap.dyn_ok {
+			m.dyn_restore_from(snap)!
+		} else {
+			m.dyn_reset()!
+		}
+	}
 }
 
 /// Decide where to resume. Returns the resume position and the number of

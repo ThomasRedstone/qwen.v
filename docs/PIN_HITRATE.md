@@ -221,3 +221,118 @@ Unprofiled decode (round 2, same load band): shipped 25.13, 27seed 24.97, blend
 25.44 tok/s — indistinguishable, as expected: the pin sets shift `cpu_moe` by a
 couple of ms but the GPU/CPU overlap absorbs it. Static route calibration is
 closed; `build/route_cal.json` remains the shipped table.
+
+## C2 — dynamic async expert cache (`QWEN4_PIN_DYNAMIC=1`, default off)
+
+Static calibration caps held-out coverage at ~30 %: the shipped `route_cal.json`
+is a single fixed set, and held-out routing is domain-correlated, so no
+re-calibration wins on all three domains (above). C2 makes the resident set a
+*function of what the session actually routes*: a deterministic sliding-window
+LRU cache that swaps hot experts into the same VRAM pin slab over the PCIe link,
+concurrently with decode, and **0 extra VRAM** (reuses the 1440-slot slab).
+
+### Stage 0 — offline simulator (go/no-go gate)
+
+`build/eval/sim_c2_lru.py` on 3 × 128 held-out decode tokens (`build/eval/traces_c2.json`,
+captured with `QWEN4_ROUTE_TRACE=1`), initialized from the shipped `route_cal.json`
+(1,440 slots):
+
+| policy | prose | code | math | mean | swaps/tok |
+|---|---|---|---|---|---|
+| static `route_cal` | 35.8 | 20.2 | 28.3 | 28.1 | 0 |
+| LRU W=32 K=4 warm160 | 61.6 | 52.2 | 62.9 | 58.9 | 4.0 |
+| **LRU W=32 K=8 warm160** | **66.2** | **61.2** | **66.7** | **64.7** | 7.6 |
+
+Passed the gate (code ≥ 45 %, mean ≥ 45 %) → Stage 1.
+
+### Implementation (deterministic, stream-ordered)
+
+* Promotion: an expert with ≥2 hits in the last 32 tokens becomes a per-layer
+  proposal; the global top-`K` (by last-seen tick, ties → window hits → layer)
+  is staged into pinned host memory and H2D'd into the victim slot. The victim
+  is the resident with the oldest last-seen / lowest window count.
+* Swap traffic runs on a **dedicated `dsw` stream**; the per-layer router packet
+  DtoH stays on `dma` so swaps never queue ahead of it. `compute` waits on
+  `dyn_ev_swap` before layer 0 of the next token.
+* The host copy is a 4-thread AVX2 copy into a **double-buffered** staging ring
+  (2 × 8 × 1.29 MiB pinned host RAM), overlapping the 248k-row LM head.
+* The schedule depends only on token index + routing ids: `dyn_commit()` is a
+  stream wait, never a wall-clock poll, so two runs are bit-identical.
+* Warm-160: after a cold prefill (≥32 new tokens) the top prefill-routed
+  experts are promoted; counters are part of the prefix snapshot.
+* `QWEN4_DYN_K=<0..8>` caps swaps/token (0 = machinery on, swapping off) and is
+  the A/B knob used below. `QWEN4_ROUTE_TRACE=1` (`RTRACE <tok> <layer> <e0..e7>`)
+  stays as a zero-cost-when-off diagnostic.
+
+Four correctness bugs were found and fixed while bringing this up:
+
+1. `dyn_upload_batch()` overwrote a victim slot but never cleared the *evicted*
+   expert's `pin_slot` entry, so the engine kept running the evicted expert's id
+   against the new weights (silent garbage on every warm burst / restore).
+2. Batched prefill issued pinned experts (pass 1) ahead of streamed experts
+   (pass 2), so the FP accumulation order into `ydelta` depended on the pin set.
+   Under `QWEN4_PIN_DYNAMIC=1` prefill now issues every active expert in
+   ascending id order (residency-independent, so cold vs restored prefill is
+   bit-identical). `=0` keeps the old two-pass path byte-for-byte.
+3. Restore/RESET discarded a pending swap H2D instead of committing it, letting
+   `slot_map` drift from VRAM; both now `dyn_commit()` first.
+4. `dyn_apply_warm()` could pick the same victim slot twice inside one
+   not-yet-flushed batch; victims are now tracked for the pass.
+
+`PREFIX selftest` passes **bit-exactly** (`cos = 1.000000000`, `max_delta = 0`)
+with `QWEN4_PIN_DYNAMIC=0` *and* `=1`, including the mid-prefill system
+snapshot, the turn-snapshot restore and the slot-0 divergent branch.
+
+### Stage 1/2 — held-out hit rate and clean A/B
+
+Hit rate (`--profile-stages`, 128 decode tokens):
+
+| ctx | env | prose | code | math | mean |
+|---|---|---|---|---|---|
+| 4096 | static | 39.4 | 21.3 | 27.7 | 29.5 |
+| 4096 | **dynamic K=8** | **64.5** | **59.1** | **65.0** | **62.9** |
+| 32768 | static | 35.9 | 20.7 | 29.0 | 28.5 |
+| 32768 | **dynamic K=8** | **66.4** | **57.5** | **64.1** | **62.7** |
+
+Clean A/B (interleaved, no `nvidia-smi` sampler — a polling thread adds CPU
+contention that unfairly penalises the CPU-heavy static path), steady-state
+decode `tok/s`, `ctx=4096`, 128 tokens:
+
+| prompt | static | dyn K=8 | dyn K=2 |
+|---|---|---|---|
+| prose | 25.03 | 25.88 | **26.14** |
+| code | 23.19 | 25.82 | **25.88** |
+| math | 24.33 | 25.66 | **26.07** |
+| **mean** | **24.18** | **25.79** | **26.03** |
+
+`cpu_moe` drops 15.7–19.9 ms → 7.4–7.8 ms; `sync_ms` (the per-layer packet
+DtoH, which now waits behind the GPU-side pinned-expert work) rises 13.5–14.0 →
+16.0–18.9 ms. `ctx=32768` shows the same shape (static 20.3–25.0, K=8 25.7–25.8,
+K=2 23.9–26.1 tok/s).
+
+Memory (`nvidia-smi` @100 ms + `/proc/<pid>/status`): peak VRAM **3,292 MiB**
+(4k) / **3,644 MiB** (32k) — identical to static, `+0 MiB`; `RssAnon` 13,495 MiB,
+`RssFile` 104 MiB, `VmSwap` **0 kB**.
+
+### Reading the result
+
+The cache does what the simulator said it would — mean held-out coverage
+doubles, 29.5 % → 62.9 %, and most tokens now have 0–3 CPU misses instead of
+4–8 — but the **quiet-host** decode gain is only ~+7 % mean (+11–21 % on code),
+because pinned work shifts from the (overlapped) 6-thread CPU path onto the GPU,
+which is already the critical path at ~0.7 ms/layer. `K=2` is the quiet-host
+optimum (fewer swaps, better CPU/GPU balance); `K=8` maximises hit rate and is
+the better choice when the host is contended — the same table measured *with* a
+100 ms `nvidia-smi` sampler (i.e. with external CPU load) gave static
+21.8/20.0/20.9 → dynamic 23.3/25.3/25.3 tok/s (+7–27 %), which is the real
+regime for a desktop running a browser.
+
+Default stays `QWEN4_PIN_DYNAMIC=0`; enable with
+`QWEN4_PIN_DYNAMIC=1 QWEN4_DYN_K=2` on a quiet host, `=8` under load.
+
+### Gates
+
+`tools/tests/test_gguf.py` 22/22 · `make gate0` 170/170 · `make driver` G1.1
+(libcuda-only) · `./build/gpu_parity all` PASS · `make determinism` bit-identical.
+`QWEN4_PIN_DYNAMIC=0` reproduces the pre-C2 token stream exactly; `=1` is
+bit-identical across independent runs.

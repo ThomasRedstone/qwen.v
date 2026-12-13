@@ -268,6 +268,7 @@ pub mut:
 	// field is a fixed array and route_record only does integer arithmetic.
 	route_enabled bool
 	route_hist    [n_layers][n_experts]u64
+	route_trace   bool // QWEN4_ROUTE_TRACE=1: print one RTRACE line per (token, layer)
 	// per-layer ring of the last 4 tokens' top-8 expert ids
 	route_win     [n_layers][4][top_k]i32
 	route_win_pos [n_layers]u8
@@ -287,6 +288,37 @@ pub mut:
 	d_pin_pool u64
 	// pin_slot[l][e] = pinned slot index, or -1 when the expert stays in host RAM.
 	pin_slot  [n_layers][n_experts]i32
+	// ---- C2 dynamic async cache (opt-in via QWEN4_PIN_DYNAMIC=1) ----
+	dyn_on      bool
+	dyn_stg     voidptr // pinned staging, 2 rings x dyn_k x expert_stride
+	dyn_stg2    voidptr // second ring (alternates per token, avoids copy/h2d races)
+	dyn_par     int    // current staging ring
+	dyn_dsw     voidptr // dedicated swap stream (keeps packet DtoH off this traffic)
+	dyn_ev_ring [2]voidptr // staging-ring completion events (recorded on dsw)
+	dyn_ev_moe  voidptr // recorded on compute at the end of a token
+	dyn_ev_swap voidptr // recorded on dsw after the token's swaps are queued
+	dyn_pending bool
+	dyn_tick    u32
+	dyn_swaps   u64
+	dyn_freq    [n_layers][n_experts]u32 // hits inside the last dyn_w tokens
+	dyn_last    [n_layers][n_experts]u32 // last dyn_tick that routed this expert
+	dyn_win     [dyn_w][n_layers][top_k]i16 // ring of recent routings (-1 = empty)
+	dyn_owner     [dyn_max_slots]i16 // slot -> owning layer (-1 = unused)
+	dyn_slot_exp  [dyn_max_slots]i16 // slot -> resident expert
+	dyn_init_exp  [dyn_max_slots]i16 // boot slot -> expert, for RESET
+	dyn_nslots  [n_layers]i32
+	dyn_pl      [dyn_k]i32 // pending swap: layer / candidate expert / victim slot
+	dyn_pe      [dyn_k]i32
+	dyn_ps      [dyn_k]i32
+	dyn_pn      int
+	dyn_kcap    int // swaps/token cap (QWEN4_DYN_K, default dyn_k)
+	dyn_prop_l  [n_layers]i32 // per-token proposal (-1 = none)
+	dyn_prop_e  [n_layers]i32
+	dyn_prop_s  [n_layers]i32
+	dyn_prop_pr [n_layers]u32 // priority = last-seen tick
+	dyn_prop_f  [n_layers]u32 // window hits
+	dyn_warmc   [n_layers][n_experts]u32 // prefill routing counts for the warm burst
+	dyn_warm_tok int
 	// 64 KiB tail views for single-token decode GPU MoE.
 	d_dec_x_q8k   u64
 	d_dec_gate    u64
@@ -362,6 +394,13 @@ pub fn (mut m Model) destroy() {
 const pin_headroom_bytes = u64(384) * 1024 * 1024
 const pin_tail_bytes = u64(65536)
 const pin_default_max = 1440
+
+// C2 dynamic cache (QWEN4_PIN_DYNAMIC=1): K swaps/token, W-token window, 2-hit
+// promotion, 160-expert warm burst after a long cold prefill.
+const dyn_k = 8
+const dyn_w = 32
+const dyn_warm = 160
+const dyn_max_slots = 1440 // pin_default_max: slot indices are global, not per layer
 
 fn (m &Model) pin_enabled() bool {
 	return m.n_pinned > 0
@@ -455,8 +494,483 @@ fn pin_assign(hist []u64) []int {
 // Post-Arena dynamic sizing + boot upload. Safe to call on any artifact: it
 // cleanly disables itself (n_pinned == 0) when there is no pin source, the
 // experts are not Q3_K, the env disables it, or spare VRAM is insufficient.
+// ------------------------------------------------- C2 dynamic expert cache
+//
+// Opt-in (QWEN4_PIN_DYNAMIC=1). Deterministic sliding-window promotion: an
+// expert becomes a candidate after >= 2 hits inside the last dyn_w tokens; at
+// the end of each token at most dyn_k proposals (one per layer) are staged into
+// pinned host memory and copied asynchronously into the victim VRAM slots on
+// dma_stream. The swap schedule depends only on routing ids and the token index
+// — never on wall-clock event status — so two runs are bit-identical.
+
+fn (mut m Model) dyn_init_cache() ! {
+	for s in 0 .. dyn_max_slots {
+		m.dyn_owner[s] = -1
+		m.dyn_slot_exp[s] = -1
+		m.dyn_init_exp[s] = -1
+	}
+	for l in 0 .. n_layers {
+		mut n := 0
+		for e in 0 .. n_experts {
+			s := int(m.pin_slot[l][e])
+			if s >= 0 && s < dyn_max_slots {
+				m.dyn_owner[s] = i16(l)
+				m.dyn_slot_exp[s] = i16(e)
+				m.dyn_init_exp[s] = i16(e)
+				n++
+			}
+		}
+		m.dyn_nslots[l] = i32(n)
+	}
+	for w in 0 .. dyn_w {
+		for l in 0 .. n_layers {
+			for j in 0 .. top_k {
+				m.dyn_win[w][l][j] = -1
+			}
+		}
+	}
+	m.dyn_stg = m.drv.host_alloc(u64(2 * dyn_k) * u64(m.arena.expert_stride), 0)!
+	m.dyn_stg2 = unsafe { voidptr(u64(m.dyn_stg) + u64(dyn_k) * u64(m.arena.expert_stride)) }
+	m.dyn_par = 0
+	m.dyn_dsw = m.drv.stream_create()!
+	m.dyn_ev_moe = m.drv.event_create()!
+	m.dyn_ev_swap = m.drv.event_create()!
+	m.dyn_ev_ring[0] = m.drv.event_create()!
+	m.dyn_ev_ring[1] = m.drv.event_create()!
+	// Seed both ring events on the (empty) swap stream so the reuse syncs below
+	// are always valid and return immediately on the first two tokens.
+	m.drv.event_record(m.dyn_ev_ring[0], m.dyn_dsw)!
+	m.drv.event_record(m.dyn_ev_ring[1], m.dyn_dsw)!
+}
+
+// Commit the previous token's swaps (stream-ordered, no polling).
+fn (mut m Model) dyn_commit() ! {
+	if !m.dyn_pending {
+		return
+	}
+	m.drv.stream_wait_event(m.compute, m.dyn_ev_swap)!
+	for j in 0 .. m.dyn_pn {
+		l := int(m.dyn_pl[j])
+		e := int(m.dyn_pe[j])
+		s := int(m.dyn_ps[j])
+		old := int(m.dyn_slot_exp[s])
+		if old >= 0 {
+			m.pin_slot[l][old] = -1
+		}
+		m.pin_slot[l][e] = i32(s)
+		m.dyn_slot_exp[s] = i16(e)
+	}
+	m.dyn_swaps += u64(m.dyn_pn)
+	m.dyn_pn = 0
+	m.dyn_pending = false
+}
+
+fn (mut m Model) dyn_token_begin() ! {
+	if !m.dyn_on {
+		return
+	}
+	m.dyn_commit()!
+	m.dyn_tick++
+	ws := int(m.dyn_tick % u32(dyn_w))
+	for l in 0 .. n_layers {
+		for j in 0 .. top_k {
+			e := int(m.dyn_win[ws][l][j])
+			if e >= 0 && m.dyn_freq[l][e] > 0 {
+				m.dyn_freq[l][e]--
+			}
+			m.dyn_win[ws][l][j] = -1
+		}
+		m.dyn_prop_l[l] = -1
+	}
+}
+
+// Observe one layer's routing and compute that layer's single best proposal.
+fn (mut m Model) dyn_observe(l int, ids &i32) {
+	if !m.dyn_on {
+		return
+	}
+	ws := int(m.dyn_tick % u32(dyn_w))
+	for j in 0 .. top_k {
+		e := int(unsafe { ids[j] })
+		m.dyn_win[ws][l][j] = i16(e)
+		m.dyn_freq[l][e]++
+		m.dyn_last[l][e] = m.dyn_tick
+	}
+	if m.dyn_nslots[l] == 0 {
+		return
+	}
+	mut cand := -1
+	mut cl := u32(0)
+	mut cf := u32(0)
+	for e in 0 .. n_experts {
+		if m.pin_slot[l][e] >= 0 {
+			continue
+		}
+		f := m.dyn_freq[l][e]
+		if f < 2 {
+			continue
+		}
+		ls := m.dyn_last[l][e]
+		if cand < 0 || ls > cl || (ls == cl && (f > cf || (f == cf && e < cand))) {
+			cand = e
+			cl = ls
+			cf = f
+		}
+	}
+	if cand < 0 {
+		return
+	}
+	mut vic := -1
+	mut vslot := -1
+	mut vl := u32(0xFFFFFFFF)
+	mut vf := u32(0xFFFFFFFF)
+	for s in 0 .. dyn_max_slots {
+		if int(m.dyn_owner[s]) != l {
+			continue
+		}
+		e := int(m.dyn_slot_exp[s])
+		if e < 0 {
+			continue
+		}
+		ls := m.dyn_last[l][e]
+		f := m.dyn_freq[l][e]
+		if vic < 0 || ls < vl || (ls == vl && (f < vf || (f == vf && e < vic))) {
+			vic = e
+			vslot = s
+			vl = ls
+			vf = f
+		}
+	}
+	if vic < 0 || cf <= vf {
+		return
+	}
+	m.dyn_prop_l[l] = i32(l)
+	m.dyn_prop_e[l] = i32(cand)
+	m.dyn_prop_s[l] = i32(vslot)
+	m.dyn_prop_pr[l] = cl
+	m.dyn_prop_f[l] = cf
+}
+
+// Select this token's swap batch and mark the MoE completion point. The upload
+// (host memcpy + H2D) is deferred to dyn_upload() so it overlaps the head stage
+// instead of stalling the GPU while the CPU copies 8 expert blobs.
+fn (mut m Model) dyn_select() ! {
+	if !m.dyn_on || m.dyn_kcap <= 0 {
+		return
+	}
+	mut idx := []int{cap: n_layers}
+	for l in 0 .. n_layers {
+		if m.dyn_prop_l[l] >= 0 {
+			idx << l
+		}
+	}
+	if idx.len == 0 {
+		return
+	}
+	mut chosen := []int{cap: dyn_k}
+	for chosen.len < m.dyn_kcap && chosen.len < idx.len {
+		mut best := -1
+		for l in idx {
+			if l in chosen {
+				continue
+			}
+			if best < 0 {
+				best = l
+				continue
+			}
+			if m.dyn_prop_pr[l] > m.dyn_prop_pr[best]
+				|| (m.dyn_prop_pr[l] == m.dyn_prop_pr[best]
+				&& (m.dyn_prop_f[l] > m.dyn_prop_f[best]
+				|| (m.dyn_prop_f[l] == m.dyn_prop_f[best] && l < best))) {
+				best = l
+			}
+		}
+		chosen << best
+	}
+	m.drv.event_record(m.dyn_ev_moe, m.compute)!
+	m.dyn_pn = 0
+	for j, l in chosen {
+		m.dyn_pl[j] = i32(l)
+		m.dyn_pe[j] = i32(int(m.dyn_prop_e[l]))
+		m.dyn_ps[j] = i32(int(m.dyn_prop_s[l]))
+		m.dyn_pn++
+	}
+}
+
+// Copy the selected experts into pinned staging and queue the H2D swaps. Called
+// after the head kernels are enqueued: the copy runs on the CPU while the GPU
+// executes the head, and dma only has to wait for the MoE kernels (ev_moe).
+fn (mut m Model) dyn_upload() ! {
+	if !m.dyn_on || m.dyn_pn == 0 {
+		return
+	}
+	stride := u64(m.arena.expert_stride)
+	lstride := i64(n_experts) * i64(stride)
+	// Reuse-safe staging: the ring we are about to overwrite was last read by the
+	// batch two tokens ago; sync that ring's event (normally already complete).
+	p := m.dyn_par
+	m.drv.event_sync(m.dyn_ev_ring[p])!
+	ring := if p == 0 { m.dyn_stg } else { m.dyn_stg2 }
+	// The swap stream only needs to wait for this token's MoE kernels, nothing
+	// else (the packet DtoH stays on `dma` and is unaffected).
+	m.drv.stream_wait_event(m.dyn_dsw, m.dyn_ev_moe)!
+	for j in 0 .. m.dyn_pn {
+		l := int(m.dyn_pl[j])
+		e := int(m.dyn_pe[j])
+		s := int(m.dyn_ps[j])
+		src := unsafe {
+			voidptr(u64(m.arena.h_experts) + u64(i64(l) * lstride) + u64(e) * stride)
+		}
+		dst := unsafe { voidptr(u64(ring) + u64(j) * stride) }
+		// 4-thread AVX2 copy: a single-threaded memcpy sustains only ~2.5 GB/s
+		// from the 13 GiB pool, which would land this 8-expert stage on the CPU
+		// critical path (~4 ms/token).
+		if C.avx2_moe_copy(m.cpu_pool, dst, src, stride, 1, 4) != 0 {
+			return error('dyn_upload copy failed')
+		}
+		m.drv.memcpy_htod_async(m.d_pin_pool + u64(s) * stride, dst, stride, m.dyn_dsw)!
+	}
+	m.drv.event_record(m.dyn_ev_ring[p], m.dyn_dsw)!
+	m.drv.event_record(m.dyn_ev_swap, m.dyn_dsw)!
+	m.dyn_par = 1 - p
+	m.dyn_pending = true
+}
+
+// Blocking batch upload used by the warm burst and RESET.
+fn (mut m Model) dyn_upload_batch(mut ls []int, mut es []int, mut ss []int) ! {
+	if ls.len == 0 {
+		return
+	}
+	stride := u64(m.arena.expert_stride)
+	lstride := i64(n_experts) * i64(stride)
+	// Ring 0 may be mid-flight from the last decode token; wait before reusing it
+	// (and make sure this token's pending swap maps are folded in first).
+	m.dyn_commit()!
+	m.drv.event_sync(m.dyn_ev_ring[0])!
+	for j in 0 .. ls.len {
+		src := unsafe {
+			voidptr(u64(m.arena.h_experts) + u64(i64(ls[j]) * lstride) + u64(es[j]) * stride)
+		}
+		dst := unsafe { voidptr(u64(m.dyn_stg) + u64(j) * stride) }
+		if C.avx2_moe_copy(m.cpu_pool, dst, src, stride, 1, 4) != 0 {
+			return error('dyn_upload_batch copy failed')
+		}
+		m.drv.memcpy_htod_async(m.d_pin_pool + u64(ss[j]) * stride, dst, stride, m.dyn_dsw)!
+	}
+	m.drv.event_record(m.dyn_ev_ring[0], m.dyn_dsw)!
+	m.drv.stream_sync(m.dyn_dsw)!
+	for j in 0 .. ls.len {
+		s := ss[j]
+		// Drop the evicted expert's pin_slot entry: the slot now holds a
+		// different expert, so leaving the old id mapped to it would make the
+		// engine run the wrong weights for every later routing of that expert.
+		ol := int(m.dyn_owner[s])
+		old := int(m.dyn_slot_exp[s])
+		if ol >= 0 && old >= 0 && old != es[j] {
+			m.pin_slot[ol][old] = -1
+		}
+		m.pin_slot[ls[j]][es[j]] = i32(s)
+		m.dyn_slot_exp[s] = i16(es[j])
+	}
+	ls.clear()
+	es.clear()
+	ss.clear()
+}
+
+// Promote up to dyn_warm experts seen in the prefill routing, evicting the
+// residents with the lowest prefill count. Runs once after a cold prefill.
+fn (mut m Model) dyn_apply_warm() ! {
+	if !m.dyn_on || m.dyn_warm_tok == 0 {
+		return
+	}
+	mut keys := []u64{cap: 4096}
+	for l in 0 .. n_layers {
+		for e in 0 .. n_experts {
+			c := m.dyn_warmc[l][e]
+			if c >= 2 && m.pin_slot[l][e] < 0 {
+				keys << (u64(c) << 16) | (u64(255 - l) << 8) | u64(255 - e)
+			}
+		}
+	}
+	keys.sort()
+	mut ls := []int{}
+	mut es := []int{}
+	mut ss := []int{}
+	// Slots already chosen as a victim in this pass. Batches flush every dyn_k
+	// promotions, so without this a second candidate in the same batch could pick
+	// the same slot and overwrite the first upload.
+	mut used := []int{cap: dyn_warm}
+	mut promoted := 0
+	for i := keys.len - 1; i >= 0 && promoted < dyn_warm; i-- {
+		l := 255 - int((keys[i] >> 8) & 0xFF)
+		e := 255 - int(keys[i] & 0xFF)
+		if m.pin_slot[l][e] >= 0 || m.dyn_nslots[l] == 0 {
+			continue
+		}
+		mut vic := -1
+		mut vslot := -1
+		mut vc := u32(0xFFFFFFFF)
+		for s in 0 .. dyn_max_slots {
+			if int(m.dyn_owner[s]) != l {
+				continue
+			}
+			if used.contains(s) {
+				continue
+			}
+			x := int(m.dyn_slot_exp[s])
+			if x < 0 {
+				continue
+			}
+			xc := m.dyn_warmc[l][x]
+			if vic < 0 || xc < vc || (xc == vc && x < vic) {
+				vic = x
+				vslot = s
+				vc = xc
+			}
+		}
+		if vic < 0 || m.dyn_warmc[l][e] <= vc {
+			continue
+		}
+		used << vslot
+		ls << l
+		es << e
+		ss << vslot
+		promoted++
+		if ls.len == dyn_k {
+			m.dyn_upload_batch(mut ls, mut es, mut ss)!
+		}
+	}
+	m.dyn_upload_batch(mut ls, mut es, mut ss)!
+	for l in 0 .. n_layers {
+		for e in 0 .. n_experts {
+			m.dyn_warmc[l][e] = 0
+		}
+	}
+	m.dyn_warm_tok = 0
+}
+
+// Restore the calibration layout, re-uploading only slots whose resident expert
+// changed (so RESET stays fast and bit-exact).
+fn (mut m Model) dyn_reset() ! {
+	if !m.dyn_on {
+		return
+	}
+	// Commit (don't discard) any in-flight swap so the reset diff sees the true
+	// residency; a dropped-but-uploaded slot would leave stale weights resident.
+	m.dyn_commit()!
+	m.drv.stream_sync(m.dyn_dsw)!
+	m.dyn_pn = 0
+	m.drv.stream_wait_event(m.compute, m.dyn_ev_swap)!
+	mut ls := []int{}
+	mut es := []int{}
+	mut ss := []int{}
+	for s in 0 .. dyn_max_slots {
+		l := int(m.dyn_owner[s])
+		if l < 0 {
+			continue
+		}
+		cur := int(m.dyn_slot_exp[s])
+		ini := int(m.dyn_init_exp[s])
+		if cur != ini && ini >= 0 {
+			ls << l
+			es << ini
+			ss << s
+			if ls.len == dyn_k {
+				m.dyn_upload_batch(mut ls, mut es, mut ss)!
+			}
+		}
+	}
+	m.dyn_upload_batch(mut ls, mut es, mut ss)!
+	// Rebuild pin_slot from the boot layout.
+	for l in 0 .. n_layers {
+		for e in 0 .. n_experts {
+			m.pin_slot[l][e] = -1
+		}
+	}
+	for s in 0 .. dyn_max_slots {
+		l := int(m.dyn_owner[s])
+		if l < 0 {
+			continue
+		}
+		ini := int(m.dyn_init_exp[s])
+		m.dyn_slot_exp[s] = i16(ini)
+		if ini >= 0 {
+			m.pin_slot[l][ini] = i32(s)
+		}
+	}
+	for l in 0 .. n_layers {
+		for e in 0 .. n_experts {
+			m.dyn_freq[l][e] = 0
+			m.dyn_last[l][e] = 0
+			m.dyn_warmc[l][e] = 0
+			m.dyn_prop_l[l] = -1
+		}
+	}
+	for w in 0 .. dyn_w {
+		for l in 0 .. n_layers {
+			for j in 0 .. top_k {
+				m.dyn_win[w][l][j] = -1
+			}
+		}
+	}
+	m.dyn_tick = 0
+	m.dyn_warm_tok = 0
+}
+
+// Restore the dynamic state captured in a prefix snapshot. VRAM slots are
+// re-uploaded only where the resident expert differs, so restoring is still a
+// one-shot DMA burst rather than a full slab reload.
+fn (mut m Model) dyn_restore_from(snap &PrefixSnapshot) ! {
+	// Fold any in-flight swap into the host-side maps before comparing against
+	// the snapshot; otherwise the pending H2D would land in VRAM while the map
+	// still claims the evicted expert (VRAM and slot_map must never diverge).
+	m.dyn_commit()!
+	m.drv.stream_sync(m.dyn_dsw)!
+	m.dyn_pn = 0
+	mut ls := []int{}
+	mut es := []int{}
+	mut ss := []int{}
+	for s in 0 .. dyn_max_slots {
+		l := int(m.dyn_owner[s])
+		if l < 0 {
+			continue
+		}
+		want := int(snap.dyn_slot_exp[s])
+		have := int(m.dyn_slot_exp[s])
+		if want != have && want >= 0 {
+			ls << l
+			es << want
+			ss << s
+			if ls.len == dyn_k {
+				m.dyn_upload_batch(mut ls, mut es, mut ss)!
+			}
+		}
+	}
+	m.dyn_upload_batch(mut ls, mut es, mut ss)!
+	m.dyn_tick = snap.dyn_tick
+	m.dyn_freq = snap.dyn_freq
+	m.dyn_last = snap.dyn_last
+	m.dyn_win = snap.dyn_win
+	m.dyn_slot_exp = snap.dyn_slot_exp
+	m.dyn_warmc = snap.dyn_warmc
+	m.dyn_warm_tok = snap.dyn_warm_tok
+	for l in 0 .. n_layers {
+		for e in 0 .. n_experts {
+			m.pin_slot[l][e] = -1
+		}
+	}
+	for s in 0 .. dyn_max_slots {
+		l := int(m.dyn_owner[s])
+		e := int(m.dyn_slot_exp[s])
+		if l >= 0 && e >= 0 {
+			m.pin_slot[l][e] = i32(s)
+		}
+	}
+}
+
 pub fn (mut m Model) setup_pinning(core string) ! {
 	a := m.arena
+	m.dyn_on = os.getenv('QWEN4_PIN_DYNAMIC') == '1'
 	for l in 0 .. n_layers {
 		for e in 0 .. n_experts {
 			m.pin_slot[l][e] = -1
@@ -553,6 +1067,20 @@ pub fn (mut m Model) setup_pinning(core string) ! {
 		m.pin_slot[l][e] = i32(s)
 	}
 	m.n_pinned = n_pin
+	if m.dyn_on {
+		// QWEN4_DYN_K caps swaps/token (0 disables swapping but keeps the
+		// machinery warm for A/B; default is dyn_k=8).
+		mut kc := dyn_k
+		kv := os.getenv('QWEN4_DYN_K')
+		if kv != '' {
+			n := kv.int()
+			if n >= 0 && n <= dyn_k {
+				kc = n
+			}
+		}
+		m.dyn_kcap = kc
+		m.dyn_init_cache()!
+	}
 	up_s := f64(C.qw4_now_us() - t0) / 1e6
 	free_rem := (free_b - pool_bytes) / (1024 * 1024)
 	println('pin: n=${n_pin}/${n_layers * n_experts} (${f64(n_pin) * f64(stride) / (1024.0 * 1024.0):.1f} MiB, free_rem=${free_rem} MiB, upload=${up_s:.2f}s)')
@@ -905,6 +1433,19 @@ fn (mut m Model) route_record(l int, ids &i32) {
 	if l == 0 {
 		m.route_tokens++ // one token = one pass through all 40 layers
 	}
+	// Measurement hook (Stage-0 trace dumps): one line per (token, layer) with the
+	// exact top-k expert ids. Off unless QWEN4_ROUTE_TRACE=1, so it never runs on a
+	// measured path.
+	if m.route_trace {
+		mut sb := strings.new_builder(64)
+		for e in 0 .. top_k {
+			if e > 0 {
+				sb.write_string(',')
+			}
+			sb.write_string('${unsafe { ids[e] }}')
+		}
+		println('RTRACE ${m.route_tokens} ${l} ${sb.str()}')
+	}
 	filled := int(m.route_win_n[l])
 	// Distinct experts across the M most recent tokens, for M = 2,3,4.
 	mut uniq := [4 * top_k]i32{}
@@ -986,6 +1527,7 @@ fn (mut m Model) reset_route() {
 		m.route_m4[l] = 0
 	}
 	m.route_tokens = 0
+	m.route_trace = os.getenv('QWEN4_ROUTE_TRACE') == '1'
 }
 
 // Write the 40x256 hit histogram and the per-layer mean distinct-expert counts
@@ -1093,6 +1635,9 @@ fn (mut m Model) run_moe(l int, x_in u64) ! {
 	C.qw4_packet_experts(a.h_moe_pkt, unsafe { &rids[0] }, unsafe { &rws[0] })
 	if m.route_enabled {
 		m.route_record(l, unsafe { &rids[0] })
+	}
+	if m.dyn_on {
+		m.dyn_observe(l, unsafe { &rids[0] })
 	}
 	layer_stride := i64(n_experts) * i64(a.expert_stride)
 	layer_exp := unsafe { voidptr(u64(a.h_experts) + u64(i64(l) * layer_stride)) }
@@ -1377,6 +1922,7 @@ pub fn (mut m Model) forward_token(token_id u32, temperature f32) !u32 {
 	if m.pos >= m.arena.plan.ctx {
 		return error('context limit reached (${m.arena.plan.ctx})')
 	}
+	m.dyn_token_begin()!
 	sc := m.arena.scratch
 	a := m.arena
 	layer := a.d_dense
@@ -1436,11 +1982,15 @@ pub fn (mut m Model) forward_token(token_id u32, temperature f32) !u32 {
 	}
 
 	// final HC mixer collapse -> 2048 vector, then untied LM head
+	m.dyn_select()!
 	t_head := C.qw4_now_us()
 	m.hc_final()!
 	m.quant(sc.x_out, d_model)!
 	m.gemv(a.d_lm_head, sc.q8_buf, sc.d8_buf, d_model, vocab, sc.logits)!
 	m.prof_head_us += m.mark(t_head)!
+	// Overlap the swap copies with the head: the GPU is busy with the 248k-row
+	// LM head while the CPU stages the 8 expert blobs and dma stream drains them.
+	m.dyn_upload()!
 
 	m.pos++
 
@@ -1747,6 +2297,19 @@ fn (mut m Model) pf_moe(l int, n int) ! {
 	packets_host := a.h_prefill_stg
 	m.drv.memcpy_dtoh_async(packets_host, pv.moe_pkt_dev, u64(n) * 2624, m.compute)!
 	m.drv.stream_sync(m.compute)!
+	if m.dyn_on {
+		// Warm-start counts (prompt routing), consumed once after the prefill.
+		mut dids := [top_k]i32{}
+		mut dws := [top_k]f32{}
+		for t in 0 .. n {
+			C.qw4_packet_experts(unsafe { voidptr(u64(packets_host) + u64(t) * 2624) },
+				unsafe { &dids[0] }, unsafe { &dws[0] })
+			for j in 0 .. top_k {
+				m.dyn_warmc[l][int(dids[j])]++
+			}
+		}
+		m.dyn_warm_tok += n
+	}
 	// Router telemetry is decode-only on purpose: `route_cal.json` calibrates the
 	// pin set for generated tokens, so prompt tokens are deliberately excluded
 	// here (they are recorded by `forward_token` when a caller decodes them
@@ -1834,6 +2397,56 @@ fn (mut m Model) pf_moe_gpu_fill(l int, n int, layer_exp u64, packets_host voidp
 	exp_stride := u64(a.expert_stride)
 	gu := u64(d_ff) * u64(d_model / 256) * 110
 
+	// Dynamic pinning rewrites the pin set between runs (warm bursts fire at chunk
+	// boundaries), so the expert issue order must not depend on residency: issue
+	// every active expert in ascending id order whether it is resident or streamed.
+	// The gemm reads the same bytes either way, making prefill bit-identical across
+	// pin layouts (required by the prefix-cache selftest with QWEN4_PIN_DYNAMIC=1).
+	if m.dyn_on {
+		mut j := 0
+		for e in 0 .. 256 {
+			cnt := counts[e]
+			if cnt == 0 {
+				continue
+			}
+			off := offsets[e]
+			tokp := pv.sorted_tok + u64(off) * 4
+			wp := pv.sorted_w + u64(off) * 4
+			slot := if m.n_pinned > 0 { m.pin_slot[l][e] } else { i32(-1) }
+			if slot >= 0 {
+				wb := m.d_pin_pool + u64(int(slot)) * exp_stride
+				m.pf_expert_gemms(wb, gu, cnt, tokp, wp)!
+				continue
+			}
+			s := j & 1
+			hstg := if s == 0 {
+				a.h_prefill_stg
+			} else {
+				unsafe { voidptr(u64(a.h_prefill_stg) + exp_stride) }
+			}
+			dstg := if s == 0 { a.scratch.prefill_exp0 } else { a.scratch.prefill_exp1 }
+			if j >= 2 {
+				m.drv.event_sync(m.pf_ev_h2d[s])! // dma finished reading h_stg[s] (j-2)
+			}
+			blob := unsafe { voidptr(layer_exp + u64(e) * exp_stride) }
+			rcc := C.avx2_moe_copy(m.cpu_pool, hstg, blob, exp_stride, 1, 4)
+			if rcc != 0 {
+				return error('avx2_moe_copy failed on pf_moe (rc=${rcc})')
+			}
+			if j >= 2 {
+				m.drv.stream_wait_event(m.dma, m.pf_ev_comp[s])! // slot free once compute(j-2) done
+			}
+			m.drv.memcpy_htod_async(dstg, hstg, exp_stride, m.dma)!
+			m.drv.event_record(m.pf_ev_h2d[s], m.dma)!
+			m.drv.stream_wait_event(m.compute, m.pf_ev_h2d[s])!
+			m.pf_expert_gemms(dstg, gu, cnt, tokp, wp)!
+			m.drv.event_record(m.pf_ev_comp[s], m.compute)!
+			j++
+		}
+		m.drv.stream_sync(m.compute)!
+		return
+	}
+
 	// Pass 1: pinned experts run straight from d_pin_pool on compute_stream, with
 	// zero PCIe traffic and zero staging. The CPU then stages the first unpinned
 	// expert while these kernels execute.
@@ -1851,15 +2464,7 @@ fn (mut m Model) pf_moe_gpu_fill(l int, n int, layer_exp u64, packets_host voidp
 			wb := m.d_pin_pool + u64(int(slot)) * exp_stride
 			tokp := pv.sorted_tok + u64(off) * 4
 			wp := pv.sorted_w + u64(off) * 4
-			gy := u32(cdiv(cnt, 8))
-			m.kt.qwen4_gemm_q3k(m.drv, u32(cdiv(d_ff, 8)), gy, 1, 256, 1, 1, 0, m.compute, wb,
-				pv.x_q8k, tokp, u64(0), u64(0), cnt, d_model, d_ff, pv.gate_out, 0)!
-			m.kt.qwen4_gemm_q3k(m.drv, u32(cdiv(d_ff, 8)), gy, 1, 256, 1, 1, 0, m.compute, wb + gu,
-				pv.x_q8k, tokp, u64(0), u64(0), cnt, d_model, d_ff, pv.up_out, 0)!
-			m.kt.qwen4_swiglu_quant_q8k(m.drv, u32(cdiv(d_ff, 256)), u32(cnt), 1, 256, 1, 1, 0,
-				m.compute, pv.gate_out, pv.up_out, pv.mid_q8k, cnt, d_ff)!
-			m.kt.qwen4_gemm_q3k(m.drv, u32(cdiv(d_model, 8)), gy, 1, 256, 1, 1, 0, m.compute, wb +
-				2 * gu, pv.mid_q8k, u64(0), tokp, wp, cnt, d_ff, d_model, pv.ydelta_dev, 1)!
+			m.pf_expert_gemms(wb, gu, cnt, tokp, wp)!
 		}
 	}
 
@@ -1893,19 +2498,26 @@ fn (mut m Model) pf_moe_gpu_fill(l int, n int, layer_exp u64, packets_host voidp
 		m.drv.stream_wait_event(m.compute, m.pf_ev_h2d[s])!
 		tokp := pv.sorted_tok + u64(off) * 4
 		wp := pv.sorted_w + u64(off) * 4
-		gy := u32(cdiv(cnt, 8))
-		m.kt.qwen4_gemm_q3k(m.drv, u32(cdiv(d_ff, 8)), gy, 1, 256, 1, 1, 0, m.compute, dstg,
-			pv.x_q8k, tokp, u64(0), u64(0), cnt, d_model, d_ff, pv.gate_out, 0)!
-		m.kt.qwen4_gemm_q3k(m.drv, u32(cdiv(d_ff, 8)), gy, 1, 256, 1, 1, 0, m.compute, dstg + gu,
-			pv.x_q8k, tokp, u64(0), u64(0), cnt, d_model, d_ff, pv.up_out, 0)!
-		m.kt.qwen4_swiglu_quant_q8k(m.drv, u32(cdiv(d_ff, 256)), u32(cnt), 1, 256, 1, 1, 0,
-			m.compute, pv.gate_out, pv.up_out, pv.mid_q8k, cnt, d_ff)!
-		m.kt.qwen4_gemm_q3k(m.drv, u32(cdiv(d_model, 8)), gy, 1, 256, 1, 1, 0, m.compute, dstg +
-			2 * gu, pv.mid_q8k, u64(0), tokp, wp, cnt, d_ff, d_model, pv.ydelta_dev, 1)!
+		m.pf_expert_gemms(dstg, gu, cnt, tokp, wp)!
 		m.drv.event_record(m.pf_ev_comp[s], m.compute)!
 		j++
 	}
 	m.drv.stream_sync(m.compute)!
+}
+
+// One active expert's gate/up/SiLU/down gemms on compute_stream. Ordering and
+// launch shape must match the decode path so prefill stays bit-comparable.
+fn (mut m Model) pf_expert_gemms(wb u64, gu u64, cnt int, tokp u64, wp u64) ! {
+	pv := m.arena.prefill
+	gy := u32(cdiv(cnt, 8))
+	m.kt.qwen4_gemm_q3k(m.drv, u32(cdiv(d_ff, 8)), gy, 1, 256, 1, 1, 0, m.compute, wb,
+		pv.x_q8k, tokp, u64(0), u64(0), cnt, d_model, d_ff, pv.gate_out, 0)!
+	m.kt.qwen4_gemm_q3k(m.drv, u32(cdiv(d_ff, 8)), gy, 1, 256, 1, 1, 0, m.compute, wb + gu,
+		pv.x_q8k, tokp, u64(0), u64(0), cnt, d_model, d_ff, pv.up_out, 0)!
+	m.kt.qwen4_swiglu_quant_q8k(m.drv, u32(cdiv(d_ff, 256)), u32(cnt), 1, 256, 1, 1, 0,
+		m.compute, pv.gate_out, pv.up_out, pv.mid_q8k, cnt, d_ff)!
+	m.kt.qwen4_gemm_q3k(m.drv, u32(cdiv(d_model, 8)), gy, 1, 256, 1, 1, 0, m.compute, wb +
+		2 * gu, pv.mid_q8k, u64(0), tokp, wp, cnt, d_ff, d_model, pv.ydelta_dev, 1)!
 }
 
 // One chunk of <= pf_b tokens, laid out layer-major.
@@ -2044,6 +2656,9 @@ pub fn (mut m Model) prefill_chunk(ids []u32, temp f32) !u32 {
 		i += n
 	}
 	m.pos = start + ids.len
+	if m.dyn_on && ids.len >= 32 {
+		m.dyn_apply_warm()!
+	}
 	return last
 }
 
@@ -2725,6 +3340,7 @@ fn (mut m Model) reseed(seed u64) {
 
 fn (mut m Model) reset_session() ! {
 	reset_state(m.drv, m.arena)!
+	m.dyn_reset()!
 	m.pos = 0
 	m.last_tok = 0
 	m.ple_pending = false
