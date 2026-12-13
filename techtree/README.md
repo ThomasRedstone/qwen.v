@@ -72,25 +72,28 @@ decode_ms = 75.8
           + 1.5   # only when D1 and C1 are both taken
 ```
 
-`C1` alone is `-3.0 ms`; on top of `D1` it is only `-1.5 ms` because the linear K-quant
-`D1` path replaces the IQ3_S gate/up stream. `D1` is mutually exclusive with `B3`,
-`B4`, and `C3`; selecting `D1` removes those conflicts. `B5` (Phase 7a/7b) is a
-**measured** `-3.45 ms` and is included in every preset as shipped work.
+`C1` is now a measured dead end: 7c implemented the fusion/unroll and real streaming
+decode was neutral, so the old `-3.0 ms` and the C1/D1 interaction no longer apply.
+`D1` is mutually exclusive with `B3`, `B4`, and `C3`; selecting `D1` removes those
+conflicts. `B5` (Phase 7a/7b) is a **measured** `-3.45 ms` and is included in every
+preset as shipped work.
 
 Preset checks (validated by `validate.mjs`):
 
 | Path | Decode | Effort |
 | --- | ---: | ---: |
 | Baseline + A1 + A2 + 7a/7b | 72.35 ms / 13.8 tok/s | 4.7 d |
-| Quick-Win Polish | 67.2 ms / 14.9 tok/s | 8.2 d |
-| Max Zero-Copy GGUF (decode) | 53.4 ms / 18.7 tok/s | 29.2 d |
-| Linear RCO Endgame | 27.1 ms / 37.0 tok/s | 25.7 d |
+| Quick-Win Polish | 70.15 ms / 14.3 tok/s | 6.2 d |
+| Max Zero-Copy GGUF (decode) | 56.35 ms / 17.7 tok/s | 27.2 d |
+| Linear RCO Endgame | 28.55 ms / 35.0 tok/s | 23.7 d |
 
 Prefill/TTFT entries are mostly per-node research figures, not a combined model.
 `A1` is measured: 12.76→13.80 tok/s on a 256-token prompt. `A2` is measured too:
 warm TTFT **0.133 s vs 45.49 s cold** on a 512-token shared prefix, hit=99%, VRAM
 unchanged. `B5` is measured too: **−3.45 ms/tok** (7a −1.99, 7b −1.47), quiet decode
-~13.8–14.2 tok/s. `A4`/`A5` chunked prefill are withdrawn: Phase 6a is a NO-GO (pin-ON
+~13.8–14.2 tok/s. `C4`/7c is measured and **neutral** on real decode (−4.4 % only when
+cache-resident); `C1` is retired as a dead end. `A4`/`A5` chunked prefill are withdrawn:
+Phase 6a is a NO-GO (pin-ON
 ~22% slower; pin-OFF within noise), so there is no uncached-prefill win yet. The HUD's host-RSS
 denominator is the 30 GB DDR4 installed in the host, not a measured cap.
 
@@ -115,9 +118,10 @@ layer and config verification; balanced router-frequency trace (`b3dd507`); **A1
 (`2f54603`); **A2 prefix cache** (`7ba35b8`); **A2.1 snapshots + EINTR**
 (`8a6ed9c`); **Phase 6a-1 grouped kernel** (`20760eb`); **Phase 6a chunked prefill**
 (`ad79bed`, measured NO-GO); stale `READY` assertion fix (`ad79bed`); **Phase 7a/7b
-GPU decode** (`9cf2027`, `2a1c22a`, −3.45 ms/tok).
-- **In progress:** Phase 7c CPU `IQ*` decode (amber `IN PROGRESS` on `C4`). The
-  read-only design is done; no code yet (unroll + fused gate/up plan).
+GPU decode** (`9cf2027`, `2a1c22a`, −3.45 ms/tok); **Phase 7c CPU IQ* decode**
+(`f6dc4b2`, bit-identical, real decode neutral); final scorecard (`cd42a83`).
+- **In progress:** A/B benchmarks + recalibration (`P20`); the balanced `.q4e`
+  route_cal A/B (`4ef7961`) showed no gain, so keep the shipped trace. Next up: C2.
 - **Candidate:** partial-`IQ3_S` pinning for the 14 non-full layers; A3 GPU dp4a GEMM.
 - **Blocked:** the R2/R3 linear RCO build (no BF16 shards, 22 GB free, missing
   kernels); 6b until A3 or a pinned-expert path changes the balance.
@@ -197,31 +201,41 @@ per 10% hit). Keep both engines.
 The `*` on `C2` (`B-Tier*`, `-3.5 ms*`) marks the measured mechanism; its per-token
 delta remains a projection. `T0` is marked with the `06d9fee` verification note.
 
-### Phase 7a/7b shipped; 7c prep in progress
+### Phase 7c shipped; CPU side closed
 
-Both GPU candidates landed and are gated:
+7c (`f6dc4b2`) adds a 2× `c`-loop unroll in the five hot IQ dots plus fused
+`gate`+`up` (bit-identical, 0 added spills). The microbenchmark improves, but real
+decode does not:
 
-- **7a (`9cf2027`) · small-`n_out` dispatch** — `qwen4_gemv_gguf_q8_0_wide`
-  (1 row/warp, 4 rows per 128-thread CTA, 65 CTAs single wave) lifts
-  `hc_*_down_inject [8192,260]` **39.6 → 70.2 GB/s** (**−1.99 ms/tok**),
-  38 regs, 0 spills, `cos = 1.0000000`.
-- **7b (`2a1c22a`) · HC glue fusion** — `qwen4_hc_norm_quant/down_split/sig_reduce`
-  fuse the glue; **646 → 325** non-GEMV launches (**−1.47 ms/tok** mean A/B),
-  56/52/28 regs, 0 spills.
+| | old (`735565d`) | 7c |
+| --- | ---: | ---: |
+| `--bench-iq` 120-tensor mix | 36.2 ms / 10.47 GB/s | **34.6 ms / 10.95 GB/s** (−4.4 %) |
+| real IQ3_XXS `moe_cpu` | 38.48 / 40.07 ms | 38.68 / 40.34 ms (neutral) |
+| real greedy tokens | `2539373480582268146` | identical |
 
-Combined **−3.45 ms/tok**; quiet decode moves from 13.2–13.5 to **~13.8–14.2 tok/s**.
-`hc` drops from 9.40 to ~6–7 ms. (The `ple` 7.5→0.55 ms profile drop is queued-work
-sync attribution, not a PLE change.) Gates: `gate0` 170/170, G1.1 clean,
-`gpu_parity all` PASS, `make determinism` bit-identical.
+The win is real only where the working set is cache-resident (8 experts ≈ 11 MB);
+real decode streams ~12 GB and is **DRAM/TLB-bound**. `IQ1_M` was unchanged as the
+control. The `_mm_prefetch` probe was neutral (82.6 vs 82.3 ms) and was dropped.
+`C1` is therefore retired as a dead end, and `C4` is marked done/neutral.
 
-**Phase 7c (CPU `IQ*` decode)** is now the amber `IN PROGRESS` item on `C4`. The
-read-only design is done (`735565d`): the `-O3` codegen has no spills, but the inner
-`c` loop is not unrolled, so one `vpgatherdd` (~22–24 cy) is exposed per 32 weights;
-the gather-port floor is ~8.3 ms/token, so exposed latency — not the port — is the
-limiter. Plan: unroll `c` 2–4× in the five hot dots (bit-identical, est 8–19 ms),
-then fuse `gate`+`up` (8–15 %); prefetch is 0–8 %. GPU tuning is **closed**: only
-`ssm_beta_alpha [2048,64]` leaves ~0.1 ms. Honest target 31–48 → 20–30 ms/token. No
-code yet; needs a `loadavg < 1` A/B.
+**Hardware ceiling is closed:** GPU (`7a`+`7b`, −3.45 ms; ~0.1 ms left on
+`ssm_beta_alpha`), CPU (`7c`, DRAM/TLB-bound at ~38.5–40 ms), and prefill (`6a`
+NO-GO; `A2`/`A3` warm cache).
+
+**Final scorecard** (`cd42a83`, 512-token held-out, ctx 4096, medians):
+
+| metric | GGUF IQ3_XXS | `.q4e` |
+| --- | ---: | ---: |
+| decode | 11.73 tok/s (85.2 ms) | **20.05 tok/s** (49.9 ms) |
+| cold 512-tok TTFT | 41.77 s | **13.82 s** |
+| warm restore TTFT | 6.13 s | **2.44 s** |
+| PPL | **2.276** | 2.519 |
+| peak VRAM | 3,646 MiB | 3,640 MiB |
+| peak RSS | **10.26 GB** | 13.94 GB |
+
+Both fit the 4 GB card; GGUF wins quality and RSS, `.q4e` wins speed. (The HUD's
+13.8 tok/s is the additive-model projection; the scorecard is the held-out benchmark.)
+Next up: **C2**.
 
 ### Configuration layer
 
@@ -240,7 +254,7 @@ Verification:
   engine boots `READY engram=true layers=40 gdn=30 qsa=10 pin=912` and a real
   end-to-end run is clean.
 
-### Latest audit (`main 735565d`)
+### Latest audit (`main 4ef7961`)
 
 | check | result |
 | --- | --- |
@@ -252,8 +266,9 @@ Verification:
 | Phase 6a | NO-GO; greedy tokens bit-identical |
 | Phase 7a | 39.6→70.2 GB/s; −1.99 ms; 0 spills |
 | Phase 7b | 646→325 launches; −1.47 ms; 0 spills |
-| Combined | **−3.45 ms/tok**; quiet ~13.8–14.2 tok/s |
-| Phase 7c design | no spills; unroll/fuse plan; GPU tuning closed |
+| Phase 7c | −4.4 % bench-iq; real `moe_cpu` neutral; 0 spills |
+| Scorecard | GGUF 11.73 vs `.q4e` 20.05 tok/s |
+| route_cal A/B | no gain; keep shipped trace |
 
 Other audit notes:
 
@@ -264,7 +279,7 @@ Other audit notes:
 - A2.1 residuals from `tasks.md`: name the interrupting signal, flush prefix/fatal
   lines, choose trace gating, retest `.q4e` vs GGUF.
 - `docs/GGUF_PHASE6.md` records the NO-GO; `tasks.md` now reflects the implemented
-  Phase 1. Phase 7c design is done (735565d); no code.
+  Phase 1. Phase 7c landed (`f6dc4b2`); `C1` is retired as a dead end.
 
 ### Earlier post-merge gates (`main d65abdb`)
 
@@ -289,6 +304,12 @@ chunk 1/128/256); with pinning OFF the sign flips with host load (8.81 vs 7.94,
 is bit-identical but only 5.4% faster in isolation at B=256; amortization saturates
 at M≈8, the chunk path bypasses `pin_slab`, and GDN/router/shared/PLE stay per token.
 `A5` is blocked as a result.
+
+`C1` (AVX2 prefetch + gate/up fusion) is a measured dead end. 7c implemented the
+2× `c`-unroll and fused `gate`+`up`: the 11 MB bench-iq improves −4.4 %, but real
+12 GB streaming decode is unchanged (`moe_cpu` 38.48/40.07 → 38.68/40.34 ms). The
+prefetch probe was neutral and dropped. Keep the bit-identical fusion, but do not
+count it as a decode win. `C4` records the shipped implementation.
 
 `A6` (native MTP via `blk.40.nextn`) is a trap on this host because verification
 re-reads experts from CPU memory: B=2 touches 14.2 experts/layer (1.78x weight bytes),
@@ -348,7 +369,7 @@ expected ms/tok/s/dev-days matches the additive model.
 
 ## Provenance and caveats
 
-Snapshot: `main` at `735565d`, 2026-12-13. The measurement round is documented in
+Snapshot: `main` at `4ef7961`, 2026-12-13. The measurement round is documented in
 `docs/PIN_HITRATE.md`; this dashboard only documents it.
 
 The T0 baseline is measured: 75.8 ms/token (13.2 tok/s), 155 s for a 2k prefill,

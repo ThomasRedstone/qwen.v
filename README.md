@@ -86,12 +86,15 @@ identical Engram/tokenizer and greedy decoding:
 | teacher-forced PPL (overall) | **2.276** | 2.519 |
 | PPL — prose / code / math | **4.47** / 1.33 / **1.99** | 5.48 / **1.34** / 2.17 |
 | hard-task battery | 7/8 | 7/8 |
-| decode | ~13 tok/s | **~25 tok/s** |
-| peak VRAM | 3650 MiB | 3644 MiB |
-| peak host RSS | **2.7 GiB** | 13.3 GiB |
+| decode | 11.73 tok/s | **20.05 tok/s** |
+| cold 512-tok TTFT | 41.77 s | **13.82 s** |
+| warm restore TTFT | 6.13 s | **2.44 s** |
+| peak VRAM | 3,646 MiB | 3,640 MiB |
+| peak host RSS | **10.26 GB total (44 MB anon)** | 13.94 GB (13.82 GB anon) |
 
-**Keep both:** `.q4e` is the fast path (~1.9× decode); IQ3_XXS is the quality /
-low-host-RAM path (~10% lower PPL, ~5× less RSS) at equal VRAM. The gateway/HUD
+**Keep both:** `.q4e` is the fast path (1.7× decode, 3× faster cold prefill); IQ3_XXS
+is the quality / low-anon-RAM path (2.276 vs 2.519 PPL, 44 MB vs 13.82 GB anonymous)
+at equal VRAM. The gateway/HUD
 selects the engine by **artifact**: its Engine Control card lists the `.q4e` and
 `.gguf` files found on the host, and `bin/qwen4_serve --serve-uds` infers the engine
 from the extension — so pointing `QWEN4_CORE` at a `.gguf` serves IQ3_XXS over the
@@ -167,7 +170,9 @@ GGUF GSQ RCO: streaming reader, dual-format Engram, the full 40-layer forward
 (`--gguf-gen`, `--gguf-serve`, `--gguf-profile`), static hot-expert VRAM pinning, and
 teacher-forced `--gguf-eval-nll` are implemented. Verified on the real 15.5 GB IQ3_XXS
 shard: teacher-forced PPL 2.276 vs 2.519 for `.q4e` (−9.65%, −18.5% on prose) at 2.7 GiB
-host RSS, ~13.8–14.2 tok/s quiet after 7a/7b. Synthetic mixed-type parity holds at `cos >= 0.9999`.
+anon RSS. The final held-out scorecard (`docs/GGUF_PHASE7.md` §8) measures
+**11.73 tok/s / 85.2 ms** decode, **41.77 s** cold TTFT, **10.26 GB** total RSS.
+Synthetic mixed-type parity holds at `cos >= 0.9999`.
 
 Remaining: `.q4e` FP32 parity (`G5.1`), release packaging.
 
@@ -179,9 +184,10 @@ reproducibly ~22% slower (10.09→7.91 tok/s); with pinning OFF it is within noi
 6b is not greenlit.
 
 Phase 7a/7b GPU decode landed (`9cf2027`, `2a1c22a`): −3.45 ms/tok combined
-(39.6→70.2 GB/s small-`n_out` kernel; HC glue 646→325 launches), quiet decode
-~13.8–14.2 tok/s. Phase 7c (CPU `IQ*` decode) design is done (unroll + fused gate/up;
-GPU tuning closed); no code yet.
+(39.6→70.2 GB/s small-`n_out` kernel; HC glue 646→325 launches). Phase 7c
+(`f6dc4b2`) is bit-identical 2× c-unroll + fused gate/up: −4.4 % on the 11 MB
+bench-iq, but neutral on real 12 GB streaming decode (DRAM/TLB-bound). GPU, CPU,
+and prefill are now closed; next up is C2.
 
 ## Docs
 

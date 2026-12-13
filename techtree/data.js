@@ -15,7 +15,7 @@
       subtitle: "4 GB GTX 1050 Ti + i7-8750H · GGUF IQ3_XXS path",
       snapshot: "2026-12-13",
       branch: "main",
-      head: "735565d",
+      head: "4ef7961",
       model: "Qwen4-35B-A3B IQ3_XXS (GGUF, GSQ RCO)",
       baseline: {
         decodeMs: 75.8,
@@ -55,12 +55,12 @@
 
     progress: {
       updated: "2026-12-13",
-      head: "735565d",
-      gates: "2a1c22a: gate0 170/170 · G1.1 · gpu_parity PASS · determinism bit-identical · 7c design done (735565d)",
+      head: "4ef7961",
+      gates: "gate0 170/170 · G1.1 · gpu_parity PASS · determinism bit-identical · 7c landed · route_cal A/B no gain",
       headline:
-        "A1 + A2 shipped; Phase 6a NO-GO; Phase 7a/7b landed (−3.45 ms/tok); Phase 7c CPU IQ* decode is in progress.",
+        "GPU, CPU, and prefill are closed; 7a/7b/7c landed; next up C2.",
       summary:
-        "A1 (2f54603) measured prefill 12.76→13.80 tok/s, bit-identical. A2 (7ba35b8) warm TTFT 0.133 s vs 45.49 s cold, hit=99%, VRAM unchanged. A2.1 (8a6ed9c) adds token-keyed snapshots, positional QSA KV + indexer K, longest-prefix eviction, EINTR retries, GGUF ctx auto-size, and HUD pipeline. Phase 6a-1 (20760eb) groups GGUF MoE by expert bit-identically (27/27). Phase 6a (ad79bed) wires layer-major chunk prefill but is a measured NO-GO: on real IQ3_XXS (512-token prompt, ctx 4096) pin-ON chunking is reproducibly ~22% slower (10.09→8.00→7.91 tok/s at chunk 1/128/256), while pin-OFF is within noise (8.81 vs 7.94, 5.62 vs 6.96, 9.58 vs 8.94 across load levels). The isolated grouped kernel is only 5.4% faster at B=256, and amortization saturates at M≈8. Greedy tokens are bit-identical; VRAM 3,650–3,658 MiB. Gates at ad79bed: gate0 170/170, test_gguf 22/22, G1.1, parity, determinism. 6b not greenlit; chunking stays opt-in (default 1). Phase 7a (9cf2027) adds qwen4_gemv_gguf_q8_0_wide for [8192,260]: 39.6→70.2 GB/s, −1.99 ms/tok, 38 regs, 0 spills, cos=1.0000000. Phase 7b (2a1c22a) fuses the HC glue into qwen4_hc_norm_quant/down_split/sig_reduce (646→325 launches, −1.47 ms/tok mean A/B, 56/52/28 regs, 0 spills). Combined −3.45 ms/tok (13.2–13.5 → ~13.8–14.2 tok/s quiet); hc 9.40→~6–7 ms. Gates: gate0 170/170, G1.1 clean, gpu_parity all PASS, make determinism bit-identical. Phase 7c (CPU IQ* decode) design is done: no spills; the limiter is exposed vpgather latency, not the gather port. Plan: unroll the c loop 2–4× in the five hot dots, then fused gate+up (honest target 31–48→20–30 ms/token). GPU tuning is closed (~0.1 ms left). No code yet; needs loadavg <1 A/B.",
+        "A1 (2f54603) measured prefill 12.76→13.80 tok/s, bit-identical. A2 (7ba35b8) warm TTFT 0.133 s vs 45.49 s cold, hit=99%, VRAM unchanged. A2.1 (8a6ed9c) adds token-keyed snapshots, positional QSA KV + indexer K, longest-prefix eviction, EINTR retries, GGUF ctx auto-size, and HUD pipeline. Phase 6a-1 (20760eb) groups GGUF MoE by expert bit-identically (27/27). Phase 6a (ad79bed) wires layer-major chunk prefill but is a measured NO-GO: on real IQ3_XXS (512-token prompt, ctx 4096) pin-ON chunking is reproducibly ~22% slower (10.09→8.00→7.91 tok/s at chunk 1/128/256), while pin-OFF is within noise (8.81 vs 7.94, 5.62 vs 6.96, 9.58 vs 8.94 across load levels). The isolated grouped kernel is only 5.4% faster at B=256, and amortization saturates at M≈8. Greedy tokens are bit-identical; VRAM 3,650–3,658 MiB. Gates at ad79bed: gate0 170/170, test_gguf 22/22, G1.1, parity, determinism. 6b not greenlit; chunking stays opt-in (default 1). Phase 7a (9cf2027) adds qwen4_gemv_gguf_q8_0_wide for [8192,260]: 39.6→70.2 GB/s, −1.99 ms/tok, 38 regs, 0 spills, cos=1.0000000. Phase 7b (2a1c22a) fuses the HC glue into qwen4_hc_norm_quant/down_split/sig_reduce (646→325 launches, −1.47 ms/tok mean A/B, 56/52/28 regs, 0 spills). Combined −3.45 ms/tok (13.2–13.5 → ~13.8–14.2 tok/s quiet); hc 9.40→~6–7 ms. Gates: gate0 170/170, G1.1 clean, gpu_parity all PASS, make determinism bit-identical. Phase 7c (f6dc4b2) is in: 2× c-unroll + fused gate+up, bit-identical, 0 spills. bench-iq 36.2→34.6 ms (−4.4%) only when cache-resident; real IQ3_XXS moe_cpu 38.48/40.07→38.68/40.34 ms (neutral), so CPU streaming is DRAM/TLB-bound at ~38.5–40 ms (~7.3–7.6 GB/s). Prefetch was neutral and dropped. CPU side is closed, as are GPU (−3.45 ms; ~0.1 ms left) and prefill (6a NO-GO; A2/A3 warm cache). Final scorecard (cd42a83): GGUF 11.73 tok/s / cold 41.77 s / warm 6.13 s / 10.26 GB RSS / PPL 2.276 vs .q4e 20.05 tok/s / 13.82 s / 2.44 s / 13.94 GB / 2.519. Balanced .q4e route_cal A/B (4ef7961) shows no gain; keep the shipped trace. Next up: C2.",
       milestones: [
         {
           id: "P1",
@@ -208,11 +208,19 @@
         },
         {
           id: "P19",
-          title: "Phase 7c CPU IQ* decode (design done)",
-          status: "in-progress",
-          evidence: "735565d · docs/GGUF_PHASE7.md §7 · read-only csrc/avx2_moe.c",
+          title: "Phase 7c CPU IQ* decode (done, neutral)",
+          status: "done",
+          evidence: "f6dc4b2 · docs/GGUF_PHASE7.md §9",
           detail:
-            "Read-only design while the host is loaded. Static -O3 analysis: hot paths inline into run_slice (4,208 insns, 47 gathers, 1 stack move), no spills. The inner c loop is not unrolled, so one vpgatherdd (~22–24 cy) is exposed per 32 weights → ~9–11 GB/s on six cores (measured 9.96–12.23). Gather-port floor is ~8.3 ms/token, so exposed latency is the limiter. Plan: (1) unroll c 2–4× in iq3_s/iq2_s/iq3_xxs/iq2_xxs/iq2_xs (bit-identical, est 8–19 ms); (2) fused gate+up dot (8–15%); (3) prefetch 0–8%. SMT is worse (9.67 vs 12.23 GB/s). GPU closure: attn_k/v [2048,512] and indexer.* run ~81 GB/s single-wave; only ssm_beta_alpha [2048,64] leaves ~0.1 ms. Honest target 31–48 → 20–30 ms/token. No code yet; needs loadavg <1 A/B."
+            "Step 1: 2× c-unroll in the five hot dots; Step 2: fused gate+up dots. Bit-identical, 0 added spills. bench-iq 36.2→34.6 ms (−4.4%; IQ3_S +7.4%, IQ1_M control 0). Real IQ3_XXS moe_cpu 38.48/40.07→38.68/40.34 ms (neutral); greedy tokens byte-identical (2539373480582268146). Prefetch probe neutral (82.6 vs 82.3 ms) and dropped. CPU streaming is DRAM/TLB-bound at ~38.5–40 ms (~7.3–7.6 GB/s). Gates: 170/170, G1.1, parity, determinism."
+        },
+        {
+          id: "P20",
+          title: "A/B benchmarks + recalibration",
+          status: "in-progress",
+          evidence: "cd42a83 · 4ef7961 · docs/GGUF_PHASE7.md §8",
+          detail:
+            "Final quiet-host scorecard committed (cd42a83): GGUF 11.73 tok/s, cold TTFT 41.77 s, warm 6.13 s, 10.26 GB RSS, PPL 2.276 vs .q4e 20.05 tok/s, 13.82 s, 2.44 s, 13.94 GB, 2.519. Decode-only .q4e router telemetry + balanced route_cal A/B (4ef7961) shows no gain (mean hit 30.8→24.2 at 4k); keep the shipped route_cal. Remaining: recalibration and any re-runs. Next up: C2."
         }
       ],
       measurements: {
@@ -239,6 +247,10 @@
         "The thread-pool barrier is not eating the gain: a hit still saves ~2.2 ms per 10% on .q4e.",
         "Phase 6a is a measured NO-GO: with pinning ON, chunked prefill is reproducibly ~22% slower on real IQ3_XXS (10.09→8.00→7.91 tok/s at chunk 1/128/256); with pinning OFF the sign flips with host load, so there is no reproducible gain.",
         "The grouped kernel itself is correct (bit-identical, 27/27) but only 5.4% faster in isolation at B=256; amortization saturates at M≈8, and the chunk path forfeits GPU-pinned-expert overlap, not the bucketing.",
+        "GPU side is closed: 7a+7b recovered −3.45 ms/tok; only ~0.1 ms remains on ssm_beta_alpha.",
+        "CPU side is closed: 7c is bit-identical and −4.4% only on the 11 MB bench-iq; real 12 GB streaming decode is neutral (moe_cpu ~38.5–40 ms), DRAM/TLB-bound.",
+        "Prefill is closed: 6a was NO-GO; A2/A3 prefix caching handles warm multi-turn.",
+        "Final scorecard: GGUF 11.73 tok/s / PPL 2.276 / 10.26 GB RSS vs .q4e 20.05 tok/s / 2.519 / 13.94 GB; both fit ~3.6 GB VRAM.",
         "Keep both engines: .q4e is the fast path; GGUF is the quality/RSS path."
       ],
       audit: [
@@ -249,9 +261,13 @@
         "Phase 6a-1's avx2_moe_chunk_gguf is bit-identical (27/27) and worth keeping as an opt-in primitive, but no shipped path should use the 6a driver.",
         "Tech-tree A3 (Batched GPU dp4a GEMM) is still pending. The 8a6ed9c commit label 'A3' is prefix snapshots/HUD, not this GPU dp4a node.",
         "6b is not greenlit. Revisit chunking only if a pinned-expert bucket path or A3 GPU batch GEMM changes the compute/bandwidth balance.",
-        "Stale docs: tasks.md's header still says nothing is implemented; docs/GGUF_PHASE6.md is now updated to the NO-GO result."
+        "Phase 7c (f6dc4b2): 2× c-unroll + fused gate+up, bit-identical, 0 added spills. bench-iq 36.2→34.6 ms (−4.4%; IQ3_S +7.4%, IQ1_M control 0); real IQ3_XXS moe_cpu 38.48/40.07→38.68/40.34 ms (neutral); prefetch dropped.",
+        "CPU ceiling: real streaming is ~291 MB/tok at ~7.3–7.6 GB/s, bound by random DRAM/TLB across the 12 GB mmap, not AVX2 decode or gather latency.",
+        "Final scorecard (cd42a83): GGUF 11.73 tok/s, cold 41.77 s, warm 6.13 s, VRAM 3,646 MiB, RSS 10.26 GB, PPL 2.276; .q4e 20.05 tok/s, 13.82 s, 2.44 s, 3,640 MiB, 13.94 GB, 2.519.",
+        "Balanced .q4e route_cal A/B (4ef7961): no gain (mean hit 30.8→24.2 at 4k); keep the shipped route_cal. Decode-only telemetry records B=1 steps only.",
+        "Stale docs: tasks.md now reflects the implemented Phase 1; docs/GGUF_PHASE7.md has the final scorecard (§8) and 7c result (§9)."
       ],
-      next: "Finish and gate Phase 7a/7b (wide-kernel parity + HC glue fusion); P5 partial-IQ3_S pinning; A3 GPU dp4a GEMM. 6b is not greenlit. P6 remains blocked."
+      next: "C2 Dynamic Async Topic-Adaptive Cache; then .q4e follow-up (cpu_moe 25.1 ms, sync 13.3 ms). 6b is not greenlit. P6 remains blocked."
     },
 
     nodes: [
@@ -530,21 +546,21 @@
         short: ["AVX2 Prefetch", "+ Gate/Up Fuse"],
         branch: "C",
         tier: 1,
-        kind: "normal",
+        kind: "trap",
         prereqs: ["T0"],
-        decodeDelta: -3,
-        impactShort: "-3.0 ms",
+        decodeDelta: 0,
+        impactShort: "dead end · neutral",
         prefill: "—",
         ttft: "—",
         vramMiB: 0,
         rssGiB: 0,
         pplDelta: 0,
         effort: 2,
-        rating: "A-Tier",
-        verdict: "Low-risk CPU micro-opt; worth only ~-1.5 ms once D1 replaces IQ3_S.",
+        rating: "Dead end (measured)",
+        verdict: "7c implemented the gate/up fusion + 2× unroll: −4.4% only when cache-resident; real 12 GB streaming decode is neutral (moe_cpu 38.48/40.07 → 38.68/40.34 ms). Prefetch was neutral and dropped.",
         mechanism:
-          "Single x_q8_k scan across gate+up, _mm_prefetch on the next IQ3_S block, plus hugepage/MADV_WILLNEED tuning. Expected ~2-4 ms CPU saving.",
-        source: "AVX2 expert path"
+          "Microbench (8 experts ≈ 11 MB): 36.2→34.6 ms (−4.4%); real IQ3_XXS streams ~12 GB and is DRAM/TLB-bound, so moe_cpu is unchanged. dot1_* 2× c-unroll + fused dot2_* gate+up are bit-identical with 0 spills; the prefetch probe was 82.6 vs 82.3 ms. See C4 / docs/GGUF_PHASE7.md §9.",
+        source: "f6dc4b2 · docs/GGUF_PHASE7.md §9"
       },
       {
         id: "C2",
@@ -598,21 +614,20 @@
         branch: "C",
         tier: 2,
         kind: "normal",
-        inProgress: true,
-        prereqs: ["C1"],
-        decodeDelta: -12,
-        impactShort: "proj. 8–19 ms (unroll)",
+        prereqs: ["T0"],
+        decodeDelta: 0,
+        impactShort: "done · neutral",
         prefill: "—",
         ttft: "—",
         vramMiB: 0,
         rssGiB: 0,
         pplDelta: 0,
         effort: 3,
-        rating: "In progress",
-        verdict: "Design done: no spills; the limiter is exposed vpgather latency, not the gather port. Plan: unroll c 2–4× in five hot dots, then fuse gate+up; prefetch is 0–8%. GPU is closed (~0.1 ms left). No code yet; needs loadavg <1 A/B.",
+        rating: "Done · neutral",
+        verdict: "Landed in f6dc4b2: 2× c-loop unroll + fused gate+up, bit-identical, 0 spills. Real IQ3_XXS moe_cpu 38.48/40.07 → 38.68/40.34 ms (neutral); bench-iq −4.4% only when cache-resident. CPU side closed: streaming is DRAM/TLB-bound.",
         mechanism:
-          "Static -O3 analysis of csrc/avx2_moe.c: hot paths inline into run_slice (4,208 insns, 47 gathers, 1 stack move), no spills. The inner c loop is not unrolled, so one vpgatherdd (~22–24 cy) is exposed per 32 weights → ~9–11 GB/s on six cores (measured 9.96–12.23). Gather-port floor ~8.3 ms/token, so exposed latency is the limiter. Plan: (1) unroll c 2–4× in iq3_s/iq2_s/iq3_xxs/iq2_xxs/iq2_xs (bit-identical, est 8–19 ms); (2) fused gate+up dot (8–15%); (3) prefetch 0–8%. SMT is worse (9.67 vs 12.23 GB/s). GPU closure: attn_k/v [2048,512] and indexer.* run ~81 GB/s single-wave; only ssm_beta_alpha [2048,64] leaves ~0.1 ms. Honest target 31–48 → 20–30 ms/token.",
-        source: "735565d · docs/GGUF_PHASE7.md §7 · read-only csrc/avx2_moe.c"
+          "Step 1: 2× c-unroll in dot1_iq3_s/iq2_s/iq3_xxs/iq2_xxs/iq2_xs (both gathers in flight, per-block acc in k order → bit-identical). Step 2: fused dot2_* gate+up via avx2_moe_dot_iq2() when gate_t == up_t (all 40 layers); down keeps Step 1; IQ1_M control unchanged. Prefetch probe neutral and dropped. Bench: 36.2→34.6 ms (−4.4%); real: 38.48/40.07→38.68/40.34 ms. Greedy tokens byte-identical (2539373480582268146); gates 170/170, G1.1, parity, determinism.",
+        source: "f6dc4b2 · docs/GGUF_PHASE7.md §9"
       },
 
       {
@@ -674,24 +689,24 @@
       {
         id: "quick",
         name: "Quick-Win Polish",
-        nodes: ["T0", "A1", "A2", "B5", "B1", "C1"],
-        expected: { ms: 67.15, tps: 14.89, days: 8.2 },
+        nodes: ["T0", "A1", "A2", "B5", "B1"],
+        expected: { ms: 70.15, tps: 14.26, days: 6.2 },
         summary:
           "Zero architectural risk. Cached multi-turn TTFT ~0.1 s; RSS and PPL essentially unchanged."
       },
       {
         id: "gguf",
         name: "Max Zero-Copy GGUF",
-        nodes: ["T0", "A1", "A2", "B5", "A3", "B1", "B2", "B3", "B4", "C1", "C2"],
-        expected: { ms: 53.35, tps: 18.74, days: 29.2 },
+        nodes: ["T0", "A1", "A2", "B5", "A3", "B1", "B2", "B3", "B4", "C2"],
+        expected: { ms: 56.35, tps: 17.75, days: 27.2 },
         summary:
-          "Decode path to 18.7 tok/s; keeps IQ3_XXS and ~3.0 GiB RSS. Includes the shipped 7a/7b GPU decode. A4/A5 chunked prefill are withdrawn after the 6a NO-GO; A3 GPU dense batching remains pending, so uncached prefill is not claimed."
+          "Decode path to 17.7 tok/s; keeps IQ3_XXS and ~3.0 GiB RSS. Includes the shipped 7a/7b GPU decode; C1/7c is retired as neutral. A4/A5 chunked prefill are withdrawn after the 6a NO-GO; A3 GPU dense batching remains pending, so uncached prefill is not claimed."
       },
       {
         id: "endgame",
         name: "Linear RCO Endgame",
-        nodes: ["T0", "A1", "A2", "B5", "B1", "B2", "C1", "C2", "D1", "D2"],
-        expected: { ms: 27.05, tps: 36.97, days: 25.7 },
+        nodes: ["T0", "A1", "A2", "B5", "B1", "B2", "C2", "D1", "D2"],
+        expected: { ms: 28.55, tps: 35.03, days: 23.7 },
         summary:
           "Replaces vpgather IQ* with imatrix linear K-quants. ~12.8-13.0 GiB RSS, ~2.35 PPL, ~2.0x the GGUF decode path."
       }
@@ -974,6 +989,22 @@
           "Keep avx2_moe_chunk_gguf (bit-identical, 27/27); do not ship the 6a driver."
         ],
         recommendation: "Revisit only if a pinned-expert bucket path or A3 GPU batch GEMM changes the compute/bandwidth balance."
+      },
+      {
+        id: "C1",
+        title: "AVX2 Prefetch + Gate/Up Fusion",
+        subtitle: "Cache-resident win that DRAM streaming erases",
+        verdict: "Implemented as 7c; −4.4% only on the 11 MB microbenchmark, neutral on real 12 GB decode.",
+        detail:
+          "7c adds a 2× c-loop unroll and fused gate+up dots (bit-identical, 0 spills). The microbenchmark improves, but real IQ3_XXS moe_cpu is unchanged, so the projected −3 ms does not materialize.",
+        bullets: [
+          "bench-iq (8 experts ≈ 11 MB): 36.2 → 34.6 ms (−4.4%); IQ3_S +7.4%, IQ1_M unchanged (control).",
+          "Real IQ3_XXS (512-token, ctx 4096): moe_cpu 38.48/40.07 → 38.68/40.34 ms (neutral).",
+          "Greedy tokens byte-identical; 0 spills; gates 170/170, G1.1, parity, determinism.",
+          "Prefetch probe: 82.6 vs 82.3 ms — dropped.",
+          "Real streaming is DRAM/TLB-bound across the 12 GB mmap, not gather-port-bound."
+        ],
+        recommendation: "Keep the bit-identical fusion (it costs nothing) but do not count it as a decode win. Next is C2."
       }
     ]
   };

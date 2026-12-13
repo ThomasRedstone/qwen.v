@@ -1,8 +1,8 @@
 # Phase 7 — `B=1` decode latency audit
 
-Status: **7a and 7b landed and gated** (small-`n_out` Q8_0 wide GEMV, §5; HC glue
-fusion, §6). **C (7c) is in progress as read-only prep** while the host is loaded;
-no code yet (§7).
+Status: **7a, 7b, and 7c landed and gated** (small-`n_out` Q8_0 wide GEMV, §5; HC
+glue fusion, §6; IQ-dot gather-latency hiding, §9). GPU, CPU, and prefill are now
+closed; next up is C2. Final engine scorecard: §8.
 
 Phase 6 is closed at `ad79bed` (`docs/GGUF_PHASE6.md` §12: grouped CPU MoE is 5.4 %
 faster in isolation, but the chunked driver is reproducibly ~22% worse with pinning
@@ -88,18 +88,18 @@ So a live `--gguf-profile` says `moe_cpu=106–242 ms/token` and wall decode is
 3.6–8.2 tok/s for *identical* code. Quiet baseline (~13.84 GB/s on Q3_K, ~8 GB/s on
 IQ3_S) remains the number to optimise; any C1 change must be A/B'd on a quiet host.
 
-## 3. Ranked candidates (A/B landed; C in progress)
+## 3. Ranked candidates (all landed; C measured neutral)
 
 | # | change | expected | confidence |
 |---|---|---|---|
 | **B** | **`[8192,260]` small-`n_out` dispatch**: 1 row per warp, 4 rows per 128-thread CTA (`__launch_bounds__(128,12)` → 12 CTAs/SM ≥ 65 CTAs = one wave) | **~1.8 ms** (→ ~70 GB/s) | high — **landed in 7a, see §5** |
 | **A** | **HC glue fusion** (`src/gguf_model.v` + 3 fused kernels in `csrc/hc_mix_sm61.cu`): `rmsnorm+quant` → 1, `sigmoid+silu+quant` → 1, `sigmoid+hc_reduce` → 1. 646 → **325** launches/token | **−1.4 ms measured** under load | high — **landed in 7b, see §6** |
-| **C** | **CPU `IQ*` decode**: `_mm_prefetch` of the next block + single-pass `gate`/`up` activation handling in `csrc/avx2_moe.c` | **2–4.5 ms** (5–10 % of 45) | medium — **7c prep in progress**; needs quiet-host A/B; 6 format decoders |
+| **C** | **CPU `IQ*` decode**: `_mm_prefetch` of the next block + single-pass `gate`/`up` activation handling in `csrc/avx2_moe.c` | **2–4.5 ms** (5–10 % of 45) | **landed in 7c (§9): −4.4 % cache-resident, neutral on real decode** |
 | — | GPU-side argmax/sampling | ≤0.4 ms | **dropped** (§2.1) |
 | — | `ssm_beta_alpha` split-K | ~0.1 ms (0.20 ms total) | dropped |
 
-Order: **B → A → C**. B and A are landed (7a/7b); C is the biggest pool but needs
-a quiet host and touches all six `IQ*` decoders, so it is currently read-only prep.
+Order: **B → A → C**. B, A, and C are all landed (7a/7b/7c); C is neutral on real
+streaming decode, so the CPU side is closed. Next up: C2.
 
 ## 4. Gates for any of the above
 
@@ -202,7 +202,10 @@ Gates: 170 passed, `make driver` G1.1 clean, `gpu_parity all` PASS,
 - The head's `silu_scale` on 256 values is still its own launch.
 - Expect ~0.1–0.2 ms more quiet; the remaining 325 launches are mostly GEMVs.
 
-## 7. Phase 7c read-only prep — `moe_cpu` (design only, no code)
+## 7. Phase 7c design — `moe_cpu` (pre-implementation; result in §9)
+
+This section is the pre-implementation design and measurement. **Superseded by §9:**
+7c landed in `f6dc4b2`; the real-model A/B was neutral.
 
 Held until `loadavg < 1` for the A/B. Everything below is measurement + static
 analysis of `csrc/avx2_moe.c` / `csrc/avx2_iq.h` and the `-O3` disassembly.
@@ -351,6 +354,9 @@ rather than by omission.
 Throwaway harness (gitignored): `build/eval/bench_run.py`, `build/eval/bench_final.py`,
 `build/eval/uds_bench.py`, raw data in `build/eval/final_rounds.json`,
 `build/eval/uds_{gguf,q4e}.json`.
+
+**Phase 7c does not move this scorecard.** Real-model inputs and outputs are
+byte-identical and `moe_cpu` is neutral, so the numbers above stand as written.
 
 ## 9. Phase 7c result — gather latency hiding in the IQ dots
 
