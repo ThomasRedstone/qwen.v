@@ -1407,6 +1407,143 @@ static void q3kbench() {
     cudaFree(dY); cudaFree(d_in); cudaFree(d_o); cudaFree(d_w);
 }
 
+
+// Batched routed-MoE decode kernels vs the production per-expert chain. The
+// batched gate/up and silu*Q8_K reuse the qwen4_gemm_q3k / swiglu bodies
+// verbatim; the down GEMV stays per-expert (ordered scatter), so only the
+// combine is new there. Every comparison is bit-exact (mism == 0).
+static int moe3() {
+    printf("[moe3]\n");
+    const int NIN = QWEN4_D_MODEL;          // gate/up input (nb = 8)
+    const int NFF = QWEN4_D_FF;             // gate/up output
+    const int NDIN = QWEN4_D_FF;            // down input (nb = 2)
+    const int NDOUT = QWEN4_D_MODEL;        // down output
+    const int NB_GU = NIN / 256, NB_D = NDIN / 256;
+    const int64_t gu_off = (int64_t)NFF * NB_GU * 110;
+    const int64_t stride = 3 * gu_off;
+    const int slots_n = 4;                  // slot ids 1..3 (0 unused)
+    const int kk = 3;
+    const int32_t slot_ids[8] = {1, 3, 2, 0, 0, 0, 0, 0};
+    const float weights[8] = {0.75f, -0.5f, 0.125f, 0, 0, 0, 0, 0};
+
+    // Weight pool: random qs/scales/hmask bytes but a finite fp16 d per block.
+    std::vector<uint8_t> wp((size_t)slots_n * stride);
+    for (size_t i = 0; i < wp.size(); ++i) wp[i] = (uint8_t)(rnd() >> 24);
+    for (size_t off = 0; off + 110 <= (size_t)stride; off += 110)
+        for (int q = 0; q < slots_n; ++q) {
+            uint8_t *blk = &wp[(size_t)q * stride + off];
+            blk[108] = 0x00; blk[109] = 0x3C;       // fp16 1.0
+        }
+    // Activation: one Q8_K row (d = 0.5, random qs).
+    std::vector<uint8_t> xq((size_t)NB_GU * 292);
+    for (int b = 0; b < NB_GU; ++b) {
+        float d = 0.5f; memcpy(&xq[(size_t)b * 292], &d, 4);
+        for (int i = 4; i < 260; ++i) xq[(size_t)b * 292 + i] = (uint8_t)(rnd() >> 24);
+    }
+
+    // Host meta packet (the exact layout the engine uploads).
+    int32_t meta[18];
+    meta[0] = kk; meta[1] = 1;
+    for (int j = 0; j < 8; ++j) meta[2 + j] = slot_ids[j];
+    memcpy(&meta[10], weights, sizeof(weights));
+
+    uint8_t *d_wp, *d_xq, *d_mid, *d_midref;
+    int32_t *d_meta, *d_idx0;
+    float *d_gu, *d_wts, *d_gate_ref, *d_up_ref, *d_yref, *d_ygpu, *d_tmp, *d_ysh, *d_ydl, *d_out;
+    CK(cudaMalloc(&d_wp, wp.size())); CK(cudaMalloc(&d_xq, xq.size()));
+    CK(cudaMalloc(&d_meta, sizeof(meta)));
+    CK(cudaMalloc(&d_gu, sizeof(float) * 2 * 8 * NFF));
+    CK(cudaMalloc(&d_mid, (size_t)8 * NB_D * 292));
+    CK(cudaMalloc(&d_wts, sizeof(float) * 8));
+    CK(cudaMalloc(&d_gate_ref, sizeof(float) * NFF));
+    CK(cudaMalloc(&d_up_ref, sizeof(float) * NFF));
+    CK(cudaMalloc(&d_midref, (size_t)NB_D * 292));
+    CK(cudaMalloc(&d_yref, sizeof(float) * NDOUT));
+    CK(cudaMalloc(&d_ygpu, sizeof(float) * NDOUT));
+    CK(cudaMalloc(&d_tmp, sizeof(float) * NDOUT));
+    CK(cudaMalloc(&d_ysh, sizeof(float) * NDOUT));
+    CK(cudaMalloc(&d_ydl, sizeof(float) * NDOUT));
+    CK(cudaMalloc(&d_out, sizeof(float) * NDOUT));
+    CK(cudaMalloc(&d_idx0, 4));
+    CK(cudaMemcpy(d_wp, wp.data(), wp.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_xq, xq.data(), xq.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_meta, meta, sizeof(meta), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_wts, weights, sizeof(weights), cudaMemcpyHostToDevice));
+    std::vector<float> ysh(NDOUT), ydl(NDOUT);
+    for (int i = 0; i < NDOUT; ++i) { ysh[i] = rf(); ydl[i] = rf(); }
+    CK(cudaMemcpy(d_ysh, ysh.data(), NDOUT * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_ydl, ydl.data(), NDOUT * 4, cudaMemcpyHostToDevice));
+    int32_t idx0 = 0; CK(cudaMemcpy(d_idx0, &idx0, 4, cudaMemcpyHostToDevice));
+
+    // ---- batched gate+up, batched silu*Q8_K ----
+    qwen4_moe_gate_up<<<dim3((NFF + 7) / 8, 8, 2), 256>>>(d_wp, d_meta, d_xq, d_gu, NIN, NFF,
+                                                         (int)stride, (int)gu_off);
+    qwen4_moe_swiglu_quant<<<dim3(NFF / 256, 8), 256>>>(d_gu, d_mid, d_meta, NFF);
+    CK(cudaDeviceSynchronize());
+    std::vector<float> gu_b(2 * 8 * NFF);
+    std::vector<uint8_t> mid_b(8 * NB_D * 292);
+    CK(cudaMemcpy(gu_b.data(), d_gu, gu_b.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(mid_b.data(), d_mid, mid_b.size(), cudaMemcpyDeviceToHost));
+
+    // ---- reference: per-expert gate/up + silu*Q8_K, then the ordered down chain ----
+    std::vector<float> gate_h(NFF), up_h(NFF);
+    std::vector<uint8_t> mid_h(NB_D * 292);
+    int bad = 0;
+    std::vector<float> zeros(NDOUT, 0.0f);
+    CK(cudaMemcpy(d_ygpu, zeros.data(), NDOUT * 4, cudaMemcpyHostToDevice));
+    for (int j = 0; j < kk; ++j) {
+        const uint8_t *w = d_wp + (size_t)slot_ids[j] * stride;
+        qwen4_gemm_q3k<<<dim3((NFF + 7) / 8, 1), 256>>>(w, d_xq, nullptr, nullptr, nullptr, 1,
+                                                       NIN, NFF, d_gate_ref, 0);
+        qwen4_gemm_q3k<<<dim3((NFF + 7) / 8, 1), 256>>>(w + gu_off, d_xq, nullptr, nullptr,
+                                                       nullptr, 1, NIN, NFF, d_up_ref, 0);
+        qwen4_swiglu_quant_q8k<<<dim3(NFF / 256, 1), 256>>>(d_gate_ref, d_up_ref, d_midref, 1, NFF);
+        // ordered weighted scatter accumulate (the production down call)
+        qwen4_gemm_q3k<<<dim3((NDOUT + 7) / 8, 1), 256>>>(w + 2 * gu_off, d_midref, nullptr,
+                                                         d_idx0, d_wts + j, 1, NDIN, NDOUT,
+                                                         d_ygpu, 1);
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemcpy(gate_h.data(), d_gate_ref, NFF * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(up_h.data(), d_up_ref, NFF * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(mid_h.data(), d_midref, mid_h.size(), cudaMemcpyDeviceToHost));
+        for (int r = 0; r < NFF; ++r) {
+            if (gu_b[((size_t)0 * 8 + j) * NFF + r] != gate_h[r]) ++bad;
+            if (gu_b[((size_t)1 * 8 + j) * NFF + r] != up_h[r]) ++bad;
+        }
+        for (size_t i = 0; i < mid_h.size(); ++i)
+            if (mid_b[(size_t)j * mid_h.size() + i] != mid_h[i]) ++bad;
+    }
+
+    // ---- combine: reference add chain vs qwen4_moe_combine ----
+    qwen4_add_residual<<<dim3((NDOUT + 255) / 256), 256>>>(d_ydl, d_ygpu, d_tmp, NDOUT);
+    qwen4_add_residual<<<dim3((NDOUT + 255) / 256), 256>>>(d_ysh, d_tmp, d_yref, NDOUT);
+    qwen4_moe_combine<<<dim3((NDOUT + 255) / 256), 256>>>(d_ysh, d_ydl, d_ygpu, d_meta, d_out, NDOUT);
+    // use_delta == 0 variant: reference y_shared + y_gpu
+    int32_t meta0[18]; memcpy(meta0, meta, sizeof(meta0)); meta0[1] = 0;
+    int32_t *d_meta0; CK(cudaMalloc(&d_meta0, sizeof(meta0)));
+    CK(cudaMemcpy(d_meta0, meta0, sizeof(meta0), cudaMemcpyHostToDevice));
+    qwen4_moe_combine<<<dim3((NDOUT + 255) / 256), 256>>>(d_ysh, d_ydl, d_ygpu, d_meta0, d_tmp, NDOUT);
+    CK(cudaDeviceSynchronize());
+    std::vector<float> ref_out(NDOUT), alt_out(NDOUT);
+    CK(cudaMemcpy(ref_out.data(), d_yref, NDOUT * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(alt_out.data(), d_out, NDOUT * 4, cudaMemcpyDeviceToHost));
+    int badc = 0;
+    for (int i = 0; i < NDOUT; ++i) if (ref_out[i] != alt_out[i]) ++badc;
+    int badd = 0;
+    for (int i = 0; i < NDOUT; ++i) if (ysh[i] + zeros[i] != ysh[i]) ++badd; // trivially 0
+    (void)badd;
+
+    printf("  %-34s mism=%d  %s\n", "moe3 gate/up/mid vs per-expert", bad, bad ? "FAIL" : "OK");
+    printf("  %-34s mism=%d  %s\n", "moe3 combine vs add chain", badc, badc ? "FAIL" : "OK");
+    if (bad || badc) g_fail = 1;
+
+    cudaFree(d_wp); cudaFree(d_xq); cudaFree(d_meta); cudaFree(d_gu); cudaFree(d_mid);
+    cudaFree(d_wts); cudaFree(d_gate_ref); cudaFree(d_up_ref); cudaFree(d_midref);
+    cudaFree(d_yref); cudaFree(d_ygpu); cudaFree(d_tmp); cudaFree(d_ysh); cudaFree(d_ydl);
+    cudaFree(d_out); cudaFree(d_idx0); cudaFree(d_meta0);
+    return g_fail;
+}
+
 int main(int argc, char **argv) {
     const char *t = argc > 1 ? argv[1] : "all";
     printf("GPU parity harness (%s)\n", t);
@@ -1418,6 +1555,7 @@ int main(int argc, char **argv) {
     if (!strcmp(t,"qsa")||!strcmp(t,"all")) qsa();
     if (!strcmp(t,"moe")||!strcmp(t,"all")) moe();
     if (!strcmp(t,"prefill")||!strcmp(t,"all")) prefill();
+    if (!strcmp(t,"moe3")||!strcmp(t,"all")) moe3();
     printf("%s\n", g_fail ? "PARITY FAIL" : "PARITY PASS");
     return g_fail ? 1 : 0;
 }

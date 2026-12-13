@@ -556,3 +556,139 @@ qwen4_gdn_step_batch(float *__restrict__ S,        // [HV][hd][hd] FP32
         reinterpret_cast<float4 *>(Sh + (size_t)r * hd)[lane] = s4[i];
     }
 }
+
+// ------------------------------------------------------- batched routed MoE
+//
+// The decode path used to launch 4*kk + 2 tiny kernels per layer (one Q3_K GEMV
+// per expert per projection). At kk = 3.5 that is ~679 launches/token of
+// 39/24 GB/s latency-bound work. These four kernels cover every active slot in
+// one launch each, with a fixed 8-slot grid so the shape never depends on the
+// routing (`meta[0]` = kk, early exit for slot >= kk). The per-row dot is the
+// exact qwen4_gemm_q3k single-token body, and the combine reproduces the old
+// zero + per-expert scatter-accumulate + add_residual fp32 order, so the result
+// is bit-identical.
+
+// qwen4_moe_gate_up: grid = (ceil(n_out/8), 8, 2), block = 256.
+extern "C" __global__ void __launch_bounds__(256, 2)
+qwen4_moe_gate_up(const uint8_t *__restrict__ w_pool,
+                  const int *__restrict__ meta,
+                  const uint8_t *__restrict__ xq8k,
+                  float *__restrict__ gu,
+                  int n_in, int n_out, int expert_stride, int gu_off) {
+    const int slot = blockIdx.y;
+    if (slot >= meta[0]) return;
+    const int which = blockIdx.z;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int r = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (r >= n_out) return;
+    const int nb = n_in >> 8;
+
+    __shared__ __align__(16) uint8_t smem[8][8][112];
+    uint8_t (*wsm)[112] = smem[warp];
+
+    const uint8_t *w = w_pool + (size_t)meta[2 + slot] * expert_stride +
+                       (size_t)which * gu_off;
+    const uint8_t *wrow = w + (size_t)r * nb * 110;
+
+    const int s0 = lane >> 2;
+    const int p = (lane & 3) << 2;
+    const int half = s0 & 1;
+    const int shift = ((s0 >> 1) & 3) * 2;
+    const int cbit = s0 >> 1;
+    const int qs_off = 32 + half * 16 + p;
+    const int hm_off = half * 16 + p;
+    const int xoff = (s0 >> 1) * 32 + half * 16 + p;
+
+    for (int k = 0; k < nb; ++k) {
+        const uint16_t *s16 = reinterpret_cast<const uint16_t *>(wrow + (size_t)k * 110);
+        uint16_t *d16 = reinterpret_cast<uint16_t *>(wsm[k]);
+        d16[lane] = s16[lane];
+        if (lane < 23) d16[lane + 32] = s16[lane + 32];
+    }
+    __syncwarp();
+
+    float f = 0.0f;
+    for (int k = 0; k < nb; ++k) {
+        const uint8_t *blk = wsm[k];
+        uint32_t sa0, sa1, sa2, sa3;
+        q3k_scale_words(blk, sa0, sa1, sa2, sa3);
+        const int sc0 = q3k_scale_pick(sa0, sa1, sa2, sa3, s0);
+        const int sc1 = q3k_scale_pick(sa0, sa1, sa2, sa3, s0 + 8);
+        const uint32_t q0 = *reinterpret_cast<const uint32_t *>(blk + qs_off);
+        const uint32_t q1 = *reinterpret_cast<const uint32_t *>(blk + qs_off + 32);
+        const uint32_t h = *reinterpret_cast<const uint32_t *>(blk + hm_off);
+        const uint32_t u0 = ((q0 >> shift) & 0x03030303u) | (((h >> cbit) & 0x01010101u) << 2);
+        const uint32_t u1 =
+            ((q1 >> shift) & 0x03030303u) | (((h >> (cbit + 4)) & 0x01010101u) << 2);
+        const int w0 = (int)(((u0 | 0x80808080u) - 0x04040404u) ^ 0x80808080u);
+        const int w1 = (int)(((u1 | 0x80808080u) - 0x04040404u) ^ 0x80808080u);
+        const uint8_t *xb = xq8k + (size_t)k * PF_Q8K_BYTES;
+        const float xd = *reinterpret_cast<const float *>(xb);
+        const int8_t *xq = reinterpret_cast<const int8_t *>(xb + 4);
+        const int a0 = *reinterpret_cast<const int *>(xq + xoff);
+        const int a1 = *reinterpret_cast<const int *>(xq + xoff + 128);
+        const int pk = sc0 * __dp4a(w0, a0, 0) + sc1 * __dp4a(w1, a1, 0);
+        f += (float)pk * q3k_d(blk) * xd;
+    }
+    f = warp_sum(f);
+    if (lane == 0) gu[(size_t)(which * 8 + slot) * n_out + r] = f;
+}
+
+// qwen4_moe_swiglu_quant: grid = (n_ff/256, 8), block = 256.
+extern "C" __global__ void __launch_bounds__(256, 4)
+qwen4_moe_swiglu_quant(const float *__restrict__ gu, uint8_t *__restrict__ mid,
+                       const int *__restrict__ meta, int n_ff) {
+    const int slot = blockIdx.y;
+    if (slot >= meta[0]) return;
+    const int nb = n_ff >> 8;
+    const int k = blockIdx.x;
+    if (k >= nb) return;
+    const int tid = threadIdx.x;
+    const size_t goff = (size_t)slot * n_ff + (size_t)k * 256;
+    const size_t uoff = (size_t)(8 + slot) * n_ff + (size_t)k * 256;
+
+    __shared__ int8_t sq[256];
+    __shared__ float ared[8];
+
+    const float gv = gu[goff + tid];
+    const float v = (gv / (1.0f + __expf(-gv))) * gu[uoff + tid]; /* silu * up */
+    float a = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_down_sync(0xffffffffu, a, o));
+    if ((tid & 31) == 0) ared[tid >> 5] = a;
+    __syncthreads();
+    float amax = fmaxf(fmaxf(fmaxf(ared[0], ared[1]), fmaxf(ared[2], ared[3])),
+                       fmaxf(fmaxf(ared[4], ared[5]), fmaxf(ared[6], ared[7])));
+    const float d = amax / 127.0f;
+    const float id = amax > 0.0f ? 127.0f / amax : 0.0f;
+    int q = (int)nearbyintf(v * id);
+    q = q > 127 ? 127 : (q < -128 ? -128 : q);
+    sq[tid] = (int8_t)q;
+
+    uint8_t *o = mid + ((size_t)slot * nb + k) * PF_Q8K_BYTES;
+    if (tid == 0) *reinterpret_cast<float *>(o) = d;
+    __syncthreads();
+    o[4 + tid] = (uint8_t)sq[tid];
+    if (tid < 16) {
+        int sum = 0;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) sum += (int)sq[tid * 16 + i];
+        *reinterpret_cast<int16_t *>(o + 260 + tid * 2) = (int16_t)sum;
+    }
+}
+
+// qwen4_moe_combine: grid = (ceil(n/256), 1), block = 256. y_gpu already holds
+// the ordered per-expert weighted accumulation (the down GEMV is still issued
+// once per slot, in slot order, so the fp32 sum is unchanged).
+extern "C" __global__ void __launch_bounds__(256, 4)
+qwen4_moe_combine(const float *__restrict__ y_shared,
+                  const float *__restrict__ y_delta,
+                  const float *__restrict__ y_gpu,
+                  const int *__restrict__ meta,
+                  float *__restrict__ out, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float t = meta[1] ? (y_delta[i] + y_gpu[i]) : y_gpu[i];
+    out[i] = y_shared[i] + t;
+}

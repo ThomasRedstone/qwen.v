@@ -95,3 +95,79 @@ cost wholesale instead of one hop at a time.
 The decode path stays launch-regular for B2: no host-side branching between
 kernels in a layer, fixed grid/block per shape, and the C2 swap upload is the
 only asynchronously-timed work.
+
+---
+
+# B1b — batched routed GPU MoE
+
+The decode MoE loop launched `4·kk + 3` kernels per layer (gate/up/swiglu/down
+per expert, plus quant/zero/combine). With the default C2 `K=2` that is
+**679 launches/token** of tiny, latency-bound Q3_K GEMVs.
+
+## Measured before (Step 1a: `--bench-gemv` gained a Q3_K arm)
+
+| shape | per-expert |
+|---|---|
+| 2048 → 512 (gate, up) | **39.1 GB/s** (12 µs) |
+| 512 → 2048 (down) | **24.0 GB/s** (19 µs) |
+
+On an 8-expert pool (10.8 MiB, so it streams instead of hitting L2) the honest
+figures are gate+up **33.5 GB/s** and down **21.7 GB/s**.
+
+## What shipped
+
+Three new kernels, all with **fixed 8-slot grids** driven by a tiny device
+`meta` packet (`[0]=kk`, `[1]=use_delta`, `[2..9]=slot ids`, `[10..17]=weights`),
+so the launch shape never depends on the routing and B2 can capture them:
+
+* `qwen4_moe_gate_up` — every active slot's gate and up in one launch
+  (grid `(n_out/8, 8, 2)`; `blockIdx.z` selects gate/up). The per-row dot is the
+  `qwen4_gemm_q3k` single-token body verbatim.
+* `qwen4_moe_swiglu_quant` — `silu(gate)*up → block_q8_K` for all slots.
+* `qwen4_moe_combine` — `out = y_shared + (y_delta + y_gpu)` (or
+  `y_shared + y_gpu` when `meta[1] == 0`), the exact fp32 order of the old
+  `zero + kk scatter-accumulates + add_residual` chain.
+
+**The down GEMV deliberately stays one launch per expert.** Batching it into a
+single 8-slot grid measured **18.5 vs 21.7 GB/s** (interleaving eight expert
+streams confuses DRAM row locality), so the ordered per-expert scatter — which
+is also what keeps the accumulation bit-exact — is kept.
+
+Result: **679 → ≈340 launches/token** (`kk + 5` per layer), gate+up
+**33.5 → 42.3 GB/s** (+26 %). Gate/up GPU time ≈ 3.76 → 2.98 ms/token; the
+remaining ~2.9 ms of down is unchanged.
+
+## Parity
+
+* `./build/gpu_parity moe3` (new): batched gate/up/mid vs the per-expert chain
+  and `moe_combine` vs the `add_residual` chain — **0 mismatches** (`max|d| = 0`).
+* `cuobjdump -res-usage`: `moe_gate_up` 50 regs, `moe_swiglu_quant` 21,
+  `moe_combine` 12 — all **STACK 0 / LOCAL 0**.
+* Decode on the 3 held-out prompts is **bit-identical** to `528f202`.
+
+## Quiet-host A/B
+
+Host IO pressure made most runs unusable; the clean window (loadavg 0.98,
+5-min 1.97, no sampler) gave, on the 3 held-out prompts (128 tokens, ctx 4096,
+default `K=2`):
+
+| prompt | pre-B1b | batched |
+|---|---|---|
+| prose | 26.44 | **27.73** |
+| code | 26.42 | **27.27** |
+| math | 25.20 | **26.57** |
+| **mean** | **26.02** | **27.19 (+4.5 %)** |
+
+An ABBA-ordered repeat during rising host load agreed on direction
+(mean 23.41 → 24.36, +4.1 %). Peak VRAM unchanged (**3,292 MiB** @4k,
+**3,644 MiB** @32k), `VmSwap` 0.
+
+## Pin-cap lift (`pin_default_max`) — measured, **not** taken
+
+At ctx 4096 the auto-sizer leaves 744 MiB of the pin budget unused because
+`pin_default_max = 1440`; `QWEN4_PIN_MAX=1800` loads **1,719 slots** (+279) and
+raises held-out coverage **43.8 % → 47.6 %** (load-independent). But `cpu_moe`
+fell only ~0.6 ms while `add_res` rose ~1.0 ms — extra GPU-pinned work costs
+more than the CPU it saves at `K=2` — and the tok/s difference was inside the
+host-noise band. Per the commit rule it stays at 1440; re-test on a quiet host
+if desired (`QWEN4_PIN_MAX` is the knob).

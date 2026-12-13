@@ -300,10 +300,3 @@ qwen4_swiglu_quant_q8_1(const float *__restrict__ g, const float *__restrict__ u
     sq[t] = db * (float)isum;
 }
 
-// y[i] = a[i] + (b[i] + c[i]). Same fp32 add order as add_residual(b,c)+add(a).
-extern "C" __global__ void __launch_bounds__(256, 4)
-qwen4_moe_add3(const float *__restrict__ a, const float *__restrict__ b,
-               const float *__restrict__ c, float *__restrict__ y, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = a[i] + (b[i] + c[i]);
-}

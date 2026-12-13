@@ -320,17 +320,15 @@ pub mut:
 	dyn_prop_f  [n_layers]u32 // window hits
 	dyn_warmc   [n_layers][n_experts]u32 // prefill routing counts for the warm burst
 	dyn_warm_tok int
-	// 64 KiB tail views for single-token decode GPU MoE.
-	d_dec_x_q8k   u64
-	d_dec_gate    u64
-	d_dec_up      u64
-	d_dec_mid_q8k u64
-	d_dec_y_gpu   u64
-	d_dec_idx0    u64
-	d_dec_w       u64 // [n_layers][top_k] f32, one row per layer
-	// Pinned host mirror of the per-layer GPU weights (each layer owns its row so
-	// back-to-back async HtoDs from consecutive layers cannot clobber each other).
-	h_dec_w [n_layers][top_k]f32
+	// 64 KiB tail views for single-token decode GPU MoE: batched gate/up writes
+	// per-slot gu + q8_K, the down GEMV stays per-expert (interleaving the slots
+	// in one grid costs 15% of its bandwidth) and the combine folds the sums.
+	d_dec_x_q8k    u64 // [nb] block_q8_K of the token activation
+	d_dec_meta     u64 // [i32 kk, i32 use_delta, i32 slot[8], f32 w[8]]
+	d_dec_gu       u64 // [2][8][d_ff] f32 (gate, up)
+	d_dec_mid_q8k  u64 // [8][d_ff/256] block_q8_K
+	d_dec_y_gpu    u64 // [d_model] f32, ordered per-expert accumulate
+	d_dec_idx0     u64 // i32 0: down-scatter token index
 }
 
 pub fn model_init(drv &CudaDriver, arena &Arena, engram &EngramIo, has_engram bool, rope_theta f64, threads int) !Model {
@@ -1045,21 +1043,20 @@ pub fn (mut m Model) setup_pinning(core string) ! {
 		return
 	}
 	m.d_pin_pool = dpool
-	// Carve the 64 KiB tail into 256-byte-aligned single-token decode views.
+	// Carve the tail into 256-byte-aligned single-token decode views.
 	mut tail := (dpool + u64(n_pin) * stride + u64(255)) & ~u64(255)
 	m.d_dec_x_q8k = tail
 	tail = (tail + 2560 + 255) & ~u64(255)
-	m.d_dec_gate = tail
-	tail = (tail + 2048 + 255) & ~u64(255)
-	m.d_dec_up = tail
-	tail = (tail + 2048 + 255) & ~u64(255)
+	m.d_dec_meta = tail
+	tail = (tail + 128 + 255) & ~u64(255)
+	m.d_dec_gu = tail
+	tail = (tail + u64(2 * top_k * d_ff) * 4 + 255) & ~u64(255)
 	m.d_dec_mid_q8k = tail
-	tail = (tail + 768 + 255) & ~u64(255)
+	tail = (tail + u64(top_k * 2 * 292) + 255) & ~u64(255)
 	m.d_dec_y_gpu = tail
-	tail = (tail + 8192 + 255) & ~u64(255)
+	tail = (tail + u64(d_model) * 4 + 255) & ~u64(255)
 	m.d_dec_idx0 = tail
 	tail = (tail + 256 + 255) & ~u64(255)
-	m.d_dec_w = tail
 	// d_dec_idx0 = 0 once at boot (the down-scatter token index).
 	zero := i32(0)
 	m.drv.memcpy_htod(m.d_dec_idx0, unsafe { voidptr(&zero) }, 4)!
@@ -1731,29 +1728,41 @@ fn (mut m Model) run_moe(l int, x_in u64) ! {
 	}
 
 	// 1) Queue the GPU hits on compute_stream FIRST (behind shared_expert), so
-	//    they execute strictly in parallel with the CPU misses below.
+	//    they execute strictly in parallel with the CPU misses below. One meta
+	//    packet (kk / use_delta / slot ids / weights) drives four fixed-8-slot
+	//    launches, so the shape never depends on the routing.
+	mut meta := [18]i32{}
+	meta[0] = i32(kk)
+	meta[1] = if mm > 0 { 1 } else { 0 }
 	for e in 0 .. kk {
-		m.h_dec_w[l][e] = gpu_w[e]
+		meta[2 + e] = i32(gpu_slot[e])
 	}
-	m.drv.memcpy_htod_async(m.d_dec_w + u64(l) * u64(top_k) * 4,
-		unsafe { voidptr(&m.h_dec_w[l][0]) }, u64(kk) * 4, m.compute)!
+	unsafe {
+		C.memcpy(voidptr(u64(&meta[0]) + 40), voidptr(&gpu_w[0]), u64(kk) * 4)
+	}
+	m.drv.memcpy_htod_async(m.d_dec_meta, unsafe { voidptr(&meta[0]) }, 72, m.compute)!
 	m.kt.qwen4_quant_q8k_from_pkt(m.drv, u32(d_model / 256), 1, 1, 256, 1, 1, 0, m.compute,
 		sc.moe_pkt, m.d_dec_x_q8k, 1, d_model)!
-	m.kt.qwen4_zero_f32(m.drv, u32(cdiv(d_model, 256)), 1, 1, 256, 1, 1, 0, m.compute,
-		m.d_dec_y_gpu, d_model)!
 	gu := u64(d_ff) * u64(d_model / 256) * 110
 	exp := u64(a.expert_stride)
+	m.kt.qwen4_zero_f32(m.drv, u32(cdiv(d_model, 256)), 1, 1, 256, 1, 1, 0, m.compute,
+		m.d_dec_y_gpu, d_model)!
+	// gate+up for every active slot in one launch (27% more bandwidth than the
+	// per-expert stream), then silu*up -> Q8_K for those slots in one launch.
+	m.kt.qwen4_moe_gate_up(m.drv, u32(cdiv(d_ff, 8)), top_k, 2, 256, 1, 1, 0, m.compute,
+		m.d_pin_pool, m.d_dec_meta, m.d_dec_x_q8k, m.d_dec_gu, d_model, d_ff,
+		int(a.expert_stride), int(gu))!
+	m.kt.qwen4_moe_swiglu_quant(m.drv, u32(cdiv(d_ff, 256)), top_k, 1, 256, 1, 1, 0,
+		m.compute, m.d_dec_gu, m.d_dec_mid_q8k, m.d_dec_meta, d_ff)!
+	// down stays one launch per expert: interleaving 8 expert streams in a single
+	// grid loses 15% of the DRAM bandwidth, and this keeps the slot-order fp32
+	// accumulate identical to the pre-batching code.
 	for j in 0 .. kk {
 		wb := m.d_pin_pool + u64(gpu_slot[j]) * exp
-		m.kt.qwen4_gemm_q3k(m.drv, u32(cdiv(d_ff, 8)), 1, 1, 256, 1, 1, 0, m.compute, wb,
-			m.d_dec_x_q8k, u64(0), u64(0), u64(0), 1, d_model, d_ff, m.d_dec_gate, 0)!
-		m.kt.qwen4_gemm_q3k(m.drv, u32(cdiv(d_ff, 8)), 1, 1, 256, 1, 1, 0, m.compute, wb + gu,
-			m.d_dec_x_q8k, u64(0), u64(0), u64(0), 1, d_model, d_ff, m.d_dec_up, 0)!
-		m.kt.qwen4_swiglu_quant_q8k(m.drv, u32(cdiv(d_ff, 256)), 1, 1, 256, 1, 1, 0, m.compute,
-			m.d_dec_gate, m.d_dec_up, m.d_dec_mid_q8k, 1, d_ff)!
+		mid_j := m.d_dec_mid_q8k + u64(j) * u64(d_ff / 256) * 292
 		m.kt.qwen4_gemm_q3k(m.drv, u32(cdiv(d_model, 8)), 1, 1, 256, 1, 1, 0, m.compute, wb +
-			2 * gu, m.d_dec_mid_q8k, u64(0), m.d_dec_idx0, m.d_dec_w + u64(l) * u64(top_k) * 4 + u64(j) * 4,
-			1, d_ff, d_model, m.d_dec_y_gpu, 1)!
+			2 * gu, mid_j, u64(0), m.d_dec_idx0, m.d_dec_meta + 40 + u64(j) * 4, 1, d_ff,
+			d_model, m.d_dec_y_gpu, 1)!
 	}
 
 	// 2) CPU misses run concurrently (the GPU kernels above are still executing).
@@ -1776,14 +1785,10 @@ fn (mut m Model) run_moe(l int, x_in u64) ! {
 		m.drv.memcpy_htod_async(sc.y_delta, a.h_y_delta, u64(d_model) * 4, m.dma)!
 		m.drv.event_record(m.ev_delta, m.dma)!
 		m.drv.stream_wait_event(m.compute, m.ev_delta)!
-		// x_out = y_shared + (y_delta + y_gpu) in one launch; the fp32 add order
-		// matches the old add_residual(y_delta,y_gpu) + add_residual(y_shared,…).
-		m.kt.qwen4_moe_add3(m.drv, u32(cdiv(d_model, 256)), 1, 1, 256, 1, 1, 0, m.compute,
-			sc.y_shared, sc.y_delta, m.d_dec_y_gpu, sc.x_out, d_model)!
-	} else {
-		// All hits: no CPU call, no 8 KiB HtoD; x_out = y_shared + y_gpu.
-		m.add_res(sc.y_shared, m.d_dec_y_gpu, sc.x_out, d_model)!
 	}
+	// x_out = y_shared + (y_delta + y_gpu), in that exact fp32 order.
+	m.kt.qwen4_moe_combine(m.drv, u32(cdiv(d_model, 256)), 1, 1, 256, 1, 1, 0, m.compute,
+		sc.y_shared, sc.y_delta, m.d_dec_y_gpu, m.d_dec_meta, sc.x_out, d_model)!
 	m.prof_add_us += m.mark(t_add)!
 }
 
@@ -2929,6 +2934,73 @@ fn bench_stream(drv &CudaDriver, kt &KernelTable, stream voidptr, w u64, wb u64,
 	return f64(wb) * f64(iters) / (f64(t1 - t0) / 1e6) / 1e9
 }
 
+// Q3_K decode GEMV (the routed-expert kernel) at one production shape.
+fn bench_q3k_shape(drv &CudaDriver, kt &KernelTable, stream voidptr, w u64, q8k u64, y u64, n_in int, n_out int, iters int) !f64 {
+	grid := u32(cdiv(n_out, 8))
+	for _ in 0 .. 3 {
+		kt.qwen4_gemm_q3k(drv, grid, 1, 1, 256, 1, 1, 0, stream, w, q8k, u64(0), u64(0), u64(0),
+			1, n_in, n_out, y, 0)!
+	}
+	drv.stream_sync(stream)!
+	t0 := C.qw4_now_us()
+	for _ in 0 .. iters {
+		kt.qwen4_gemm_q3k(drv, grid, 1, 1, 256, 1, 1, 0, stream, w, q8k, u64(0), u64(0), u64(0),
+			1, n_in, n_out, y, 0)!
+	}
+	drv.stream_sync(stream)!
+	t1 := C.qw4_now_us()
+	bytes := f64(u64(n_out) * u64(n_in / 256 * 110))
+	return bytes * f64(iters) / (f64(t1 - t0) / 1e6) / 1e9
+}
+
+// Routed-MoE micro-bench on an 8-expert pool (10.8 MiB, so it streams rather
+// than sitting in L2): per-expert gate+up (before) vs one batched launch.
+fn bench_moe_batched(drv &CudaDriver, kt &KernelTable, stream voidptr, wpool u64, meta u64, xqk u64, gu u64, y1 u64, iters int) !(f64, f64) {
+	estr := 1351680
+	gu_off := 512 * 8 * 110
+	gu_bytes := f64(u64(8) * u64(2) * u64(gu_off))
+
+	for _ in 0 .. 2 {
+		for j in 0 .. 8 {
+			wb := wpool + u64(j) * u64(estr)
+			kt.qwen4_gemm_q3k(drv, 64, 1, 1, 256, 1, 1, 0, stream, wb, xqk, u64(0), u64(0),
+				u64(0), 1, 2048, 512, gu + u64(j) * 512 * 4, 0)!
+			kt.qwen4_gemm_q3k(drv, 64, 1, 1, 256, 1, 1, 0, stream, wb + u64(gu_off), xqk,
+				u64(0), u64(0), u64(0), 1, 2048, 512, gu + u64((8 + j) * 512) * 4, 0)!
+		}
+	}
+	drv.stream_sync(stream)!
+	t0 := C.qw4_now_us()
+	for _ in 0 .. iters {
+		for j in 0 .. 8 {
+			wb := wpool + u64(j) * u64(estr)
+			kt.qwen4_gemm_q3k(drv, 64, 1, 1, 256, 1, 1, 0, stream, wb, xqk, u64(0), u64(0),
+				u64(0), 1, 2048, 512, gu + u64(j) * 512 * 4, 0)!
+			kt.qwen4_gemm_q3k(drv, 64, 1, 1, 256, 1, 1, 0, stream, wb + u64(gu_off), xqk,
+				u64(0), u64(0), u64(0), 1, 2048, 512, gu + u64((8 + j) * 512) * 4, 0)!
+		}
+	}
+	drv.stream_sync(stream)!
+	t1 := C.qw4_now_us()
+	pe_gu := gu_bytes * f64(iters) / (f64(t1 - t0) / 1e6) / 1e9
+
+	for _ in 0 .. 2 {
+		kt.qwen4_moe_gate_up(drv, 64, 8, 2, 256, 1, 1, 0, stream, wpool, meta, xqk, gu, 2048, 512,
+			estr, gu_off)!
+	}
+	drv.stream_sync(stream)!
+	t2 := C.qw4_now_us()
+	for _ in 0 .. iters {
+		kt.qwen4_moe_gate_up(drv, 64, 8, 2, 256, 1, 1, 0, stream, wpool, meta, xqk, gu, 2048, 512,
+			estr, gu_off)!
+	}
+	drv.stream_sync(stream)!
+	t3 := C.qw4_now_us()
+	b_gu := gu_bytes * f64(iters) / (f64(t3 - t2) / 1e6) / 1e9
+	_ = y1
+	return pe_gu, b_gu
+}
+
 fn bench_gemv_shape(drv &CudaDriver, kt &KernelTable, stream voidptr, w u64, q8 u64, d8 u64, y u64, n_in int, n_out int, iters int) !f64 {
 	grid := u32(cdiv(n_out, 32))
 	for _ in 0 .. 3 {
@@ -3003,6 +3075,24 @@ pub fn cmd_bench_gemv(rest []string) {
 	mut hd := [256]f32{}
 	drv.memcpy_htod(q8, unsafe { voidptr(&hq[0]) }, 8192) or { println('q8: ${err}'); exit(1) }
 	drv.memcpy_htod(d8, unsafe { voidptr(&hd[0]) }, 1024) or { println('d8: ${err}'); exit(1) }
+	// Q3_K decode shapes: a 2048-row x 8-super-block weight matrix is the biggest
+	// (n_in=2048), and the 8-super-block Q8_K activation row covers n_in=2048.
+	wq3 := drv.mem_alloc(u64(2048 * 8 * 110)) or { println('alloc wq3: ${err}'); exit(1) }
+	q8k := drv.mem_alloc(u64(8 * 292)) or { println('alloc q8k: ${err}'); exit(1) }
+	hwq3 := C.qw4_aligned_alloc(4096, u64(2048 * 8 * 110))
+	if hwq3 == voidptr(0) {
+		println('host alloc wq3 failed')
+		exit(1)
+	}
+	hqk := C.qw4_aligned_alloc(4096, u64(8 * 292))
+	if hqk == voidptr(0) {
+		println('host alloc q8k failed')
+		exit(1)
+	}
+	C.qw4_memset0(hwq3, u64(2048 * 8 * 110))
+	C.qw4_memset0(hqk, u64(8 * 292))
+	drv.memcpy_htod(wq3, hwq3, u64(2048 * 8 * 110)) or { println('HtoD wq3: ${err}'); exit(1) }
+	drv.memcpy_htod(q8k, hqk, u64(8 * 292)) or { println('HtoD q8k: ${err}'); exit(1) }
 
 	ceil := bench_stream(&drv, &kt, stream, w, wb, sink, iters) or {
 		println('stream: ${err}')
@@ -3032,6 +3122,33 @@ pub fn cmd_bench_gemv(rest []string) {
 		per_ms := f64(u64(no) * u64(ni / 32 * 18)) / (gbs * 1e9) * 1e3
 		println('hc ${if up { 'up  ' } else { 'down' }} ${ni:5d} -> ${no:6d}: ${gbs:6.1f} GB/s  ${per_ms:6.3f} ms/launch')
 	}
+	for pair in [[2048, 512], [512, 2048]]! {
+		ni := pair[0]
+		no := pair[1]
+		gbs := bench_q3k_shape(&drv, &kt, stream, wq3, q8k, y, ni, no, iters) or {
+			println('q3k gemv: ${err}')
+			exit(1)
+		}
+		per_ms := f64(u64(no) * u64(ni / 256 * 110)) / (gbs * 1e9) * 1e3
+		println('q3k ${ni:5d} -> ${no:6d}: ${gbs:6.1f} GB/s  ${per_ms:6.3f} ms/launch')
+	}
+	// Batched routed MoE (8 slots in one launch per projection).
+	wpool := drv.mem_alloc(u64(8) * u64(1351680)) or { println('alloc wpool: ${err}'); exit(1) }
+	meta := drv.mem_alloc(128) or { println('alloc meta: ${err}'); exit(1) }
+	bgu := drv.mem_alloc(u64(2 * 8 * 512) * 4) or { println('alloc gu: ${err}'); exit(1) }
+	mut hm := [18]i32{}
+	hm[0] = 8
+	for j in 0 .. 8 {
+		hm[2 + j] = i32(j)
+	}
+	mut hw := [8]f32{init: 1.0}
+	unsafe { C.memcpy(voidptr(u64(&hm[0]) + 40), voidptr(&hw[0]), 32) }
+	drv.memcpy_htod(meta, unsafe { voidptr(&hm[0]) }, 72) or { println('meta: ${err}'); exit(1) }
+	pgu, bgu2 := bench_moe_batched(&drv, &kt, stream, wpool, meta, q8k, bgu, y, iters) or {
+		println('moe bench: ${err}')
+		exit(1)
+	}
+	println('moe 8 slots gate+up: per-expert ${pgu:5.1f} -> batched ${bgu2:5.1f} GB/s')
 
 	// Parity on a small matrix against a CPU reconstruction of the same bytes.
 	ni := 1024

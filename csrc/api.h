@@ -225,6 +225,29 @@ QW4_KERNEL void qwen4_gemm_q3k(const uint8_t *w, const uint8_t *xq8k,
 QW4_KERNEL void qwen4_swiglu_quant_q8k(const float *g, const float *u,
                                       uint8_t *out, int n_tok, int n_ff);
 
+// Batted routed-expert decode kernels. All take a tiny device `meta` packet
+// ([0]=kk, [1]=use_delta, [2..9]=slot ids, [10..17]=weights as f32 bits) and use
+// fixed 8-slot grids with `slot >= kk` early exit, so the launch shape never
+// depends on the routing and a CUDA graph can capture it unchanged.
+//
+// qwen4_moe_gate_up: one Q3_K GEMV per (slot, gate/up) in a single launch.
+// grid = (ceil(n_out/8), 8, 2), block = 256. gu = [2][8][n_out].
+QW4_KERNEL void qwen4_moe_gate_up(const uint8_t *w_pool, const int *meta,
+                                 const uint8_t *xq8k, float *gu, int n_in,
+                                 int n_out, int expert_stride, int gu_off);
+
+// qwen4_moe_swiglu_quant: silu(gate)*up -> block_q8_K for every active slot.
+// grid = (n_ff/256, 8), block = 256. mid = [8][n_ff/256][292 B].
+QW4_KERNEL void qwen4_moe_swiglu_quant(const float *gu, uint8_t *mid,
+                                      const int *meta, int n_ff);
+
+// qwen4_moe_combine: g = sum_j w[j]*ys[j]; out = y_shared + (y_delta + g)
+// (or y_shared + g when use_delta == 0) -- the exact fp32 order of the old
+// zero + kk scatter-accumulates + add_residual chain.
+QW4_KERNEL void qwen4_moe_combine(const float *y_shared, const float *y_delta,
+                                 const float *ys, const int *meta,
+                                 float *out, int n);
+
 // b-step Gated DeltaNet; S[hv][v][k] read/written once per chunk.
 QW4_KERNEL void qwen4_gdn_step_batch(float *S, const float *q, const float *k,
                                     const float *v, const float *decay,
@@ -301,11 +324,6 @@ QW4_KERNEL void qwen4_swiglu_f32(const float *g, const float *u, float *y,
 QW4_KERNEL void qwen4_swiglu_quant_q8_1(const float *g, const float *u,
                                         float *y, int8_t *q, float *dq,
                                         float *sq, int n);
-
-// B1: out = a + (b + c) in one launch (was add_residual twice; the fp32 order
-// is (b + c) then + a, identical to the two-call chain).
-QW4_KERNEL void qwen4_moe_add3(const float *a, const float *b, const float *c,
-                               float *y, int n);
 
 // y = silu(x * scale); y = out_scale * sigmoid(x * in_scale). GGUF HC post-ops.
 QW4_KERNEL void qwen4_silu_scale(const float *x, float *y, int n, float scale);
