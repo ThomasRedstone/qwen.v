@@ -141,6 +141,17 @@ QW4_KERNEL void qwen4_qsa_index(const float *q_idx, const float *idx_cache,
                                 int n_valid, int bypass, float *scores,
                                 uint16_t *active_groups, int *n_active);
 
+// B6a batched indexer for prefill micro-chunks: one warp per query token,
+// 32 key groups per CTA in shared K; bit-exact score order vs qwen4_qsa_index.
+QW4_KERNEL void qwen4_qsa_index_score_batch(const float *q_idx,
+                                            const float *idx_cache,
+                                            float *scores, int bn, int q_stride,
+                                            int pos0, int ngroups_max,
+                                            int stride_g);
+QW4_KERNEL void qwen4_qsa_topk512_batch(const float *scores,
+                                        uint16_t *active_groups,
+                                        int *n_active, int pos0, int stride_g);
+
 QW4_KERNEL void qwen4_qsa_attend_q8(const float *q, const uint8_t *k,
                                     const uint8_t *v, const uint16_t *active,
                                     int n_active, int tail_from, int n_tail,
@@ -150,6 +161,15 @@ QW4_KERNEL void qwen4_qsa_attend_q4(const float *q, const uint8_t *k,
                                     const uint8_t *v, const uint16_t *active,
                                     int n_active, int tail_from, int n_tail,
                                     float *pO, float *pm, float *pl);
+
+QW4_KERNEL void qwen4_qsa_attend_q8_dev(const float *q, const uint8_t *k,
+                                        const uint8_t *v, const uint16_t *active,
+                                        const int *n_active_dev, int tail_from,
+                                        int n_tail, float *pO, float *pm, float *pl);
+QW4_KERNEL void qwen4_qsa_attend_q4_dev(const float *q, const uint8_t *k,
+                                        const uint8_t *v, const uint16_t *active,
+                                        const int *n_active_dev, int tail_from,
+                                        int n_tail, float *pO, float *pm, float *pl);
 
 QW4_KERNEL void qwen4_qsa_reduce_gate(const float *pO, const float *pm,
                                       const float *pl, const float *gate,

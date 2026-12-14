@@ -251,6 +251,193 @@ qwen4_qsa_index(const float *__restrict__ q_idx,
     }
 }
 
+// -------------------------------------------------------- batched index (B6a)
+//
+// Batched over a prefill micro-chunk (bn <= 64 tokens) with one warp per query
+// token and 32 key groups staged per CTA in shared memory. Per group it
+// reproduces qwen4_qsa_index's exact lane-strided 4-term FMA chain and warp_sum
+// tree, so scores are bit-identical to the single-token kernel; topk then uses
+// the same top-byte cutoff/tie order so active_groups and n_active are bit-exact.
+#define QSA_BATCH_G 32
+
+extern "C" __global__ void __launch_bounds__(256, 3)
+qwen4_qsa_index_score_batch(const float *__restrict__ q_idx,
+                            const float *__restrict__ idx_cache,
+                            float *__restrict__ scores,
+                            int bn, int q_stride, int pos0,
+                            int ngroups_max, int stride_g) {
+    __shared__ __align__(16) float smem_k[QSA_BATCH_G][QWEN4_INDEXER_HEAD_DIM];
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int t_glob = blockIdx.y * 8 + warp;
+    const int g_base = blockIdx.x * QSA_BATCH_G;
+    const bool active_tok = t_glob < bn;
+    const int ngroups_t = active_tok ? (pos0 + t_glob + 1) / QWEN4_INDEXER_RATIO : 0;
+
+    float qv[4][4];
+    if (active_tok) {
+        const float *qt = q_idx + (size_t)t_glob * (size_t)q_stride;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const float *qh = qt + (size_t)h * QWEN4_INDEXER_HEAD_DIM;
+            qv[h][0] = qh[lane + 0];
+            qv[h][1] = qh[lane + 32];
+            qv[h][2] = qh[lane + 64];
+            qv[h][3] = qh[lane + 96];
+        }
+    } else {
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            qv[h][0] = 0.0f; qv[h][1] = 0.0f; qv[h][2] = 0.0f; qv[h][3] = 0.0f;
+        }
+    }
+
+    // Cooperative K tile load: 256 threads x 4 float4 = 32 rows x 128 floats.
+    for (int i = 0; i < 4; ++i) {
+        const int idx4 = tid + i * 256;
+        const int row = idx4 >> 5;          // 0..31
+        const int col = (idx4 & 31) << 2;   // 0..124 step 4
+        const int g = g_base + row;
+        float4 kv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (g < ngroups_max) {
+            kv = *reinterpret_cast<const float4 *>(
+                idx_cache + (size_t)g * QWEN4_INDEXER_HEAD_DIM + col);
+        }
+        *reinterpret_cast<float4 *>(&smem_k[row][col]) = kv;
+    }
+    __syncthreads();
+
+    if (!active_tok) return;
+    for (int gl = 0; gl < QSA_BATCH_G; ++gl) {
+        const int g = g_base + gl;
+        if (g >= stride_g) break;
+        if (g < ngroups_t) {
+            const float *ks = &smem_k[gl][0];
+            const float k0 = ks[lane + 0];
+            const float k1 = ks[lane + 32];
+            const float k2 = ks[lane + 64];
+            const float k3 = ks[lane + 96];
+            float tot = 0.0f;
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                float ps = 0.0f;
+                ps = fmaf(qv[h][0], k0, ps);
+                ps = fmaf(qv[h][1], k1, ps);
+                ps = fmaf(qv[h][2], k2, ps);
+                ps = fmaf(qv[h][3], k3, ps);
+                ps = warp_sum(ps);
+                tot += fmaxf(0.0f, ps);
+            }
+            if (lane == 0)
+                scores[(size_t)t_glob * stride_g + g] =
+                    tot * rsqrtf((float)QWEN4_INDEXER_HEAD_DIM);
+        } else if (lane == 0) {
+            scores[(size_t)t_glob * stride_g + g] = -INFINITY;
+        }
+    }
+}
+
+// One CTA (256 threads) per query token. Replicates qwen4_qsa_index's top-byte
+// cutoff histogram and its two-pass ordering: all groups with bin > cutoff in
+// ascending g, then the first tie_quota groups with bin == cutoff in ascending
+// g. n_active is written on device so attend needs no host round-trip.
+extern "C" __global__ void __launch_bounds__(256, 4)
+qwen4_qsa_topk512_batch(const float *__restrict__ scores,
+                        uint16_t *__restrict__ active_groups,
+                        int *__restrict__ n_active,
+                        int pos0, int stride_g) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int t = blockIdx.x;
+    const int ngroups_t = (pos0 + t + 1) / QWEN4_INDEXER_RATIO;
+    const int budget = QSA_GROUP_BUDGET;
+    uint16_t *out = active_groups + (size_t)t * budget;
+
+    if (ngroups_t <= budget) {
+        for (int g = tid; g < ngroups_t; g += blockDim.x) out[g] = (uint16_t)g;
+        if (tid == 0) n_active[t] = ngroups_t;
+        return;
+    }
+
+    const float *row = scores + (size_t)t * stride_g;
+    __shared__ int hist[256];
+    __shared__ int s_cutoff;
+    __shared__ int s_gt;
+    __shared__ int s_quota;
+    __shared__ int s_wgt[8];
+    __shared__ int s_weq[8];
+
+    for (int i = tid; i < 256; i += blockDim.x) hist[i] = 0;
+    __syncthreads();
+    for (int g = tid; g < ngroups_t; g += blockDim.x) {
+        const unsigned u = __float_as_uint(row[g]);
+        const unsigned key = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+        atomicAdd(&hist[key >> 24], 1);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int acc = 0;
+        int bin = 255;
+        for (; bin > 0; --bin) {
+            if (acc + hist[bin] >= budget) break;
+            acc += hist[bin];
+        }
+        s_cutoff = bin;
+        s_gt = acc;
+        s_quota = budget - acc;
+    }
+    __syncthreads();
+
+    const int cutoff = s_cutoff;
+    const int n_gt = s_gt;
+    const int quota = s_quota;
+    int gt_base = 0;
+    int eq_seen = 0;
+    const unsigned lane_lt = (lane == 0) ? 0u : ((1u << lane) - 1u);
+
+    for (int base = 0; base < ngroups_t; base += blockDim.x) {
+        const int g = base + tid;
+        const bool valid = g < ngroups_t;
+        int bin = -1;
+        if (valid) {
+            const unsigned u = __float_as_uint(row[g]);
+            const unsigned key = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+            bin = (int)(key >> 24);
+        }
+        const bool is_gt = valid && (bin > cutoff);
+        const bool is_eq = valid && (bin == cutoff);
+        const unsigned m_gt = __ballot_sync(0xffffffffu, is_gt);
+        const unsigned m_eq = __ballot_sync(0xffffffffu, is_eq);
+        if (lane == 0) {
+            s_wgt[warp] = __popc(m_gt);
+            s_weq[warp] = __popc(m_eq);
+        }
+        __syncthreads();
+
+        int wgt_off = 0, weq_off = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w < warp) { wgt_off += s_wgt[w]; weq_off += s_weq[w]; }
+        }
+        if (is_gt) {
+            out[gt_base + wgt_off + __popc(m_gt & lane_lt)] = (uint16_t)g;
+        } else if (is_eq) {
+            const int er = eq_seen + weq_off + __popc(m_eq & lane_lt);
+            if (er < quota) out[n_gt + er] = (uint16_t)g;
+        }
+        int cgt = 0, ceq = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) { cgt += s_wgt[w]; ceq += s_weq[w]; }
+        gt_base += cgt;
+        eq_seen += ceq;
+        __syncthreads();
+    }
+    if (tid == 0) n_active[t] = n_gt + quota;
+}
+
 // ----------------------------------------------------------------- attend
 
 // One token through the online-softmax loop. Kept as a forceinline device
@@ -361,6 +548,25 @@ qwen4_qsa_attend_q4(const float *q, const uint8_t *k, const uint8_t *v,
                     const uint16_t *active, int n_active, int tail_from, int n_tail,
                     float *pO, float *pm, float *pl) {
     attend_body<true>(q, k, v, active, n_active, tail_from, n_tail, pO, pm, pl);
+}
+
+// Device-n_active variants for batched prefill: n_active is read from the
+// device buffer written by qwen4_qsa_topk512_batch, eliminating the per-token
+// 4 B DtoH + cuStreamSynchronize round-trip.
+extern "C" __global__ void __launch_bounds__(256, 2)
+qwen4_qsa_attend_q8_dev(const float *q, const uint8_t *k, const uint8_t *v,
+                        const uint16_t *active, const int *n_active_dev,
+                        int tail_from, int n_tail,
+                        float *pO, float *pm, float *pl) {
+    attend_body<false>(q, k, v, active, *n_active_dev, tail_from, n_tail, pO, pm, pl);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+qwen4_qsa_attend_q4_dev(const float *q, const uint8_t *k, const uint8_t *v,
+                        const uint16_t *active, const int *n_active_dev,
+                        int tail_from, int n_tail,
+                        float *pO, float *pm, float *pl) {
+    attend_body<true>(q, k, v, active, *n_active_dev, tail_from, n_tail, pO, pm, pl);
 }
 
 // ------------------------------------------------------------ reduce/gate

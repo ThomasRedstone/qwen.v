@@ -615,6 +615,13 @@ static int qsa() {
             std::vector<float> yg(HQ*HD); CK(cudaMemcpy(yg.data(),dy,HQ*HD*4,cudaMemcpyDeviceToHost));
             std::vector<double> yref; ref_attn(q,gate,K8d,V8d,N,active,nact,tail_from,n_tail,yref);
             report("attend_q8+reduce_gate", yg.data(), yref.data(), HQ*HD, 0.999);
+            CK(cudaMemset(dy,0,HQ*HD*4));
+            qwen4_qsa_attend_q8_dev<<<dim3(2,8),256>>>(dq,dk8,dv8,dact2,dnac,tail_from,n_tail,dpO,dpm,dpl);
+            qwen4_qsa_reduce_gate<<<HQ,256>>>(dpO,dpm,dpl,dga,dy); CK(cudaDeviceSynchronize());
+            std::vector<float> ygd(HQ*HD); CK(cudaMemcpy(ygd.data(),dy,HQ*HD*4,cudaMemcpyDeviceToHost));
+            int dev_bad=0; for(int i=0;i<HQ*HD;++i) if(memcmp(&yg[i],&ygd[i],4)!=0) dev_bad++;
+            printf("  attend_q8_dev (ptr n_active)      bit-diff=%d/%d  %s\n", dev_bad, HQ*HD, dev_bad?"FAIL":"OK");
+            if(dev_bad) g_fail=1;
             uint8_t *dk4,*dv4; CK(cudaMalloc(&dk4,k4.size())); CK(cudaMalloc(&dv4,v4.size()));
             CK(cudaMemcpy(dk4,k4.data(),k4.size(),cudaMemcpyHostToDevice)); CK(cudaMemcpy(dv4,v4.data(),v4.size(),cudaMemcpyHostToDevice));
             qwen4_qsa_attend_q4<<<dim3(2,8),256>>>(dq,dk4,dv4,dact2,nact,tail_from,n_tail,dpO,dpm,dpl);
@@ -622,6 +629,72 @@ static int qsa() {
             CK(cudaMemcpy(yg.data(),dy,HQ*HD*4,cudaMemcpyDeviceToHost));
             std::vector<double> yref4; ref_attn(q,gate,K4d,V4d,N,active,nact,tail_from,n_tail,yref4);
             report("attend_q4+reduce_gate", yg.data(), yref4.data(), HQ*HD, 0.99);
+        }
+    }
+    // 4. B6a batched indexer: scores + active_groups + n_active bit-exact vs
+    // per-token qwen4_qsa_index, including bypass boundaries and exact ties.
+    {
+        const int Ns[6] = {64, 2048, 2049, 2052, 4096, 16384};
+        for (int ni = 0; ni < 6; ++ni) {
+            const int N = Ns[ni];
+            const int bn = (N >= 8) ? 8 : 1;
+            const int pos0 = N - bn;
+            const int max_ng = (pos0 + bn) / RATIO;
+            const int stride_g = max_ng > 0 ? ((max_ng + 31) / 32) * 32 : 32;
+            const int q_stride = (IH + 1) * IHD;
+            std::vector<float> Q((size_t)bn * q_stride);
+            for (auto &v : Q) v = rf();
+            std::vector<float> K((size_t)stride_g * IHD, 0.0f);
+            for (auto &v : K) v = rf();
+            if (N == 2052) {
+                // Exact-score tie case at the first sparse boundary: every key equal.
+                for (int g = 1; g < max_ng; ++g)
+                    memcpy(&K[(size_t)g * IHD], &K[0], (size_t)IHD * 4);
+            }
+            float *dQ,*dK,*dSc,*dScRef; uint16_t *dAct,*dActRef; int *dNac,*dNacRef;
+            CK(cudaMalloc(&dQ, Q.size()*4)); CK(cudaMalloc(&dK, K.size()*4));
+            CK(cudaMalloc(&dSc, (size_t)bn*stride_g*4)); CK(cudaMalloc(&dScRef, (size_t)stride_g*4));
+            CK(cudaMalloc(&dAct, (size_t)bn*512*2)); CK(cudaMalloc(&dActRef, 512*2));
+            CK(cudaMalloc(&dNac, bn*4)); CK(cudaMalloc(&dNacRef, 4));
+            CK(cudaMemcpy(dQ, Q.data(), Q.size()*4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dK, K.data(), K.size()*4, cudaMemcpyHostToDevice));
+            qwen4_qsa_index_score_batch<<<dim3(stride_g/32, (bn+7)/8),256>>>(
+                dQ, dK, dSc, bn, q_stride, pos0, max_ng, stride_g);
+            qwen4_qsa_topk512_batch<<<bn,256>>>(dSc, dAct, dNac, pos0, stride_g);
+            CK(cudaDeviceSynchronize());
+            std::vector<float> sc((size_t)bn*stride_g), scr(stride_g);
+            std::vector<uint16_t> act((size_t)bn*512), actr(512);
+            std::vector<int> nac(bn), nacr(1);
+            CK(cudaMemcpy(sc.data(), dSc, sc.size()*4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(act.data(), dAct, act.size()*2, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(nac.data(), dNac, bn*4, cudaMemcpyDeviceToHost));
+            int sc_bad=0, act_bad=0, nac_bad=0;
+            for (int t = 0; t < bn; ++t) {
+                const int nv = pos0 + t + 1;
+                const int ng = nv / RATIO;
+                const int bypass = (ng <= 512) ? 1 : 0;
+                CK(cudaMemset(dScRef, 0, (size_t)stride_g*4));
+                qwen4_qsa_index<<<1,256>>>(dQ + (size_t)t*q_stride, dK, nv, bypass,
+                                           dScRef, dActRef, dNacRef);
+                CK(cudaDeviceSynchronize());
+                CK(cudaMemcpy(scr.data(), dScRef, (size_t)stride_g*4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(actr.data(), dActRef, 512*2, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(nacr.data(), dNacRef, 4, cudaMemcpyDeviceToHost));
+                for (int g = 0; g < ng; ++g)
+                    if (memcmp(&sc[(size_t)t*stride_g + g], &scr[g], 4) != 0) sc_bad++;
+                if (nac[t] != nacr[0]) {
+                    nac_bad++;
+                } else {
+                    for (int i = 0; i < nacr[0]; ++i)
+                        if (act[(size_t)t*512 + i] != actr[i]) { act_bad++; break; }
+                }
+            }
+            const bool ok = (sc_bad == 0 && act_bad == 0 && nac_bad == 0);
+            printf("  qsa batch indexer N=%d bn=%d       %s (score_bad=%d active_bad=%d nac_bad=%d)\n",
+                   N, bn, ok ? "OK" : "FAIL", sc_bad, act_bad, nac_bad);
+            if (!ok) g_fail = 1;
+            cudaFree(dQ); cudaFree(dK); cudaFree(dSc); cudaFree(dScRef);
+            cudaFree(dAct); cudaFree(dActRef); cudaFree(dNac); cudaFree(dNacRef);
         }
     }
     return 0;

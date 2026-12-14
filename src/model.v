@@ -2214,8 +2214,38 @@ fn (mut m Model) pf_gdn(l int, base int, bn int) ! {
 		pv.x_out + u64(base) * pf_dbytes)!
 }
 
-// QSA for a micro-chunk: batched dense projections, then per-token sparse
-// attention core (v1 ruling), then batched out projection.
+// Per-token QSA prep: RoPE upload, q/k/indexer-q norm+RoPE, KV append, indexer
+// append. Shared by the batched B6a path and the per-token fallback.
+fn (mut m Model) pf_qsa_prep_tok(l int, t int, pos int, layer u64, kv_layer u64,
+	idx_layer u64, roll_sum u64) ! {
+	pv := m.arena.prefill
+	qgate_t := pv.qkv + u64(t) * u64(qsa_hq * qsa_head_dim * 2) * 4
+	k_t := pv.qsa_k + u64(t) * u64(qsa_hkv * qsa_head_dim) * 4
+	v_t := pv.qsa_v + u64(t) * u64(qsa_hkv * qsa_head_dim) * 4
+	idx_t := pv.idx_qk + u64(t) * u64((indexer_heads + 1) * indexer_head_dim) * 4
+	cos_pos := pv.rope
+	sin_pos := pv.rope + 32 * 4
+	cos_grp := pv.rope + 64 * 4
+	sin_grp := pv.rope + 96 * 4
+	m.pf_upload_rope(pv.rope, pos)!
+	m.kt.qwen4_head_norm_rope_f32(m.drv, u32(qsa_hq), 1, 1, 256, 1, 1, 0, m.compute, qgate_t,
+		soff(layer, dense_qsa_q_norm[l]), cos_pos, sin_pos, qgate_t, qsa_hq, qsa_head_dim,
+		qsa_rot, m.eps)!
+	m.kt.qwen4_head_norm_rope_f32(m.drv, u32(qsa_hkv), 1, 1, 256, 1, 1, 0, m.compute, k_t,
+		soff(layer, dense_qsa_k_norm[l]), cos_pos, sin_pos, k_t, qsa_hkv, qsa_head_dim, qsa_rot,
+		m.eps)!
+	m.kt.qwen4_head_norm_rope_f32(m.drv, u32(indexer_heads), 1, 1, 256, 1, 1, 0, m.compute,
+		idx_t, soff(layer, dense_qsa_idx_qn[l]), cos_pos, sin_pos, idx_t, indexer_heads,
+		indexer_head_dim, qsa_rot, m.eps)!
+	m.pf_append_kv(kv_layer, k_t, v_t, pos)!
+	idx_k_tok := idx_t + u64(indexer_heads * indexer_head_dim) * 4
+	m.kt.qwen4_qsa_indexer_append(m.drv, 1, 1, 1, 128, 1, 1, 0, m.compute, idx_layer, roll_sum,
+		idx_k_tok, soff(layer, dense_qsa_idx_kn[l]), cos_grp, sin_grp, m.eps, pos, qsa_rot)!
+}
+
+// QSA for a micro-chunk: batched dense projections, then the batched B6a
+// indexer (score/selection/device-n_active) with per-token attention, or the
+// per-token fallback when the MoE alias is too small, then batched out proj.
 fn (mut m Model) pf_qsa(l int, base int, bn int, pos0 int) ! {
 	pv := m.arena.prefill
 	a := m.arena
@@ -2236,58 +2266,87 @@ fn (mut m Model) pf_qsa(l int, base int, bn int, pos0 int) ! {
 	m.pf_gemm(soff(layer, dense_qsa_idx_qk[l]), pv.q8_a, pv.d8_a, bn, d_model,
 		(indexer_heads + 1) * indexer_head_dim, pv.idx_qk)!
 
-	cos_pos := pv.rope
-	sin_pos := pv.rope + 32 * 4
-	cos_grp := pv.rope + 64 * 4
-	sin_grp := pv.rope + 96 * 4
-	for t in 0 .. bn {
-		pos := pos0 + t
-		qgate_t := pv.qkv + u64(t) * u64(qsa_hq * qsa_head_dim * 2) * 4
-		k_t := pv.qsa_k + u64(t) * u64(qsa_hkv * qsa_head_dim) * 4
-		v_t := pv.qsa_v + u64(t) * u64(qsa_hkv * qsa_head_dim) * 4
-		idx_t := pv.idx_qk + u64(t) * u64((indexer_heads + 1) * indexer_head_dim) * 4
-		m.pf_upload_rope(pv.rope, pos)!
-		m.kt.qwen4_head_norm_rope_f32(m.drv, u32(qsa_hq), 1, 1, 256, 1, 1, 0, m.compute, qgate_t,
-			soff(layer, dense_qsa_q_norm[l]), cos_pos, sin_pos, qgate_t, qsa_hq, qsa_head_dim,
-			qsa_rot, m.eps)!
-		m.kt.qwen4_head_norm_rope_f32(m.drv, u32(qsa_hkv), 1, 1, 256, 1, 1, 0, m.compute, k_t,
-			soff(layer, dense_qsa_k_norm[l]), cos_pos, sin_pos, k_t, qsa_hkv, qsa_head_dim, qsa_rot,
-			m.eps)!
-		m.kt.qwen4_head_norm_rope_f32(m.drv, u32(indexer_heads), 1, 1, 256, 1, 1, 0, m.compute,
-			idx_t, soff(layer, dense_qsa_idx_qn[l]), cos_pos, sin_pos, idx_t, indexer_heads,
-			indexer_head_dim, qsa_rot, m.eps)!
-		m.pf_append_kv(kv_layer, k_t, v_t, pos)!
-		idx_k_tok := idx_t + u64(indexer_heads * indexer_head_dim) * 4
-		m.kt.qwen4_qsa_indexer_append(m.drv, 1, 1, 1, 128, 1, 1, 0, m.compute, idx_layer, roll_sum,
-			idx_k_tok, soff(layer, dense_qsa_idx_kn[l]), cos_grp, sin_grp, m.eps, pos, qsa_rot)!
-		n_valid := pos + 1
-		ngroups := n_valid / indexer_ratio
-		bypass := if ngroups <= indexer_budget / indexer_ratio { 1 } else { 0 }
-		m.kt.qwen4_qsa_index(m.drv, 1, 1, 1, 256, 1, 1, 0, m.compute, idx_t, idx_layer, n_valid,
-			bypass, pv.idx_scores, pv.active_groups, pv.idx_n_active)!
-		mut n_active := ngroups
-		if bypass == 0 {
-			m.drv.memcpy_dtoh_async(a.h_argmax, pv.idx_n_active, 4, m.compute)!
-			m.drv.stream_sync(m.compute)!
-			n_active = unsafe { *&i32(a.h_argmax) }
+	max_ngroups := (pos0 + bn) / indexer_ratio
+	stride_g := if max_ngroups == 0 { 32 } else { ((max_ngroups + 31) / 32) * 32 }
+	scores_bytes := u64(bn) * u64(stride_g) * 4
+	active_off := align_u64(scores_bytes, 256)
+	active_bytes := u64(bn) * u64(indexer_budget / indexer_ratio) * 2
+	nact_off := align_u64(active_off + active_bytes, 256)
+	b6_total := nact_off + u64(bn) * 4
+	b6_ok := bn <= 64 && u64(m.pf_b_cur) * 2624 >= b6_total
+
+	if b6_ok {
+		for t in 0 .. bn {
+			m.pf_qsa_prep_tok(l, t, pos0 + t, layer, kv_layer, idx_layer, roll_sum)!
 		}
-		tail_from := ngroups * indexer_ratio
-		n_tail := n_valid - tail_from
-		p_out := pv.split_kv_out
-		pm := pv.split_kv_out + u64(qsa_hq * 8 * qsa_head_dim) * 4
-		pl := pm + u64(qsa_hq * 8) * 4
-		if m.kv_q4 {
-			m.kt.qwen4_qsa_attend_q4(m.drv, 2, 8, 1, 256, 1, 1, 0, m.compute, qgate_t, kv_layer,
-				kv_layer + m.kv_half_bytes, pv.active_groups, n_active, tail_from, n_tail, p_out,
-				pm, pl)!
-		} else {
-			m.kt.qwen4_qsa_attend_q8(m.drv, 2, 8, 1, 256, 1, 1, 0, m.compute, qgate_t, kv_layer,
-				kv_layer + m.kv_half_bytes, pv.active_groups, n_active, tail_from, n_tail, p_out,
-				pm, pl)!
+		scores_p := pv.moe_pkt_dev
+		active_p := pv.moe_pkt_dev + active_off
+		nact_p := pv.moe_pkt_dev + nact_off
+		m.kt.qwen4_qsa_index_score_batch(m.drv, u32(stride_g / 32), u32(cdiv(bn, 8)), 1, 256, 1, 1,
+			0, m.compute, pv.idx_qk, idx_layer, scores_p, bn,
+			(indexer_heads + 1) * indexer_head_dim, pos0, max_ngroups, stride_g)!
+		m.kt.qwen4_qsa_topk512_batch(m.drv, u32(bn), 1, 1, 256, 1, 1, 0, m.compute, scores_p,
+			active_p, nact_p, pos0, stride_g)!
+		for t in 0 .. bn {
+			pos := pos0 + t
+			n_valid := pos + 1
+			ngroups := n_valid / indexer_ratio
+			tail_from := ngroups * indexer_ratio
+			n_tail := n_valid - tail_from
+			qgate_t := pv.qkv + u64(t) * u64(qsa_hq * qsa_head_dim * 2) * 4
+			p_out := pv.split_kv_out
+			pm := pv.split_kv_out + u64(qsa_hq * 8 * qsa_head_dim) * 4
+			pl := pm + u64(qsa_hq * 8) * 4
+			act_t := active_p + u64(t) * u64(indexer_budget / indexer_ratio) * 2
+			nact_t := nact_p + u64(t) * 4
+			if m.kv_q4 {
+				m.kt.qwen4_qsa_attend_q4_dev(m.drv, 2, 8, 1, 256, 1, 1, 0, m.compute, qgate_t,
+					kv_layer, kv_layer + m.kv_half_bytes, act_t, nact_t, tail_from, n_tail, p_out,
+					pm, pl)!
+			} else {
+				m.kt.qwen4_qsa_attend_q8_dev(m.drv, 2, 8, 1, 256, 1, 1, 0, m.compute, qgate_t,
+					kv_layer, kv_layer + m.kv_half_bytes, act_t, nact_t, tail_from, n_tail, p_out,
+					pm, pl)!
+			}
+			gate := qgate_t + u64(qsa_hq * qsa_head_dim) * 4
+			m.kt.qwen4_qsa_reduce_gate(m.drv, u32(qsa_hq), 1, 1, 256, 1, 1, 0, m.compute, p_out, pm,
+				pl, gate, pv.o + u64(t) * u64(valdim) * 4)!
 		}
-		gate := qgate_t + u64(qsa_hq * qsa_head_dim) * 4
-		m.kt.qwen4_qsa_reduce_gate(m.drv, u32(qsa_hq), 1, 1, 256, 1, 1, 0, m.compute, p_out, pm, pl,
-			gate, pv.o + u64(t) * u64(valdim) * 4)!
+	} else {
+		for t in 0 .. bn {
+			pos := pos0 + t
+			m.pf_qsa_prep_tok(l, t, pos, layer, kv_layer, idx_layer, roll_sum)!
+			idx_t := pv.idx_qk + u64(t) * u64((indexer_heads + 1) * indexer_head_dim) * 4
+			n_valid := pos + 1
+			ngroups := n_valid / indexer_ratio
+			bypass := if ngroups <= indexer_budget / indexer_ratio { 1 } else { 0 }
+			m.kt.qwen4_qsa_index(m.drv, 1, 1, 1, 256, 1, 1, 0, m.compute, idx_t, idx_layer,
+				n_valid, bypass, pv.idx_scores, pv.active_groups, pv.idx_n_active)!
+			mut n_active := ngroups
+			if bypass == 0 {
+				m.drv.memcpy_dtoh_async(a.h_argmax, pv.idx_n_active, 4, m.compute)!
+				m.drv.stream_sync(m.compute)!
+				n_active = unsafe { *&i32(a.h_argmax) }
+			}
+			tail_from := ngroups * indexer_ratio
+			n_tail := n_valid - tail_from
+			qgate_t := pv.qkv + u64(t) * u64(qsa_hq * qsa_head_dim * 2) * 4
+			p_out := pv.split_kv_out
+			pm := pv.split_kv_out + u64(qsa_hq * 8 * qsa_head_dim) * 4
+			pl := pm + u64(qsa_hq * 8) * 4
+			if m.kv_q4 {
+				m.kt.qwen4_qsa_attend_q4(m.drv, 2, 8, 1, 256, 1, 1, 0, m.compute, qgate_t, kv_layer,
+					kv_layer + m.kv_half_bytes, pv.active_groups, n_active, tail_from, n_tail, p_out,
+					pm, pl)!
+			} else {
+				m.kt.qwen4_qsa_attend_q8(m.drv, 2, 8, 1, 256, 1, 1, 0, m.compute, qgate_t, kv_layer,
+					kv_layer + m.kv_half_bytes, pv.active_groups, n_active, tail_from, n_tail, p_out,
+					pm, pl)!
+			}
+			gate := qgate_t + u64(qsa_hq * qsa_head_dim) * 4
+			m.kt.qwen4_qsa_reduce_gate(m.drv, u32(qsa_hq), 1, 1, 256, 1, 1, 0, m.compute, p_out, pm,
+				pl, gate, pv.o + u64(t) * u64(valdim) * 4)!
+		}
 	}
 	m.pf_quant_b(pv.o, pv.q8_o, pv.d8_o, bn, valdim)!
 	m.pf_gemm(soff(layer, dense_qsa_o[l]), pv.q8_o, pv.d8_o, bn, valdim, d_model,
