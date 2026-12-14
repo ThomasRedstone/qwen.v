@@ -16,6 +16,7 @@
     <div class="snapshot">
       <span class="badge" id="branchBadge"></span>
       <span class="badge" id="dateBadge"></span>
+      <button type="button" class="journal-pill" id="journalOpen" aria-controls="journalPage" aria-expanded="false">JOURNAL</button>
     </div>
   </header>
 
@@ -26,7 +27,7 @@
       <span class="hud-mode" id="hudMode">CURRENT BASELINE · MEASURED</span>
     </div>
     <div class="hud-grid">
-      <div class="hud-metric">
+      <div class="hud-metric" data-metric="decode">
         <span class="hud-label">Decode Speed</span>
         <div class="hud-val-row">
           <span class="hud-value" id="hudDecodeTps">—</span>
@@ -37,7 +38,7 @@
         <span class="hud-detail" id="hudDecodeDetail"></span>
         <div class="hud-meter" id="hudDecodeMeter"></div>
       </div>
-      <div class="hud-metric">
+      <div class="hud-metric" data-metric="prefill">
         <span class="hud-label">2k Prefill TTFT</span>
         <div class="hud-val-row">
           <span class="hud-value" id="hudTtft">—</span>
@@ -47,26 +48,25 @@
         <span class="hud-detail" id="hudPrefillDetail">prompt ingest throughput</span>
         <div class="hud-meter" id="hudPrefillMeter"></div>
       </div>
-      <div class="hud-metric">
-        <span class="hud-label">Peak VRAM</span>
+      <div class="hud-metric" data-metric="memory">
+        <span class="hud-label">Memory · VRAM / RAM</span>
         <div class="hud-val-row">
-          <span class="hud-value" id="hudVram">—</span>
-          <span class="hud-sub">/ 4096 MiB</span>
+          <span class="hud-value" id="hudMemTotal">—</span>
+          <span class="hud-sub" id="hudMemSplit">—</span>
         </div>
-        <span class="hud-badge is-warn" id="hudVramBadge" hidden>Near 4 GB Cap</span>
-        <span class="hud-detail" id="hudVramDetail"></span>
-        <div class="hud-meter" id="hudVramMeter"></div>
+        <span class="hud-detail" id="hudMemDetail"></span>
+        <div class="hud-meter" id="hudMemMeter"></div>
       </div>
-      <div class="hud-metric">
-        <span class="hud-label">Host Anon RSS</span>
+      <div class="hud-metric" data-metric="context">
+        <span class="hud-label">Context / Quant</span>
         <div class="hud-val-row">
-          <span class="hud-value" id="hudRss">—</span>
-          <span class="hud-sub">/ 30 GB DDR4</span>
+          <span class="hud-value" id="hudCtx">—</span>
+          <span class="hud-sub" id="hudQuant">—</span>
         </div>
-        <span class="hud-detail" id="hudRssDetail"></span>
-        <div class="hud-meter" id="hudRssMeter"></div>
+        <span class="hud-detail" id="hudCtxDetail"></span>
+        <div class="hud-meter" id="hudCtxMeter"></div>
       </div>
-      <div class="hud-metric">
+      <div class="hud-metric" data-metric="ppl">
         <span class="hud-label">Perplexity (PPL)</span>
         <div class="hud-val-row">
           <span class="hud-value" id="hudPpl">—</span>
@@ -75,7 +75,7 @@
         <span class="hud-detail" id="hudPplDetail">baseline quality anchor</span>
         <div class="hud-meter" id="hudPplMeter"></div>
       </div>
-      <div class="hud-metric">
+      <div class="hud-metric" data-metric="effort">
         <span class="hud-label">Total Effort</span>
         <div class="hud-val-row">
           <span class="hud-value" id="hudEffort">—</span>
@@ -99,8 +99,6 @@
     <div class="controls-row">
       <div class="preset-group" id="presets" role="group" aria-label="Build presets"></div>
       <div class="controls-actions">
-        <button type="button" class="control-btn" id="progressJump">PROGRESS</button>
-        <button type="button" class="control-btn" id="swapJump">MODEL SWAP</button>
         <button type="button" class="control-btn danger" id="resetPath" title="Reset path to the baseline tree">RESET TREE</button>
         <button type="button" class="control-btn" id="copyLink">COPY LINK</button>
       </div>
@@ -127,7 +125,7 @@
       <button type="button" class="diagram-btn" id="viewToggle" aria-pressed="false">List</button>
     </div>
     <div class="diagram-viewport" id="diagramViewport">
-    <svg id="techSvg" class="tech-svg" viewBox="0 0 1260 940" role="img" aria-label="Interactive Qwen4-35B-A3B optimization technology tree">
+    <svg id="techSvg" class="tech-svg" viewBox="0 0 1260 1152" role="img" aria-label="Interactive Qwen4-35B-A3B optimization technology tree">
       <defs>
         <pattern id="gridFine" width="24" height="24" patternUnits="userSpaceOnUse">
           <path d="M24 0H0V24" fill="none" stroke="#131518" stroke-width="0.6" />
@@ -148,11 +146,11 @@
           <path d="M 3 1.2 L 7.5 5 L 3 8.8 z" fill="#f2f2f2" />
         </marker>
       </defs>
-      <rect width="1260" height="940" fill="#0c0d0f" />
-      <rect width="1260" height="940" fill="url(#gridFine)" />
-      <rect width="1260" height="940" fill="url(#gridMajor)" />
-      <rect class="matrix-frame" x="10" y="8" width="1240" height="924" />
-      <path class="matrix-ticks" d="M10 22V8H24 M1236 8H1250V22 M10 918V932H24 M1236 932H1250V918" />
+      <rect width="1260" height="1152" fill="#0c0d0f" />
+      <rect width="1260" height="1152" fill="url(#gridFine)" />
+      <rect width="1260" height="1152" fill="url(#gridMajor)" />
+      <rect class="matrix-frame" x="10" y="8" width="1240" height="1136" />
+      <path class="matrix-ticks" d="M10 22V8H24 M1236 8H1250V22 M10 1130V1144H24 M1236 1144H1250V1130" />
       <g id="svgLanes"></g>
       <g id="svgTiers"></g>
       <g id="svgEdges"></g>
@@ -161,6 +159,7 @@
     </svg>
     </div>
     <div class="tree-list" id="treeList" hidden></div>
+    <div class="node-info-overlay" id="nodeInfoOverlay" role="dialog" aria-modal="false" aria-label="Node information" hidden></div>
     <div class="graph-legend">
       <span class="legend-item"><i class="sw active"></i>ACTIVE BASELINE (T2)</span>
       <span class="legend-item"><i class="sw researched"></i>RESEARCHED / LANDED</span>
@@ -169,84 +168,95 @@
       <span class="legend-item"><i class="sw available"></i>AVAILABLE TECH</span>
       <span class="legend-item"><i class="sw nogo"></i>NO-GO (MEASURED)</span>
       <span class="legend-item"><i class="sw locked"></i>ENDGAME LOCKED</span>
-      <span class="legend-hint">[CLICK] ACTIVATE PATH / TOGGLE NODE &nbsp; [R] RESET</span>
+      <span class="legend-hint">[CLICK] ACTIVATE PATH / TOGGLE NODE &nbsp; [SCROLL] ZOOM &nbsp; [DRAG] PAN &nbsp; [R] RESET</span>
     </div>
   </section>
 
   <div id="liveStatus" class="sr-only" aria-live="polite" aria-atomic="true"></div>
-  <section class="inspector" id="inspector" aria-live="polite"></section>
-
-  <section class="panel progress-panel" id="progressPanel" aria-labelledby="progressTitle">
-    <div class="panel-head">
-      <h2 id="progressTitle">MEASUREMENT PROGRESS</h2>
-      <span class="muted" id="progressMeta"></span>
-    </div>
-    <p class="rescue-intro" id="progressHeadline"></p>
-    <p class="rescue-note" id="progressSummary"></p>
-    <div class="progress-milestones" id="progressMilestones"></div>
-    <div class="progress-measurements" id="progressMeasurements"></div>
-    <div class="progress-conclusion" id="progressConclusion"></div>
-  </section>
-
-  <section class="panel dead-panel" aria-labelledby="deadTitle">
-    <div class="panel-head">
-      <h2 id="deadTitle">DEAD ENDS &amp; TRAPS</h2>
-      <span class="muted">measured / calibrated research figures</span>
-    </div>
-    <div class="traps" id="traps"></div>
-  </section>
-
-  <section class="panel rescue-panel" id="rescueLab" aria-labelledby="rescueTitle">
-    <div class="panel-head">
-      <h2 id="rescueTitle">MTP RESCUE LAB</h2>
-      <span class="muted">separate experiments · not path nodes</span>
-    </div>
-    <p class="rescue-intro" id="rescueIntro"></p>
-    <div class="rescue-ideas" id="rescueIdeas"></div>
-    <div class="rescue-sensitivity" id="rescueSensitivity"></div>
-    <div class="rescue-plan" id="rescuePlan"></div>
-  </section>
-
-  <section class="panel swap-panel" id="modelSwap" aria-labelledby="swapTitle">
-    <div class="panel-head">
-      <h2 id="swapTitle">BRANCH E · MODEL SWAP</h2>
-      <span class="muted">parallel artifact · not additive to the IQ3_XXS path</span>
-    </div>
-    <p class="rescue-intro" id="swapIntro"></p>
-    <div class="swap-grid">
-      <div id="swapBench"></div>
-      <div id="swapQuant"></div>
-    </div>
-    <div class="rescue-ideas" id="swapIdeas"></div>
-    <div class="rescue-plan" id="swapGates"></div>
-  </section>
-
-  <section class="panel notes-panel" aria-labelledby="notesTitle">
-    <h2 id="notesTitle">MODEL NOTES</h2>
-    <div class="notes-grid">
-      <div>
-        <h4>WHAT IS REAL</h4>
-        <p>The T1/T2 baseline is the shipped <code>feature/gguf-iq3-xxs</code> branch: 75.8 ms/token (13.2 tok/s), ~155 s for a 2k-token prefill, 3,650 MiB VRAM, 2.7 GiB anon RSS, and 2.276 teacher-forced PPL on the real IQ3_XXS shard.</p>
-        <p>The 2026-12-12 measurement round (<code>06d9fee</code>) added decode-only pin counters to both engines and measured held-out hit rates; see Measurement Progress above. All other decode figures are projections from the clean additive model. Prefill/TTFT entries and the MTP table are measured or calibrated research figures. They are not new benchmarks produced by this dashboard.</p>
-      </div>
-      <div>
-        <h4>HOW PATHS ADD UP</h4>
-        <p>Decode: 75.8 ms + each taken node's delta, filtered to the selected engine. C2 and D1 carry <code>.q4e</code> deltas; the engine switch shows each engine's measured baseline separately. D1 excludes B3, B4, and C3; selecting it removes those conflicts.</p>
-        <p>D1 is a fork, not a dead end: it trades ~10.1 GiB of host RSS and ~0.07 PPL for a large decode win. A4, A6, C1, and C3 are dead ends on this 4 GB rig.</p>
-      </div>
-      <div>
-        <h4>PROVENANCE</h4>
-        <p>Snapshot <span id="provDate"></span> on branch <span id="provBranch"></span> at <span id="provHead"></span>. Data lives in <code>techtree/data.js</code>; the dashboard is dependency-free. Artifact paths resolve through <code>QWEN4_HOME</code>; the local <code>.env</code> is gitignored and <code>.env.example</code> documents it.</p>
-        <p>Repo references: <a href="../BLUEPRINT.md">BLUEPRINT.md</a>, <a href="../docs/GGUF_PHASE0.md">GGUF_PHASE0</a>, <a href="../docs/GGUF_PHASE5.md">GGUF_PHASE5</a>, <a href="../docs/GGUF_USAGE.md">GGUF_USAGE</a>.</p>
-      </div>
-    </div>
-  </section>
 </div>
 
-<footer>
-  <span>QWEN4 // GP107 RESEARCH TECH TREE</span>
-  <span id="footerMeta"></span>
-</footer>
+<div class="journal-page" id="journalPage" role="dialog" aria-modal="true" aria-labelledby="journalTitle" aria-hidden="true" inert>
+  <div class="journal-inner">
+    <header class="journal-top">
+      <div class="journal-heading">
+        <span class="journal-eyebrow">QWEN4 // FIELD NOTES</span>
+        <h2 id="journalTitle">JOURNAL <span>// RESEARCH LOG</span></h2>
+      </div>
+      <button type="button" class="journal-close" id="journalClose">← BACK TO TREE</button>
+    </header>
+    <div class="journal-scroll">
+      <section class="panel progress-panel" id="progressPanel" aria-labelledby="progressTitle">
+        <div class="panel-head">
+          <h2 id="progressTitle">MEASUREMENT PROGRESS</h2>
+          <span class="muted" id="progressMeta"></span>
+        </div>
+        <p class="rescue-intro" id="progressHeadline"></p>
+        <p class="rescue-note" id="progressSummary"></p>
+        <div class="progress-milestones" id="progressMilestones"></div>
+        <div class="progress-measurements" id="progressMeasurements"></div>
+        <div class="progress-conclusion" id="progressConclusion"></div>
+      </section>
+
+      <section class="panel dead-panel" aria-labelledby="deadTitle">
+        <div class="panel-head">
+          <h2 id="deadTitle">DEAD ENDS &amp; TRAPS</h2>
+          <span class="muted">measured / calibrated research figures</span>
+        </div>
+        <div class="traps" id="traps"></div>
+      </section>
+
+      <section class="panel rescue-panel" id="rescueLab" aria-labelledby="rescueTitle">
+        <div class="panel-head">
+          <h2 id="rescueTitle">MTP RESCUE LAB</h2>
+          <span class="muted">separate experiments · not path nodes</span>
+        </div>
+        <p class="rescue-intro" id="rescueIntro"></p>
+        <div class="rescue-ideas" id="rescueIdeas"></div>
+        <div class="rescue-sensitivity" id="rescueSensitivity"></div>
+        <div class="rescue-plan" id="rescuePlan"></div>
+      </section>
+
+      <section class="panel swap-panel" id="modelSwap" aria-labelledby="swapTitle">
+        <div class="panel-head">
+          <h2 id="swapTitle">BRANCH E · MODEL SWAP</h2>
+          <span class="muted">parallel artifact · not additive to the IQ3_XXS path</span>
+        </div>
+        <p class="rescue-intro" id="swapIntro"></p>
+        <div class="swap-grid">
+          <div id="swapBench"></div>
+          <div id="swapQuant"></div>
+        </div>
+        <div class="rescue-ideas" id="swapIdeas"></div>
+        <div class="rescue-plan" id="swapGates"></div>
+      </section>
+
+      <section class="panel notes-panel" aria-labelledby="notesTitle">
+        <h2 id="notesTitle">MODEL NOTES</h2>
+        <div class="notes-grid">
+          <div>
+            <h4>WHAT IS REAL</h4>
+            <p>The T1/T2/T3 baseline is the shipped <code>feature/gguf-iq3-xxs</code> branch: 75.8 ms/token (13.2 tok/s), ~155 s for a 2k-token prefill, 3,650 MiB VRAM, 2.7 GiB anon RSS, and 2.276 teacher-forced PPL on the real IQ3_XXS shard.</p>
+            <p>The 2026-12-12 measurement round (<code>06d9fee</code>) added decode-only pin counters to both engines and measured held-out hit rates; see Measurement Progress in this Journal. All other decode figures are projections from the clean additive model. Prefill/TTFT entries and the MTP table are measured or calibrated research figures. They are not new benchmarks produced by this dashboard.</p>
+          </div>
+          <div>
+            <h4>HOW PATHS ADD UP</h4>
+            <p>Decode: 75.8 ms + each taken node's delta, filtered to the selected engine. C2 and D1 carry <code>.q4e</code> deltas; the engine switch shows each engine's measured baseline separately. D1 excludes B3, B4, and C3; selecting it removes those conflicts.</p>
+            <p>D1 is a fork, not a dead end: it trades ~10.1 GiB of host RSS and ~0.07 PPL for a large decode win. A4, A6, C1, and C3 are dead ends on this 4 GB rig.</p>
+          </div>
+          <div>
+            <h4>PROVENANCE</h4>
+            <p>Snapshot <span id="provDate"></span> on branch <span id="provBranch"></span> at <span id="provHead"></span>. Data lives in <code>techtree/data.js</code>; the dashboard is dependency-free. Artifact paths resolve through <code>QWEN4_HOME</code>; the local <code>.env</code> is gitignored and <code>.env.example</code> documents it.</p>
+            <p>Repo references: <a href="../BLUEPRINT.md">BLUEPRINT.md</a>, <a href="../docs/GGUF_PHASE0.md">GGUF_PHASE0</a>, <a href="../docs/GGUF_PHASE5.md">GGUF_PHASE5</a>, <a href="../docs/GGUF_USAGE.md">GGUF_USAGE</a>.</p>
+          </div>
+        </div>
+      </section>
+      <footer>
+        <span>QWEN4 // GP107 RESEARCH TECH TREE</span>
+        <span id="footerMeta"></span>
+      </footer>
+    </div>
+  </div>
+</div>
 
 <script src="data.js" defer></script>
 <script src="app.js" defer></script>

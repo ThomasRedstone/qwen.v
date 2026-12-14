@@ -44,7 +44,8 @@
   // research model stays independent of where a node is drawn.
   const LAYOUT = {
     T2: { x: 20, y: 82, w: 204, h: 84 },
-    T1: { x: 20, y: 468, w: 204, h: 84 },
+    T1: { x: 20, y: 556, w: 204, h: 84 },
+    T3: { x: 20, y: 1052, w: 204, h: 84 },
     A1: { x: 264, y: 82, w: 204, h: 68 },
     A2: { x: 264, y: 164, w: 204, h: 68 },
     A3: { x: 512, y: 82, w: 204, h: 68 },
@@ -52,31 +53,34 @@
     A5: { x: 760, y: 82, w: 204, h: 68 },
     A6: { x: 760, y: 164, w: 204, h: 68 },
     A7: { x: 512, y: 246, w: 204, h: 68 },
-    A8: { x: 760, y: 246, w: 204, h: 68 },
     A9: { x: 1008, y: 246, w: 204, h: 68 },
     B6a: { x: 264, y: 358, w: 204, h: 68 },
     B6b: { x: 512, y: 358, w: 204, h: 68 },
     B6c: { x: 760, y: 358, w: 204, h: 68 },
-    B7: { x: 1008, y: 358, w: 204, h: 68 },
-    B1: { x: 264, y: 468, w: 204, h: 68 },
-    B2: { x: 512, y: 468, w: 204, h: 68 },
-    B3: { x: 760, y: 468, w: 204, h: 68 },
-    B4: { x: 512, y: 550, w: 204, h: 68 },
-    B5: { x: 760, y: 550, w: 204, h: 68 },
-    C1: { x: 264, y: 662, w: 204, h: 68 },
-    C2: { x: 512, y: 662, w: 204, h: 68 },
-    C3: { x: 512, y: 744, w: 204, h: 68 },
-    C4: { x: 264, y: 744, w: 204, h: 68 },
-    D1: { x: 760, y: 856, w: 204, h: 68 },
-    D2: { x: 1008, y: 856, w: 204, h: 68 }
+    "B7.1": { x: 1008, y: 358, w: 204, h: 68 },
+    "B7.2": { x: 1008, y: 444, w: 204, h: 68 },
+    B8: { x: 760, y: 444, w: 204, h: 68 },
+    B1: { x: 264, y: 556, w: 204, h: 68 },
+    B2: { x: 512, y: 556, w: 204, h: 68 },
+    B3: { x: 760, y: 556, w: 204, h: 68 },
+    B4: { x: 512, y: 638, w: 204, h: 68 },
+    B5: { x: 760, y: 638, w: 204, h: 68 },
+    C1: { x: 264, y: 750, w: 204, h: 68 },
+    C2: { x: 512, y: 750, w: 204, h: 68 },
+    C3: { x: 512, y: 832, w: 204, h: 68 },
+    C4: { x: 264, y: 832, w: 204, h: 68 },
+    D1: { x: 760, y: 944, w: 204, h: 68 },
+    D2: { x: 1008, y: 944, w: 204, h: 68 },
+    A8: { x: 760, y: 1060, w: 204, h: 68 }
   };
 
   const LANES = [
     { y: 50, h: 274, label: "PREFILL · Branch A · Prefill & UX" },
-    { y: 324, h: 110, label: "PREFILL · Branch B · Upgrade Chain (B6a–B6c, B7)" },
-    { y: 434, h: 194, label: "DECODE · Branch B · GPU Core & Launch" },
-    { y: 628, h: 194, label: "DECODE · Branch C · CPU MoE & Cache" },
-    { y: 822, h: 110, label: "DECODE · Branch D · Quantization & Endgame" }
+    { y: 324, h: 198, label: "PREFILL · Branch B · Upgrade Chain (B6a–B6c, B7.1–B7.2)" },
+    { y: 522, h: 194, label: "DECODE · Branch B · GPU Core & Launch" },
+    { y: 716, h: 194, label: "DECODE · Branch C · CPU MoE & Cache" },
+    { y: 910, h: 110, label: "DECODE · Branch D · Quantization & Endgame" },
+    { y: 1020, h: 124, label: "KV CACHE · Long Context (T3 baseline)" }
   ];
 
   const TIERS = [
@@ -90,7 +94,7 @@
   const LANE_X = 240;
   const LANE_W = 996;
   const SVG_BASE_W = 1320;
-  const SVG_ASPECT = 940 / 1260;
+  const SVG_ASPECT = 1152 / 1260;
   let zoom = 1;
 
   const state = {
@@ -99,7 +103,8 @@
     attempted: new Set(),
     selectedId: DEFAULT_SELECTED,
     hoveredId: null,
-    mode: "coding"
+    mode: "coding",
+    infoOpen: false
   };
 
   let notice = "";
@@ -151,8 +156,10 @@
     if (state.engine === "q4e") {
       const hasB6ab = taken.has("B6a") && taken.has("B6b");
       if (taken.has("A9")) foot = "A9 projection · ~143 t/s @2K · ~122 t/s @16K";
+      else if (taken.has("B8")) foot = "B8 projection · ~4.55–4.70 ms/tok · ~200–220 t/s cool";
+      else if (taken.has("B7.2")) foot = "measured 82e49ea · 2K 131.9 / 8K 134.7 / 16K 93.5 t/s";
       else if (taken.has("B6c")) foot = "B6c projection · ~5.9 ms/tok remaining target";
-      else if (taken.has("A7") && hasB6ab && taken.has("B7")) foot = "measured A7+B7+B6a · 2K 42.9 t/s (B6b 16K attn)";
+      else if (taken.has("A7") && hasB6ab && taken.has("B7.1")) foot = "measured A7+B7.1+B6a · 2K 42.9 t/s (B6b 16K attn)";
       else if (a2) foot = "cache hit " + warm + " · per-node estimate @2K";
       else foot = "per-node estimate @2K; 13.82 s cold @512";
     } else {
@@ -214,6 +221,7 @@
     return {
       decode: calc.tps,
       prefill: calc.prefill.tpsValue,
+      memory: calc.vram / 1024 + calc.rss,
       vram: calc.vram,
       rss: calc.rss,
       ppl: calc.ppl,
@@ -415,7 +423,7 @@
     const tx = t.x;
     const ty = t.y + t.h / 2;
 
-    if (fromId === "T1" || fromId === "T2") {
+    if (fromId === "T1" || fromId === "T2" || fromId === "T3") {
       // Root baselines feed the graph through a bus between their column and the lanes.
       const rail = 232;
       const rowY = t.y - 8;
@@ -449,6 +457,9 @@
     }
 
     if (Math.abs(fy - ty) < 2) {
+      if (tx < fx) {
+        return `M ${f.x - 6} ${fy} L ${t.x + t.w + 6} ${ty}`;
+      }
       return `M ${fx + 6} ${fy} L ${tx - 6} ${ty}`;
     }
 
@@ -508,9 +519,12 @@
   const ICONS = {
     T1: "M6 5h12v14H6z M10 9l5 3-5 3z",
     T2: "M5 7h14M5 12h14M5 17h9",
+    T3: "M5 7h14v10H5z M8 10h8M8 14h5 M8 5h8",
     A: "M5 7h14v10H5z M8 10h8M8 14h5",
     B: "M8 8h8v8H8z M5 10h3M5 14h3M16 10h3M16 14h3M10 5v3M14 5v3M10 16v3M14 16v3",
-    B7: "M5 5h6v6H5z M13 5h6v6h-6z M5 13h6v6H5z M13 13h6v6h-6z",
+    "B7.1": "M5 5h6v6H5z M13 5h6v6h-6z M5 13h6v6H5z M13 13h6v6h-6z",
+    "B7.2": "M5 5h14v14H5z M5 10h14M5 14h14M10 5v14M15 5v14",
+    B8: "M5 6h14v5H5z M5 13h14v5H5z M8 8h8M8 15h8",
     C: "M12 5a7 7 0 1 0 0 14a7 7 0 0 0 0-14z M12 8v4l3 2",
     D: "M5 17l4-5 4 3 6-8 M16 7h3v3",
     trap: "M7 7l10 10 M17 7L7 17"
@@ -533,7 +547,11 @@
   }
 
   function nodeStatus(node, st, probed) {
-    if (node.kind === "root") return node.id === "T1" ? "VERIFIED CORE" : "ACTIVE BASELINE";
+    if (node.kind === "root") {
+      if (node.id === "T1") return "VERIFIED CORE";
+      if (node.id === "T3") return "KV BASELINE";
+      return "ACTIVE BASELINE";
+    }
     if (node.kind === "trap") return probed ? "PROBED // DEAD END" : "NO-GO // LOCKED";
     if (/^In progress/i.test(node.rating)) return "IN PROGRESS";
     if (isExtraNode(node.id)) return isResearchedNode(node) ? "RESEARCHED · PATH" : "PROJECTED PATH";
@@ -585,7 +603,7 @@
     }
 
     tiers.innerHTML = TIERS.map((tier) =>
-      `<line class="tier-rail" x1="${tier.x}" y1="46" x2="${tier.x}" y2="992"></line>` +
+      `<line class="tier-rail" x1="${tier.x}" y1="46" x2="${tier.x}" y2="1136"></line>` +
       `<g class="tier-pill">` +
       `<polygon points="${chamferPoints(tier.x - 90, 14, 180, 22, 5)}"></polygon>` +
       `<text x="${tier.x}" y="29" text-anchor="middle">${esc(tier.label)}</text>` +
@@ -618,7 +636,7 @@
       const root = node.kind === "root";
       const title = root ? node.name : (node.short && node.short[0]) || node.name;
       const subtitle = root
-        ? (node.id === "T1" ? "Verified Core" : "Active Reference")
+        ? (node.id === "T1" ? "Verified Core" : node.id === "T3" ? "KV Reference" : "Active Reference")
         : (node.short && node.short[1]) || "";
       const ic = root
         ? { x: 12, y: 22, s: 30 }
@@ -662,6 +680,7 @@
     nodes.querySelectorAll(".tech-node").forEach((group) => {
       const id = group.getAttribute("data-id");
       group.addEventListener("click", (event) => {
+        state.infoOpen = true;
         if (event.shiftKey) {
           state.selectedId = id;
           toggleUnlock(id);
@@ -672,6 +691,7 @@
       group.addEventListener("keydown", (event) => {
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
+          state.infoOpen = true;
           if (event.shiftKey) {
             state.selectedId = id;
             toggleUnlock(id);
@@ -790,19 +810,18 @@
     });
   }
 
-  const HUD_DELTA_DEFS = [
-    { key: "decode", digits: 1, unit: " tok/s", better: "higher" },
-    { key: "prefill", digits: 1, unit: " tok/s", better: "higher" },
-    { key: "vram", digits: 0, unit: " MiB", better: "lower" },
-    { key: "rss", digits: 1, unit: " GiB", better: "lower" },
-    { key: "ppl", digits: 3, unit: "", better: "lower" },
-    { key: "effort", digits: 1, unit: " d", better: "neutral" }
-  ];
+  const HUD_DELTA_DEFS = {
+    decode: { key: "decode", digits: 1, unit: " tok/s", better: "higher" },
+    prefill: { key: "prefill", digits: 1, unit: " tok/s", better: "higher" },
+    memory: { key: "memory", digits: 1, unit: " GiB", better: "lower" },
+    ppl: { key: "ppl", digits: 3, unit: "", better: "lower" },
+    effort: { key: "effort", digits: 1, unit: " d", better: "neutral" }
+  };
 
   function applyHudDeltas(snapshot, baseline) {
     const cards = document.querySelectorAll(".hud-grid .hud-metric");
-    cards.forEach((card, index) => {
-      const def = HUD_DELTA_DEFS[index];
+    cards.forEach((card) => {
+      const def = HUD_DELTA_DEFS[card.getAttribute("data-metric")];
       const delta = def ? snapshot[def.key] - baseline[def.key] : 0;
       const prevText = card.getAttribute("data-delta");
       card.classList.remove("is-changed", "is-improved", "is-worse", "is-neutral");
@@ -874,10 +893,25 @@
     cacheBadge.hidden = !calc.prefill.cached;
     cacheBadge.textContent = "Warm: " + calc.prefill.warm;
 
-    $("#hudVram").textContent = Math.round(calc.vram).toLocaleString("en-US") + " MiB";
-    $("#hudVramBadge").hidden = calc.vram < 3650;
+    const memTotal = calc.vram / 1024 + calc.rss;
+    const vramRatio = calc.vram / 4096;
+    const rssRatio = calc.rss / 30;
+    const a8Taken = state.engine === "q4e" && state.completed.has("A8");
+    const baseCtx = Number.isFinite(e.maxCtx) ? e.maxCtx : 32768;
+    const ctxLabel = a8Taken ? (byId.A8.ctxUnlock || "64K–128K") : Math.round(baseCtx / 1024) + "K";
+    const quantLabel = e.quantLabel || (state.engine === "q4e" ? "Q3_K" : "IQ3_XXS");
+    $("#hudMemTotal").textContent = memTotal.toFixed(1) + " GiB";
+    $("#hudMemSplit").textContent = (calc.vram / 1024).toFixed(1) + " + " + calc.rss.toFixed(1) + " GiB";
+    $("#hudMemDetail").textContent = (vramRatio >= 0.85 ? "HIGH · " : "") +
+      "VRAM " + (vramRatio * 100).toFixed(1) + "% · RAM " + (rssRatio * 100).toFixed(1) + "%";
+    const ctxEl = $("#hudCtx");
+    ctxEl.textContent = ctxLabel;
+    ctxEl.classList.toggle("is-compact", ctxLabel.length > 5);
+    $("#hudQuant").textContent = quantLabel;
+    $("#hudCtxDetail").textContent = a8Taken
+      ? "A8 ring · 64K–128K (proj.)"
+      : baseCtx.toLocaleString("en-US") + " max · T3 baseline";
 
-    $("#hudRss").textContent = calc.rss.toFixed(1) + " GiB";
     $("#hudPpl").textContent = calc.ppl.toFixed(3);
     $("#hudPplDelta").textContent = signed(calc.ppl - e.measured.ppl, 3);
 
@@ -894,16 +928,13 @@
     };
     meter("#hudDecodeMeter", calc.tps / 20, "is-taken");
     meter("#hudPrefillMeter", calc.prefill.tpsValue / 143, "is-taken");
-    meter("#hudVramMeter", calc.vram / 4096, "is-taken");
-    meter("#hudRssMeter", calc.rss / 30, "is-taken");
+    meter("#hudMemMeter", Math.max(vramRatio, rssRatio), "is-taken");
+    meter("#hudCtxMeter", a8Taken ? 0.75 : baseCtx / 131072, "is-taken");
     meter("#hudPplMeter", 1 - Math.abs(calc.ppl - e.measured.ppl) / 3, "is-taken");
     meter("#hudEffortMeter", calc.days / 25, "is-taken");
     const setDetail = (id, text) => { const el = $(id); if (el) el.textContent = text; };
     setDetail("#hudDecodeDetail", "meas " + e.measured.decodeTps.toFixed(2) + " · PPL " + e.measured.ppl.toFixed(3));
     setDetail("#hudPrefillDetail", calc.prefill.foot);
-    const vramPct = calc.vram / 4096 * 100;
-    setDetail("#hudVramDetail", (vramPct >= 85 ? "HIGH · " : "") + vramPct.toFixed(1) + "% GPU buffer alloc");
-    setDetail("#hudRssDetail", (calc.rss / 30 * 100).toFixed(1) + "% host mem footprint");
     setDetail("#hudPplDetail", "baseline quality anchor");
     setDetail("#hudEffortDetail", ((state.completed.size / Math.max(1, visibleNodes().length)) * 100).toFixed(1) + "% tree unlocked");
     const live = $("#liveStatus");
@@ -916,7 +947,7 @@
       live.textContent = (notice ? notice + " " : "") + modeText +
         `Decode ${calc.tps.toFixed(1)} tok/s, 2K Prefill ${calc.prefill.ttft} at ${calc.prefill.tps} tok/s` +
         (calc.prefill.cached ? ` (cache hit ${calc.prefill.warm})` : "") +
-        `, Peak VRAM ${Math.round(calc.vram)} MiB, Total Effort ${calc.days.toFixed(1)} days.`;
+        `, Memory ${memTotal.toFixed(1)} GiB (${(calc.vram / 1024).toFixed(1)} VRAM + ${calc.rss.toFixed(1)} RAM), ${ctxLabel} context, ${quantLabel} quant, Total Effort ${calc.days.toFixed(1)} days.`;
     }
     applyHudDeltas(hudSnapshot(calc), hudSnapshot(computePathFor(baselineTaken())));
   }
@@ -975,11 +1006,14 @@
       const up = upstream(n.id);
       const hasT1 = p.includes("T1") || up.has("T1");
       const hasT2 = p.includes("T2") || up.has("T2");
-      if (n.kind === "root" || (!hasT1 && !hasT2)) return "Baselines";
+      const hasT3 = p.includes("T3") || up.has("T3");
+      if (n.kind === "root") return "Baselines";
+      if (!hasT1 && !hasT2 && !hasT3) return "Baselines";
+      if (hasT3 && !hasT1 && !hasT2) return "Long context";
       if (hasT1 && hasT2) return "Cross-cutting";
       return hasT1 ? "Decode" : "Prefill";
     };
-    const order = { Baselines: 0, Prefill: 1, Decode: 2, "Cross-cutting": 3 };
+    const order = { Baselines: 0, Prefill: 1, Decode: 2, "Long context": 3, "Cross-cutting": 4 };
     const nodes = visibleNodes().slice().sort((a, b) =>
       (order[phaseOf(a)] - order[phaseOf(b)]) || (a.tier - b.tier) || a.id.localeCompare(b.id)
     );
@@ -1058,10 +1092,7 @@
       e.measured.rssGb.toFixed(2) + " GB total RSS.";
   }
 
-  function renderInspector() {
-    const picked = byId[state.selectedId];
-    const node = picked && nodeVisible(picked) ? picked : byId[PRIMARY_ROOT];
-    if (state.selectedId !== node.id) state.selectedId = node.id;
+  function nodeCardData(node) {
     const st = getNodeState(node.id);
     const isTrap = node.kind === "trap";
     const blockers = blockersFor(node.id);
@@ -1154,31 +1185,125 @@
     else if (pfInfo) prefillText = pfInfo + " · ΔP 0.0 ms/tok @2K";
     else prefillText = "no prefill effect (ΔP 0.0 ms/tok)";
 
+    return { st, isTrap, status, isError, ratingClass, actionLabel, actionAct, actionDisabled, decodeText, prefillText };
+  }
+
+  function nodeCardMarkup(node, card) {
     const delta = (key, value) =>
       `<div class="delta-item"><span class="delta-key">${esc(key)}</span><span class="delta-val">${esc(value)}</span></div>`;
 
-    $("#inspector").innerHTML =
+    return (
       `<div class="inspector-top">` +
       `<div class="inspector-title-group">` +
       `<span class="inspector-id">${esc(node.id)}</span>` +
       `<h3 class="inspector-name">${esc(node.name)}</h3>` +
-      `<span class="inspector-rating${ratingClass}">${esc(node.rating)}</span>` +
+      `<span class="inspector-rating${card.ratingClass}">${esc(node.rating)}</span>` +
       `</div>` +
-      `<button type="button" class="inspector-action" data-act="${actionAct}"${actionDisabled ? " disabled" : ""}>${actionLabel}</button>` +
+      `<button type="button" class="inspector-action" data-act="${card.actionAct}"${card.actionDisabled ? " disabled" : ""}>${card.actionLabel}</button>` +
       `</div>` +
       `<p class="inspector-summary">${esc(node.verdict || engineSummary())}</p>` +
       `<p class="inspector-status">${esc(node.mechanism || engineCfg(state.engine).note)}</p>` +
-      `<p class="inspector-status${isError ? " is-error" : ""}">${esc(status)}</p>` +
+      `<p class="inspector-status${card.isError ? " is-error" : ""}">${esc(card.status)}</p>` +
       `<div class="inspector-deltas">` +
-      delta("Decode Delta", decodeText) +
-      delta("Prefill", prefillText) +
+      delta("Decode Delta", card.decodeText) +
+      delta("Prefill", card.prefillText) +
       delta("VRAM Delta", node.vramMiB ? "+" + node.vramMiB + " MiB" : "0 MiB") +
       delta("RSS Delta", node.rssGiB ? "+" + node.rssGiB.toFixed(1) + " GiB" : "0.0 GiB") +
       delta("PPL Delta", node.pplDelta ? "+" + node.pplDelta.toFixed(3) : "+0.000") +
       delta("Engine", nodeEngines(node).join(" + ")) +
       delta("Effort", node.effort.toFixed(1) + " d") +
       delta("Source", node.source) +
-      `</div>`;
+      `</div>`
+    );
+  }
+
+  function renderInfoOverlay(node, card, html) {
+    const overlay = $("#nodeInfoOverlay");
+    if (!overlay) return;
+    const vp = $("#diagramViewport");
+    if (!state.infoOpen || !vp || vp.hidden) {
+      overlay.hidden = true;
+      return;
+    }
+    const classes = ["node-info-overlay"];
+    if (card.isTrap) classes.push("is-trap");
+    else if (isProjectedExtraNode(node.id)) classes.push("is-projected");
+    overlay.className = classes.join(" ");
+    overlay.setAttribute("aria-label", node.id + " " + node.name + " information");
+    overlay.innerHTML =
+      `<div class="node-info-head">` +
+      `<span class="node-info-label">NODE INFO // ${esc(node.id)}</span>` +
+      `<button type="button" class="node-info-close" data-close-info aria-label="Close node information">CLOSE ✕</button>` +
+      `</div>` +
+      html;
+    overlay.hidden = false;
+    positionInfoOverlay();
+  }
+
+  function positionInfoOverlay() {
+    const overlay = $("#nodeInfoOverlay");
+    if (!overlay || overlay.hidden) return;
+    const cardEl = overlay.closest(".diagram-card");
+    const vp = $("#diagramViewport");
+    const nodeEl = document.querySelector(`.tech-node[data-id="${state.selectedId}"]`);
+    if (!cardEl || !vp || !nodeEl) {
+      overlay.hidden = true;
+      return;
+    }
+    const cardRect = cardEl.getBoundingClientRect();
+    const vpRect = vp.getBoundingClientRect();
+    const nodeRect = nodeEl.getBoundingClientRect();
+    const margin = 10;
+    const ow = overlay.offsetWidth;
+    const oh = overlay.offsetHeight;
+    const topBound = Math.max(cardRect.top, vpRect.top);
+    const bottomBound = Math.min(cardRect.bottom, vpRect.bottom);
+    let left = nodeRect.right + margin;
+    if (left + ow > cardRect.right - margin) left = nodeRect.left - ow - margin;
+    left = Math.max(cardRect.left + margin, Math.min(left, cardRect.right - ow - margin));
+    let top = nodeRect.top;
+    top = Math.max(topBound + margin, Math.min(top, bottomBound - oh - margin));
+    overlay.style.left = Math.round(left - cardRect.left) + "px";
+    overlay.style.top = Math.round(top - cardRect.top) + "px";
+  }
+
+  function closeInfoOverlay() {
+    if (!state.infoOpen) return;
+    state.infoOpen = false;
+    const overlay = $("#nodeInfoOverlay");
+    if (overlay) overlay.hidden = true;
+  }
+
+  function journalIsOpen() {
+    const page = $("#journalPage");
+    return Boolean(page && page.classList.contains("is-open"));
+  }
+
+  function setJournal(open) {
+    const page = $("#journalPage");
+    if (!page) return;
+    if (open) closeInfoOverlay();
+    page.classList.toggle("is-open", open);
+    page.setAttribute("aria-hidden", open ? "false" : "true");
+    if (open) page.removeAttribute("inert");
+    else page.setAttribute("inert", "");
+    const pill = $("#journalOpen");
+    if (pill) pill.setAttribute("aria-expanded", open ? "true" : "false");
+    if (open) {
+      const closeBtn = $("#journalClose");
+      if (closeBtn) closeBtn.focus({ preventScroll: true });
+    } else if (pill) {
+      pill.focus({ preventScroll: true });
+    }
+  }
+
+  function renderInspector() {
+    const picked = byId[state.selectedId];
+    const node = picked && nodeVisible(picked) ? picked : byId[PRIMARY_ROOT];
+    if (state.selectedId !== node.id) state.selectedId = node.id;
+    const card = nodeCardData(node);
+    const html = nodeCardMarkup(node, card);
+    renderInfoOverlay(node, card, html);
   }
 
   function scenarioText(id) {
@@ -1664,6 +1789,7 @@
     state.completed = new Set(preset.nodes);
     for (const id of ROOT_IDS) state.completed.add(id);
     state.selectedId = preset.nodes[preset.nodes.length - 1] || PRIMARY_ROOT;
+    state.infoOpen = false;
     if (changedEngine) {
       state.attempted.clear();
       initSVG();
@@ -1681,6 +1807,7 @@
     state.attempted.clear();
     state.selectedId = DEFAULT_SELECTED;
     state.mode = "coding";
+    state.infoOpen = false;
     notice = "Engine: " + e.name + ".";
     initSVG();
     render();
@@ -1693,6 +1820,7 @@
     state.attempted.clear();
     state.selectedId = DEFAULT_SELECTED;
     state.mode = "coding";
+    state.infoOpen = false;
     notice = "Reset to " + e.short + " baseline.";
     initSVG();
     render();
@@ -1733,6 +1861,7 @@
     svg.classList.toggle("is-lod", zoom < 0.8);
     const label = $("#zoomLabel");
     if (label) label.textContent = Math.round(zoom * 100) + "%";
+    if (state.infoOpen) requestAnimationFrame(positionInfoOverlay);
   }
 
   function fitZoom() {
@@ -1743,6 +1872,23 @@
     applyZoom(Math.min(1.05, zW, zH));
   }
 
+  function zoomAtClient(next, clientX, clientY) {
+    const vp = $("#diagramViewport");
+    const svg = $("#techSvg");
+    if (!vp || !svg) {
+      applyZoom(next);
+      return;
+    }
+    const before = svg.getBoundingClientRect();
+    const relX = before.width ? (clientX - before.left) / before.width : 0.5;
+    const relY = before.height ? (clientY - before.top) / before.height : 0.5;
+    applyZoom(next);
+    const after = svg.getBoundingClientRect();
+    vp.scrollLeft += (after.left + relX * after.width) - clientX;
+    vp.scrollTop += (after.top + relY * after.height) - clientY;
+    if (state.infoOpen) positionInfoOverlay();
+  }
+
   function wireZoom() {
     const vp = $("#diagramViewport");
     if (!vp) return;
@@ -1751,9 +1897,9 @@
     $("#zoomReset").addEventListener("click", () => applyZoom(1));
     $("#zoomFit").addEventListener("click", fitZoom);
     vp.addEventListener("wheel", (event) => {
-      if (!event.ctrlKey && !event.metaKey) return;
       event.preventDefault();
-      applyZoom(zoom * (event.deltaY < 0 ? 1.1 : 1 / 1.1));
+      const factor = event.deltaY < 0 ? 1.1 : 1 / 1.1;
+      zoomAtClient(zoom * factor, event.clientX, event.clientY);
     }, { passive: false });
     let drag = null;
     vp.addEventListener("pointerdown", (event) => {
@@ -1773,14 +1919,26 @@
     };
     vp.addEventListener("pointerup", endDrag);
     vp.addEventListener("pointercancel", endDrag);
+    vp.addEventListener("scroll", positionInfoOverlay, { passive: true });
+    window.addEventListener("resize", positionInfoOverlay);
     document.addEventListener("keydown", (event) => {
-      if (event.target.closest("input, textarea, select")) return;
+      if (event.target && event.target.closest && event.target.closest("input, textarea, select")) return;
+      const journalOpen = journalIsOpen();
+      if (journalOpen && event.key !== "Escape") return;
       if (event.key === "+" || event.key === "=") { event.preventDefault(); applyZoom(zoom * 1.15); }
       else if (event.key === "-" || event.key === "_") { event.preventDefault(); applyZoom(zoom / 1.15); }
       else if (event.key === "0") { event.preventDefault(); applyZoom(1); }
       else if (event.key.toLowerCase() === "f") { event.preventDefault(); fitZoom(); }
       else if (event.key.toLowerCase() === "r" && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
         if (window.confirm("Reset the tree to its baseline path?")) resetPath();
+      } else if (event.key === "Escape") {
+        if (journalOpen) {
+          event.preventDefault();
+          setJournal(false);
+        } else if (state.infoOpen) {
+          event.preventDefault();
+          closeInfoOverlay();
+        }
       }
     });
     const toggle = $("#viewToggle");
@@ -1791,6 +1949,7 @@
         const showList = !list || list.hidden;
         if (list) list.hidden = !showList;
         if (svg) svg.hidden = showList;
+        if (showList) closeInfoOverlay();
         toggle.textContent = showList ? "Graph" : "List";
         toggle.setAttribute("aria-pressed", showList ? "true" : "false");
         renderTreeList();
@@ -1826,11 +1985,31 @@
       render();
     });
 
-    $("#inspector").addEventListener("click", (event) => {
+    const handleNodeAction = (event) => {
       const action = event.target.closest("[data-act]");
       if (!action) return;
       if (action.getAttribute("data-act") === "attempt") toggleAttempt(state.selectedId);
       else toggleUnlock(state.selectedId);
+    };
+    const overlay = $("#nodeInfoOverlay");
+    if (overlay) {
+      overlay.addEventListener("click", (event) => {
+        if (event.target.closest("[data-close-info]")) {
+          closeInfoOverlay();
+          return;
+        }
+        handleNodeAction(event);
+      });
+    }
+    document.addEventListener("click", (event) => {
+      if (!state.infoOpen) return;
+      const path = event.composedPath ? event.composedPath() : [event.target];
+      const keepOpen = path.some((el) => el && el.nodeType === 1 && (
+        el.id === "nodeInfoOverlay" || el.id === "pathBar" ||
+        el.id === "treeList" || el.classList.contains("tech-node") ||
+        el.classList.contains("diagram-toolbar")
+      ));
+      if (!keepOpen) closeInfoOverlay();
     });
 
     $("#traps").addEventListener("click", (event) => {
@@ -1838,14 +2017,10 @@
       if (button) toggleAttempt(button.getAttribute("data-trap"));
     });
 
-    $("#progressJump").addEventListener("click", () => {
-      const target = $("#progressPanel");
-      if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
-    });
-    $("#swapJump").addEventListener("click", () => {
-      const target = $("#modelSwap");
-      if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
-    });
+    const journalOpenBtn = $("#journalOpen");
+    if (journalOpenBtn) journalOpenBtn.addEventListener("click", () => setJournal(true));
+    const journalCloseBtn = $("#journalClose");
+    if (journalCloseBtn) journalCloseBtn.addEventListener("click", () => setJournal(false));
     $("#resetPath").addEventListener("click", () => {
       if (window.confirm("Reset the tree to its baseline path?")) resetPath();
     });
