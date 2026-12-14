@@ -86,7 +86,7 @@ fingerprint (`model:quant:ctx:core-size:mtime`); after a rebuild or requantize,
 old files are hidden (not deleted). Unpinned snapshots are reaped by TTL (age
 since last use) and by LRU when the budget is exceeded; pinned ones are exempt.
 There is no compression. Set `QWEN4_KV_DIR` (default `$HOME/.cache/qwen4/kv`),
-`QWEN4_KV_MAX_MB` (default `2048`), `QWEN4_KV_TTL_H` (default `72`, `0`
+`QWEN4_KV_MAX_MB` (default `4096`), `QWEN4_KV_TTL_H` (default `72`, `0`
 disables TTL), `QWEN4_KV_HIGH_WATER_PCT` (default `90`; LRU evicts down to
 `high - 10`), or `QWEN4_KV_DISK=0` to disable the tier. Run
 `bin/qwen4_serve --test-kv-disk [dir]` for a GPU-free
@@ -165,7 +165,7 @@ Point an OpenAI-compatible agent at `http://127.0.0.1:8000/v1` with model id
 | `QWEN4_THREADS` | `6` | Engine CPU threads |
 | `QWEN4_ALLOW_SWAP` | `1` | `0` omits `--allow-swap` from the spawn |
 | `QWEN4_KV_DIR` | `$HOME/.cache/qwen4/kv` | Persistent KV snapshot directory (warm tier) |
-| `QWEN4_KV_MAX_MB` | `2048` | Disk snapshot budget; LRU-evicts unpinned entries past it |
+| `QWEN4_KV_MAX_MB` | `4096` | Disk snapshot budget; LRU-evicts unpinned entries past it |
 | `QWEN4_KV_TTL_H` | `72` | Reap unpinned disk snapshots older than this many hours (`0` disables) |
 | `QWEN4_KV_HIGH_WATER_PCT` | `90` | LRU evicts when usage exceeds this % of budget, down to `high - 10`% |
 | `QWEN4_KV_MIN_SNAP_TOKENS` | `2048` | Skip snapshots below this position so tiny requests don't churn RAM slots / `.qkv` (`0` disables) |

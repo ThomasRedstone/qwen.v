@@ -671,10 +671,10 @@ fn init_kv_disk(mut c PrefixCache, model_id string, quant string, ctx int, core 
 		return
 	}
 	dir := os.getenv_opt('QWEN4_KV_DIR') or { os.join_path(home, '.cache', 'qwen4', 'kv') }
-	mb := os.getenv_opt('QWEN4_KV_MAX_MB') or { '2048' }
+	mb := os.getenv_opt('QWEN4_KV_MAX_MB') or { '4096' }
 	mut budget_mb := mb.int()
 	if budget_mb <= 0 {
-		budget_mb = 2048
+		budget_mb = 4096
 	}
 	mut ttl_h := (os.getenv_opt('QWEN4_KV_TTL_H') or { '72' }).int()
 	if ttl_h < 0 {
