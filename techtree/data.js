@@ -15,7 +15,7 @@
       subtitle: "4 GB GTX 1050 Ti + i7-8750H · GGUF IQ3_XXS path",
       snapshot: "2026-12-14",
       branch: "main",
-      head: "407d8e5",
+      head: "763a8a2",
       model: "Qwen4-35B-A3B IQ3_XXS (GGUF, GSQ RCO)",
       baseline: {
         decodeMs: 75.8,
@@ -48,10 +48,10 @@
           modelBaseMs: 75.8,
           prefillBaseMs: 27.66,
           warmTtftS: 2.44,
-          baselineNodes: ["T1", "T2", "A2", "C2"],
+          baselineNodes: ["T1", "T2", "A2", "A7", "B6a", "B6b", "B6c", "B7", "C2"],
           note:
-            "Fast path: scorecard 20.05 tok/s (pre-C2 default); quiet-host default after C2 + B1 is ~27.2 tok/s. Deltas are still anchored to the 75.8 ms research model.",
-          measured: { decodeMs: 49.9, decodeTps: 20.05, ppl: 2.519, rssGb: 13.94, rssAnonGb: 13.82, vramMiB: 3640 }
+            "Fast path: scorecard 20.05 tok/s (pre-C2 default); quiet-host default after C2 + B1 is ~27.2 tok/s. Current baseline includes landed A7 + B6a–B6c (407d8e5, 530b8c5, 11de762) + B7.1 (4cbec65) and the quant_kv_q8 fix (763a8a2): prefill 2K 52.0 / 8K 38.7 / 16K 33.5 tok/s (pin=1440); ~90% of the 2K→16K gap is a ~75 s Max-Q clock drop. Deltas are still anchored to the 75.8 ms research model.",
+          measured: { decodeMs: 49.9, decodeTps: 20.05, prefillTps2k: 52.0, ppl: 2.519, rssGb: 13.94, rssAnonGb: 13.82, vramMiB: 3640 }
         }
       },
       defaultEngine: "gguf"
@@ -82,12 +82,12 @@
 
     progress: {
       updated: "2026-12-14",
-      head: "407d8e5",
-      gates: "gate0 179/179 (B7/B6b re-verify; 178 with D1 tooling 3a567e9; 170 core) · test_gguf 22/22 · G1.1 libcuda-only · gpu_parity PASS (incl. B6b head_norm/KV/attend/reduce bit-exact) · determinism bit-identical · C2 default-on bit-exact · B1/B6a/B6b/B7 bit-exact · pin = 1440/10240 preserved",
+      head: "763a8a2",
+      gates: "gate0 179/179 · test_gguf 22/22 · G1.1 libcuda-only · gpu_parity PASS (qsa clean q8_flat parity; prefill PASS) · determinism bit-identical · C2 default-on bit-exact · B1/B6a/B6b/B6c/B7.1 bit-exact · golden tokens unchanged 18,15 / 7721,26125 / 15,15 · pin = 1440/10240 preserved · measured prefill baseline 2K 52.0 / 8K 38.7 / 16K 33.5 tok/s · QWEN4_PIN_DYNAMIC=0 attribution · ~75 s Max-Q clock-throttle diagnostic",
       headline:
-        "C2 default-on; B1 GPU glue + batched MoE and D1 tooling landed; B6a+B6b prefill bit-exact (2K 42.4 @load~3 / 16K 30.2 @load~9.6; attention ~4.2 ms/tok normalized); B6c remains.",
+        "Five prefill commits landed bit-exact (4cbec65 B7.1, 407d8e5 B6a, 530b8c5 B6b, 11de762 B6c, 763a8a2 quant_kv_q8 fix); measured .q4e baseline 2K 52.0 / 8K 38.7 / 16K 33.5 tok/s (tokens 18,15 / 7721,26125 / 15,15; pin=1440). 16K slowdown is ~90% Max-Q clock throttle after ~75 s; B7.2 2D MMQ is next.",
       summary:
-        "A1 (2f54603) measured prefill 12.76→13.80 tok/s, bit-identical. A2 (7ba35b8) warm TTFT 0.133 s vs 45.49 s cold, hit=99%, VRAM unchanged. A2.1 (8a6ed9c) adds token-keyed snapshots, positional QSA KV + indexer K, longest-prefix eviction, EINTR retries, GGUF ctx auto-size, and HUD pipeline. Phase 6a-1 (20760eb) groups GGUF MoE by expert bit-identically (27/27). Phase 6a (ad79bed) wires layer-major chunk prefill but is a measured NO-GO: on real IQ3_XXS (512-token prompt, ctx 4096) pin-ON chunking is reproducibly ~22% slower (10.09→8.00→7.91 tok/s at chunk 1/128/256), while pin-OFF is within noise (8.81 vs 7.94, 5.62 vs 6.96, 9.58 vs 8.94 across load levels). The isolated grouped kernel is only 5.4% faster at B=256, and amortization saturates at M≈8. Greedy tokens are bit-identical; VRAM 3,650–3,658 MiB. Gates at ad79bed: gate0 170/170, test_gguf 22/22, G1.1, parity, determinism. 6b not greenlit; chunking stays opt-in (default 1). Phase 7a (9cf2027) adds qwen4_gemv_gguf_q8_0_wide for [8192,260]: 39.6→70.2 GB/s, −1.99 ms/tok, 38 regs, 0 spills, cos=1.0000000. Phase 7b (2a1c22a) fuses the HC glue into qwen4_hc_norm_quant/down_split/sig_reduce (646→325 launches, −1.47 ms/tok mean A/B, 56/52/28 regs, 0 spills). Combined −3.45 ms/tok (13.2–13.5 → ~13.8–14.2 tok/s quiet); hc 9.40→~6–7 ms. Gates: gate0 170/170, G1.1 clean, gpu_parity all PASS, make determinism bit-identical. Phase 7c (f6dc4b2) is in: 2× c-unroll + fused gate+up, bit-identical, 0 spills. bench-iq 36.2→34.6 ms (−4.4%) only when cache-resident; real IQ3_XXS moe_cpu 38.48/40.07→38.68/40.34 ms (neutral), so CPU streaming is DRAM/TLB-bound at ~38.5–40 ms (~7.3–7.6 GB/s). Prefetch was neutral and dropped. GGUF CPU side is closed, as are GGUF GPU (−3.45 ms; ~0.1 ms left) and GGUF prefill (6a NO-GO; A2/A3 warm cache). Final scorecard (cd42a83): GGUF 11.73 tok/s / cold 41.77 s / warm 6.13 s / 10.26 GB RSS / PPL 2.276 vs .q4e 20.05 tok/s / 13.82 s / 2.44 s / 13.94 GB / 2.519. Static route calibration is closed: balanced (4ef7961) and 27-seed + blend (9ade1bd) all lose to shipped on the held-out mean, so build/route_cal.json stays. C2 (fff7706) replaces static pinning with a deterministic sliding-window LRU: coverage 29.5→62.9% @4k / 28.5→62.7% @32k; cpu_moe 15.7–19.9→7.4–7.8 ms; decode 24.18→25.79 (K=8)/26.03 (K=2) tok/s (+7% mean, code +11–21%); bit-exact, 0 extra VRAM, ~5.2 MiB pinned staging at K=2. Default-on in 766de48 (QWEN4_PIN_DYNAMIC=1, QWEN4_DYN_K=2; =0 restores static). B1a (528f202) fuses HC/shared glue and B1b (77dab05) batches routed MoE gate/up/swiglu/combine: launches ~2,140→~1,860→~340, gate+up 33.5→42.3 GB/s, quiet decode 26.02→27.19 tok/s (+4.5%), bit-exact. D1 tooling landed (0f4c7dd plan, d4520be C/OpenMP imatrix Q4_0/Q3_K quantisers, 3a567e9 packer --core-only/--imatrix; gate0 178) with collector + 60 GB pack pending. A7 tail-alias (5b19ac8) measured; B7 register-tiled MMQ (4cbec65) and B6a batched QSA indexer/topk512 (407d8e5, bit-exact, 0 new VRAM) land prefill 2K 42.9 tok/s [23.28 ms/tok] / 16K 37.8 [26.45 ms/tok, attn 13.36→6.53, −6.83]. B6b batched QSA sparse attention + batched head_norm/RoPE and Q8_0 KV append landed in the uncommitted working tree: qwen4_head_norm_rope_batch (bit-diff 0), qwen4_qsa_kv_append_q8_batch (byte-exact), qwen4_qsa_attend_q8_batch (8-split exact lane arithmetic, 16 KiB smem dequant tile, 45 regs/0 spills/4 CTAs/SM, bit-diff 0), qwen4_qsa_reduce_gate_batch (28 regs); scratch aliases dead pv.ydelta_dev (16 MiB, ~8.49 MiB used, 0 new VRAM, pin 1440). Bit-identical to old prefill; 2K tokens 18,15 at 42.4 tok/s [23.55 ms/tok, hc 7.49, attn 5.21, moe 10.47, ple 0.38] under load ~3; 16K tokens 15,15 at 30.2 tok/s [33.09 ms/tok, hc 11.57, attn 5.40, moe 15.58, ple 0.54] under load ~9.6 (~4.2 ms/tok normalized vs 6.53 before). B6c (batched HC/router/GDN/PLE) remains. Gates: gate0 179, test_gguf 22/22, G1.1, gpu_parity all PASS, determinism bit-identical. B7 verification: 54/53 regs 0 spills 4 CTAs/SM; gate0 179, parity cos=1.0, determinism bit-identical; 2K 41.4–42.9 tok/s, 16K 35.3–37.8; DMA ring ev_sync 8.16 of 10.48 ms/tok MoE = GPU compute backpressure, not ring/PCIe.",
+        "A1 (2f54603) measured prefill 12.76→13.80 tok/s, bit-identical. A2 (7ba35b8) warm TTFT 0.133 s vs 45.49 s cold, hit=99%, VRAM unchanged. A2.1 (8a6ed9c) adds token-keyed snapshots, positional QSA KV + indexer K, longest-prefix eviction, EINTR retries, GGUF ctx auto-size, and HUD pipeline. Phase 6a-1 (20760eb) groups GGUF MoE by expert bit-identically (27/27). Phase 6a (ad79bed) wires layer-major chunk prefill but is a measured NO-GO: on real IQ3_XXS (512-token prompt, ctx 4096) pin-ON chunking is reproducibly ~22% slower (10.09→8.00→7.91 tok/s at chunk 1/128/256), while pin-OFF is within noise (8.81 vs 7.94, 5.62 vs 6.96, 9.58 vs 8.94 across load levels). The isolated grouped kernel is only 5.4% faster at B=256, and amortization saturates at M≈8. Greedy tokens are bit-identical; VRAM 3,650–3,658 MiB. Gates at ad79bed: gate0 170/170, test_gguf 22/22, G1.1, parity, determinism. 6b not greenlit; chunking stays opt-in (default 1). Phase 7a (9cf2027) adds qwen4_gemv_gguf_q8_0_wide for [8192,260]: 39.6→70.2 GB/s, −1.99 ms/tok, 38 regs, 0 spills, cos=1.0000000. Phase 7b (2a1c22a) fuses the HC glue into qwen4_hc_norm_quant/down_split/sig_reduce (646→325 launches, −1.47 ms/tok mean A/B, 56/52/28 regs, 0 spills). Combined −3.45 ms/tok (13.2–13.5 → ~13.8–14.2 tok/s quiet); hc 9.40→~6–7 ms. Gates: gate0 170/170, G1.1 clean, gpu_parity all PASS, make determinism bit-identical. Phase 7c (f6dc4b2) is in: 2× c-unroll + fused gate+up, bit-identical, 0 spills. bench-iq 36.2→34.6 ms (−4.4%) only when cache-resident; real IQ3_XXS moe_cpu 38.48/40.07→38.68/40.34 ms (neutral), so CPU streaming is DRAM/TLB-bound at ~38.5–40 ms (~7.3–7.6 GB/s). Prefetch was neutral and dropped. GGUF CPU side is closed, as are GGUF GPU (−3.45 ms; ~0.1 ms left) and GGUF prefill (6a NO-GO; A2/A3 warm cache). Final scorecard (cd42a83): GGUF 11.73 tok/s / cold 41.77 s / warm 6.13 s / 10.26 GB RSS / PPL 2.276 vs .q4e 20.05 tok/s / 13.82 s / 2.44 s / 13.94 GB / 2.519. Static route calibration is closed: balanced (4ef7961) and 27-seed + blend (9ade1bd) all lose to shipped on the held-out mean, so build/route_cal.json stays. C2 (fff7706) replaces static pinning with a deterministic sliding-window LRU: coverage 29.5→62.9% @4k / 28.5→62.7% @32k; cpu_moe 15.7–19.9→7.4–7.8 ms; decode 24.18→25.79 (K=8)/26.03 (K=2) tok/s (+7% mean, code +11–21%); bit-exact, 0 extra VRAM, ~5.2 MiB pinned staging at K=2. Default-on in 766de48 (QWEN4_PIN_DYNAMIC=1, QWEN4_DYN_K=2; =0 restores static). B1a (528f202) fuses HC/shared glue and B1b (77dab05) batches routed MoE gate/up/swiglu/combine: launches ~2,140→~1,860→~340, gate+up 33.5→42.3 GB/s, quiet decode 26.02→27.19 tok/s (+4.5%), bit-exact. D1 tooling landed (0f4c7dd plan, d4520be C/OpenMP imatrix Q4_0/Q3_K quantisers, 3a567e9 packer --core-only/--imatrix; gate0 178) with collector + 60 GB pack pending. A7 tail-alias (5b19ac8) measured; B7.1 register-tiled MMQ (4cbec65; B7.2 candidate) and B6a batched QSA indexer/topk512 (407d8e5, bit-exact, 0 new VRAM) land prefill 2K 42.9 tok/s [23.28 ms/tok] / 16K 37.8 [26.45 ms/tok, attn 13.36→6.53, −6.83]. B6b batched QSA sparse attention + batched head_norm/RoPE and Q8_0 KV append landed in 530b8c5: qwen4_head_norm_rope_batch (bit-diff 0), qwen4_qsa_kv_append_q8_batch (byte-exact), qwen4_qsa_attend_q8_batch (8-split exact lane arithmetic, 16 KiB smem dequant tile, 45 regs/0 spills/4 CTAs/SM, bit-diff 0), qwen4_qsa_reduce_gate_batch (28 regs); scratch aliases dead pv.ydelta_dev (16 MiB, ~8.49 MiB used, 0 new VRAM, pin 1440). Bit-identical to old prefill; 2K tokens 18,15 at 42.4 tok/s [23.55 ms/tok, hc 7.49, attn 5.21, moe 10.47, ple 0.38] under load ~3; 16K tokens 15,15 at 30.2 tok/s [33.09 ms/tok, hc 11.57, attn 5.40, moe 15.58, ple 0.54] under load ~9.6 (~4.2 ms/tok normalized vs 6.53 before). B6c (batched HC/GDN/router/PLE) landed in 11de762: final tree prefill 2K 52.0 tok/s [19.23 ms/tok, moe 15.54] / 8K 38.7 [moe 22.33] / 16K 33.5 [moe 25.81], golden tokens 18,15 / 7721,26125 / 15,15, pin 1440. quant_kv_q8 in-place K block-0 aliasing fixed in 763a8a2 (CPU stages each 32-element source block; GPU mirror removed; parity checks clean q8_flat); golden tokens unchanged. Gates: gate0 179, test_gguf 22/22, G1.1, gpu_parity all PASS, determinism bit-identical. B7.1 verification: 54/53 regs 0 spills 4 CTAs/SM; gate0 179, parity cos=1.0, determinism bit-identical; 2K 41.4–42.9 tok/s, 16K 35.3–37.8; DMA ring ev_sync 8.16 of 10.48 ms/tok MoE = GPU compute backpressure, not ring/PCIe. Measured prefill baseline at 763a8a2 (bit-exact, pin = 1440, 179/179 gate0): 2K 52.0 tok/s (18,15), 8K 38.7 tok/s (7721,26125), 16K 33.5 tok/s (15,15). Synchronized attribution (QWEN4_PIN_DYNAMIC=0): cool 2K 19.892 ms/tok = routed moe_pass1+pass2 8.833 ms (44.4%, 228 GF/s) + dense Q4_0 (gdn_dense + qsa_dense + moe_shared) 5.373 ms (27.0%, ~550 GF/s) → both GEMMs 71.4%; remaining non-GEMM floor 5.69 ms (hc 2.28, qsa_attend 1.34, ple 1.15, gdn_core 0.34, router 0.15, qsa_index 0.009). At 16K (29.182 ms/tok, 1.47x of 2K) qsa_index is only 0.122 ms/tok (0.4%). Max-Q clock-throttle diagnostic (1 s nvidia-smi trace): 2K sustains 1,628 MHz avg (82°C max); 16K (494 s) holds 1,620–1,657 MHz for ~75 s (84–89°C peak), then drops to ~721–999 MHz (897 MHz post-drop / 1,012 MHz run avg; clocks.mem steady 3,504 MHz). The 1,628/1,012 = 1.61x clock ratio matches the 1.55–1.64x inflation across every context-independent stage (29.18/1.61 ≈ 18.1 ms/tok clock-normalized) → B6a–B6c achieved flat O(1) context scaling; ~90% of the 2K→16K gap is Max-Q throttling (minor qsa_attend 1.81x KV locality = ~0.3–0.4 ms/tok). B6a cut qsa_index to 0.009 ms/tok (2K) / 0.122 ms/tok (16K, 0.4%). B7.1 isolated gains: gemm_q3k +27% at M = 16/64 (196.8 → 251.1 GF/s raw, 229.9 GF/s chain; in-situ 2K ~228 GF/s = 2.3% of GP107's 10.0 TOPS __dp4a peak @ 1,628 MHz); gemm_q4_0_soa +15–20% large (~551–568 GF/s), +62% small-K (228.5 → 370.1 GF/s). B7.2 candidate: 2D register-tiled + SMEM-staged __dp4a MMQ (BN = 64, BM = 32, BK = 32, block = 128, 4 × 4 output patch/thread, ~3.4–3.8 KiB SMEM, 0 spills, ~58–64 regs, 0 extra global VRAM / pin = 1440) for qwen4_gemm_q4_0_soa_2d (target 1.5–2.5 TOPS) and qwen4_gemm_q3k_2d (M > 8, target 1.0–1.6 TOPS); projected cool 2K 19.89 → ~8.2–9.3 ms/tok (107–122 tok/s), realistic 16K (w/ 75 s boost window) 494 s / 33.5 t/s → ~163–193 s (85–100 tok/s, 2.5–3.0x).",
       milestones: [
         {
           id: "P1",
@@ -263,7 +263,7 @@
           status: "done",
           evidence: "407d8e5 · csrc/qsa_sm61.cu · src/kernels.v · src/model.v",
           detail:
-            "Landed in 407d8e5: qwen4_qsa_index_score_batch warp-per-token tiled scoring + 32-group SMEM K tile, qwen4_qsa_topk512_batch __ballot_sync compaction, qwen4_qsa_attend_q8_dev device-resident n_active removing ~143k syncs @16K; batch scratch aliased into dead pv.moe_pkt_dev (0 new VRAM, pin = 1440 preserved), per-token fallback when bn>64. Bit-exact parity (gpu_parity qsa N={64,2048,2049,2052,4096,16384}; attend_q8_dev bit-diff 0/4096). Measured 2K 42.9 tok/s [23.28 ms/tok]; 16K 37.8 tok/s [26.45 ms/tok, attn 13.36 → 6.53 ms/tok, −6.83 ms/tok]. B6b landed in the uncommitted working tree (4 new kernels, shared 16 KiB dequant tile, 8-split bit-exact attend, KV append byte-exact); remaining B6 sub-stage: B6c (batched HC/router/GDN/PLE)."
+            "Landed in 407d8e5: qwen4_qsa_index_score_batch warp-per-token tiled scoring + 32-group SMEM K tile (32 regs / 16 KiB SMEM / 0 spills), qwen4_qsa_topk512_batch __ballot_sync compact (38 regs / 1.1 KiB / 0 spills), qwen4_qsa_attend_q8_dev / _q4_dev device-resident n_active removing ~143k DtoH syncs @16K; batch scratch aliased into dead pv.moe_pkt_dev (0 new VRAM, pin = 1440 preserved), per-token fallback when bn>64. Bit-exact parity (gpu_parity qsa N={64,2048,2049,2052,4096,16384}; attend_q8_dev bit-diff 0/4096). Measured 2K 42.9 tok/s [23.28 ms/tok]; 16K 37.8 tok/s [26.45 ms/tok, attn 13.36 → 6.53 ms/tok, −6.83 ms/tok]. Synchronized attribution: qsa_index cut to 0.009 ms/tok (2K) / 0.122 ms/tok (16K, 0.4%). B6b landed in 530b8c5 (4 new kernels, shared 16 KiB dequant tile, 8-split bit-exact attend, KV append byte-exact); B6c (batched HC/GDN/router/PLE) landed in 11de762; quant_kv_q8 aliasing fixed in 763a8a2."
         },
         {
           id: "P23",
@@ -283,27 +283,27 @@
         },
         {
           id: "P25",
-          title: "B7 register-tiled sm_61 dp4a MMQ",
+          title: "B7.1 register-tiled sm_61 dp4a MMQ (landed)",
           status: "done",
           evidence: "4cbec65 · src/model.v · csrc/prefill_sm61.cu · csrc/gpu_parity.cu",
           detail:
-            "Landed in 4cbec65: PF_M_TILE 4→8 for qwen4_gemm_q4_0_soa with q4_unpack_soa hoisting the block unpack out of the token loop; PF_M_TILE_Q3K 8→16 for qwen4_gemm_q3k with row indices staged in SMEM srow[warp][16] and row_stride/k_off computed on the fly; __launch_bounds__(256,3); gpu_parity updated to the new M tiles. Bit-exact, zero extra VRAM, pin = 1440/10240 preserved. Verified: qwen4_gemm_q3k 54 regs / 0 spills / 7,680 B smem + qwen4_gemm_q4_0_soa 53 regs / 0 spills → 4 CTAs/SM each; gpu_parity prefill cos=1.0000000; driver G1.1; determinism bit-identical; gate0 179. Bench (bit-exact tokens 18,15 / 15,15): 2K 41.4–42.6 tok/s at load 3–4 (quiet 42.9), 16K 35.3 tok/s at load 7.5 (quiet 37.8); isolated q3kbench M=16 531.6 µs/chunk (~186 GFLOP/s)."
+            "B7.1 landed in 4cbec65: PF_M_TILE 4→8 for qwen4_gemm_q4_0_soa with q4_unpack_soa hoisting the block unpack out of the token loop; PF_M_TILE_Q3K 8→16 for qwen4_gemm_q3k with row indices staged in SMEM srow[warp][16] and row_stride/k_off computed on the fly; __launch_bounds__(256,3); gpu_parity updated to the new M tiles. Bit-exact, zero extra VRAM, pin = 1440/10240 preserved. Verified: qwen4_gemm_q3k 54 regs / 0 spills / 7,680 B smem + qwen4_gemm_q4_0_soa 53 regs / 0 spills → 4 CTAs/SM each; gpu_parity prefill cos=1.0000000; driver G1.1; determinism bit-identical; gate0 179. Bench (bit-exact tokens 18,15 / 15,15): 2K 41.4–42.6 tok/s at load 3–4 (quiet 42.9), 16K 35.3 tok/s at load 7.5 (quiet 37.8); isolated q3kbench M=16 531.6 µs/chunk (~186 GFLOP/s). Isolated gains: gemm_q3k +27% at M = 16/64 (196.8 → 251.1 GF/s raw, 229.9 GF/s chain; in-situ 2K ~228 GF/s = 2.3% of GP107's 10.0 TOPS __dp4a peak @ 1,628 MHz); gemm_q4_0_soa +15–20% large (~551–568 GF/s), +62% small-K (228.5 → 370.1 GF/s). Capped by BN_warp = 1 with no shared-memory activation tile — all 8 warps independently read xq8k from global/L2; B7.2 candidate targets this."
         },
         {
           id: "P26",
           title: "A9 prefill endgame capstone (candidate)",
           status: "candidate",
-          evidence: "A7 + B7 + B6; B6a+B6b bit-exact working tree 2K 42.4 / 16K 30.2 @load~9.6",
+          evidence: "A7 + B7.1 + B6a–B6c; final tree 2K 52.0 / 8K 38.7 / 16K 33.5 tok/s (530b8c5 · 11de762 · 763a8a2)",
           detail:
-            "Added A9 Batched Prefill Endgame alongside D2 Linear RCO Endgame. It depends on A7+B6+B7 and targets the full batched prefill path (~8.2 ms/tok @16K, ~122 t/s, 135 s cold TTFT vs 579 s; ~143 t/s @2K) by re-tuning pf_b/pf_mc and the DMA ring after B7 and overlapping the residual MoE GEMM with attention/HC. B6b batched attention/head_norm/KV-append is now landed in the working tree; only B6c (batched HC/router/GDN/PLE) remains. Prefill-only, 0 new VRAM, pin = 1440 preserved. Not built."
+            "Added A9 Batched Prefill Endgame alongside D2 Linear RCO Endgame. It depends on A7+B6+B7.1 (B7.2 candidate) and targets the full batched prefill path (~8.2 ms/tok @16K, ~122 t/s, 135 s cold TTFT vs 579 s; ~143 t/s @2K) by re-tuning pf_b/pf_mc and the DMA ring after B7.2 and overlapping the residual MoE GEMM with attention/HC. B6b (530b8c5) and B6c (11de762) are landed; quant_kv_q8 aliasing fixed in 763a8a2. Final tree measures 2K 52.0 / 8K 38.7 / 16K 33.5 tok/s, pin=1440. A9 endgame remains the candidate capstone beyond the current baseline. Prefill-only, 0 new VRAM, pin = 1440 preserved. Not built."
         },
         {
           id: "P27",
-          title: "B7 verification + 2-slot DMA-ring diagnostic",
+          title: "B7.1 verification + 2-slot DMA-ring diagnostic",
           status: "done",
           evidence: "techtree report · 4cbec65 · gate0 179",
           detail:
-            "Verified B7 code and resources (qwen4_gemm_q3k 54 regs / 0 spills / 7,680 B smem; qwen4_gemm_q4_0_soa 53 regs / 0 spills → 4 CTAs/SM). 2K run bit-exact tokens 18,15, 41.4–42.6 tok/s at load ~3–4 (hc 7.43–7.68, attn 5.17–5.39, moe 10.44–10.48, ple 0.35–0.60, sum 23.42–24.10 ms/tok); 16K tokens 15,15, 35.3 tok/s at load ~7.5 (hc 8.97, attn 6.73, moe 12.05, ple 0.56, sum 28.31 ms/tok; quiet earlier 37.8 / 26.45). Temporary 2-slot ring counters (2K): ev_sync 8.16 ms/tok out of 10.48 ms/tok MoE, CPU avx2_moe_copy 0.29 ms/tok, GEMM launch 0.03, end-of-layer stream_sync 0.35; unpinned=5,260, pinned=611 expert-layer events. Wait is GPU compute backpressure through the slot-reuse event, not PCIe/copy; widening the ring is not warranted until MoE compute drops much further."
+            "Verified B7.1 code and resources (qwen4_gemm_q3k 54 regs / 0 spills / 7,680 B smem; qwen4_gemm_q4_0_soa 53 regs / 0 spills → 4 CTAs/SM). 2K run bit-exact tokens 18,15, 41.4–42.6 tok/s at load ~3–4 (hc 7.43–7.68, attn 5.17–5.39, moe 10.44–10.48, ple 0.35–0.60, sum 23.42–24.10 ms/tok); 16K tokens 15,15, 35.3 tok/s at load ~7.5 (hc 8.97, attn 6.73, moe 12.05, ple 0.56, sum 28.31 ms/tok; quiet earlier 37.8 / 26.45). Temporary 2-slot ring counters (2K): ev_sync 8.16 ms/tok out of 10.48 ms/tok MoE, CPU avx2_moe_copy 0.29 ms/tok, GEMM launch 0.03, end-of-layer stream_sync 0.35; unpinned=5,260, pinned=611 expert-layer events. Wait is GPU compute backpressure through the slot-reuse event, not PCIe/copy; widening the ring is not warranted until MoE compute drops much further."
         },
         {
           id: "P28",
@@ -311,15 +311,55 @@
           status: "done",
           evidence: "techtree: T1 + T2 dedicated baseline column",
           detail:
-            "T1 Decode and T2 Prefill are now the two zero-delta root baselines in a dedicated left column; T0 was dropped. T1 anchors the additive decode model (75.8 ms, 13.2 tok/s) and T2 anchors prefill/TTFT (GGUF 12.8 tok/s / ~160 s @2K; .q4e 36.2 t/s @2K; current .q4e 42.9 quiet / 35.3–37.8 busy 16K, B6b working tree 42.4 @load~3 / 30.2 @load~9.6). Decode-only nodes require T1; prefill-only nodes require T2; cross-cutting A2/A6/A8/D1 require both; presets include T1,T2 with unchanged delta/effort math."
+            "T1 Decode and T2 Prefill are now the two zero-delta root baselines in a dedicated left column; T0 was dropped. T1 anchors the additive decode model (75.8 ms, 13.2 tok/s) and T2 anchors prefill/TTFT (GGUF 12.8 tok/s / ~160 s @2K; .q4e 36.2 t/s @2K; current .q4e baseline 52.0 @2K / 38.7 @8K / 33.5 @16K with A7 + B6a–B6c + B7.1 landed). Decode-only nodes require T1; prefill-only nodes require T2; cross-cutting A2/A6/A8/D1 require both; presets include T1,T2 with unchanged delta/effort math."
         },
         {
           id: "P29",
-          title: "B6b batched QSA sparse attention + head_norm/KV append (done, working tree)",
+          title: "B6b batched QSA sparse attention + head_norm/KV append (done)",
           status: "done",
-          evidence: "working tree (uncommitted) · csrc/qsa_sm61.cu · src/model.v · src/arena.v · csrc/gpu_parity.cu",
+          evidence: "530b8c5 · csrc/qsa_sm61.cu · src/kernels.v · src/model.v · src/arena.v · csrc/gpu_parity.cu",
           detail:
-            "Four new kernels: qwen4_head_norm_rope_batch (one (head, token) CTA over n_tok tokens, bit-exact vs head_norm_rope_f32 for q/k/indexer), qwen4_qsa_kv_append_q8_batch (grid (bn,2), warp per 32-dim Q8_0 block, byte-exact K/V cache append), qwen4_qsa_attend_q8_batch (8-split exact lane arithmetic, 8 attended tokens dequantised into 16 KiB shared floats per barrier, warp-per-q-head, 45 regs / 0 spills / 4 CTAs/SM, bit-diff 0 vs qwen4_qsa_attend_q8_dev across bn {1,17,64} and N {64,2048,4096,16384}), and qwen4_qsa_reduce_gate_batch (grid (16,bn), 28 regs). pf_qsa B6b path does single-shot 32 KiB RoPE upload per micro-chunk into a 1 MiB pinned 32-slot h_rope_batch ring, batched norm+RoPE, GPU Q8_0 KV append, qwen4_qsa_indexer_append loop, B6a score/topk, then batched attend/reduce; Q4_0 and non-b6b chunks retain fallback. Scratch aliases dead pv.ydelta_dev (16 MiB; partial O [bn][8][HQ][HD] + m/l + RoPE ~8.49 MiB): zero extra VRAM, pin = 1440/10240 preserved. Deliberate parity choices: 8 splits + exact old lane arithmetic (2-split was ~5e-7 off, propagating to MoE router flips and changing 16K tokens 15,15→612,1584); GPU K quantizer mirrors the latent CPU quant_kv_q8 in-place K block-0 aliasing bug (scale write overwrites low 16 bits of first K float block 0 before quantisation), V unaffected; queued as a standalone CPU bugfix because no standalone fix(qsa) quant_kv_q8 commit is in git log. Full path bit-identical to old prefill: 2K Q8 logits max diff 0.0; tokens 18,15 / 15,15. Results: 2K 42.4 tok/s [23.55 ms/tok; hc 7.49, attn 5.21, moe 10.47, ple 0.38] at load ~3; 16K 30.2 tok/s [33.09 ms/tok; hc 11.57, attn 5.40, moe 15.58, ple 0.54] at load ~9.6 (all stages ~1.29x inflated; normalized attn ~4.2 ms/tok vs 6.53). Gates: gpu_parity qsa/all PASS, make driver SELFTEST PASS/G1.1, make determinism bit-identical, gate0 179 passed. B6c remaining candidate: Batched HC (1.31M → 7.7k launches/chunk), 4-way V-row tiled qwen4_gdn_step_batch_v2 (127 → ~56 regs, 64× state traffic cut), chunk-batched router, and batched PLE (~5.9 ms/tok remaining target, 0 extra VRAM)."
+            "Four new kernels: qwen4_head_norm_rope_batch (one (head, token) CTA over n_tok tokens, bit-exact vs head_norm_rope_f32 for q/k/indexer), qwen4_qsa_kv_append_q8_batch (grid (bn,2), warp per 32-dim Q8_0 block, byte-exact K/V cache append), qwen4_qsa_attend_q8_batch (8-split exact lane arithmetic, 8 attended tokens dequantised into 16 KiB shared floats per barrier, warp-per-q-head, 45 regs / 0 spills / 4 CTAs/SM, bit-diff 0 vs qwen4_qsa_attend_q8_dev across bn {1,17,64} and N {64,2048,4096,16384}), and qwen4_qsa_reduce_gate_batch (grid (16,bn), 28 regs). pf_qsa B6b path does single-shot 32 KiB RoPE upload per micro-chunk into a 1 MiB pinned 32-slot h_rope_batch ring, batched norm+RoPE, GPU Q8_0 KV append, qwen4_qsa_indexer_append loop, B6a score/topk, then batched attend/reduce; Q4_0 and non-b6b chunks retain fallback. Scratch aliases dead pv.ydelta_dev (16 MiB; partial O [bn][8][HQ][HD] + m/l + RoPE ~8.49 MiB): zero extra VRAM, pin = 1440/10240 preserved. Deliberate parity choices: 8 splits + exact old lane arithmetic (2-split was ~5e-7 off, propagating to MoE router flips and changing 16K tokens 15,15→612,1584); GPU K quantizer originally mirrored the latent CPU quant_kv_q8 in-place K block-0 aliasing bug for parity; 763a8a2 later fixed the CPU quantiser and removed the GPU mirror, with parity now checking clean q8_flat. Full path bit-identical to old prefill: 2K Q8 logits max diff 0.0; tokens 18,15 / 15,15. Results: 2K 42.4 tok/s [23.55 ms/tok; hc 7.49, attn 5.21, moe 10.47, ple 0.38] at load ~3; 16K 30.2 tok/s [33.09 ms/tok; hc 11.57, attn 5.40, moe 15.58, ple 0.54] at load ~9.6 (all stages ~1.29x inflated; normalized attn ~4.2 ms/tok vs 6.53). Gates: gpu_parity qsa/all PASS, make driver SELFTEST PASS/G1.1, make determinism bit-identical, gate0 179 passed. B6c landed separately in 11de762."
+        },
+        {
+          id: "P30",
+          title: "B6c batched HC/GDN/router/PLE (landed)",
+          status: "done",
+          evidence: "11de762 · csrc/aux_sm61.cu · csrc/hc_mix_sm61.cu · csrc/ple_sm61.cu · csrc/prefill_sm61.cu · csrc/router_sm61.cu · src/kernels.v · src/model.v",
+          detail:
+            "Landed in 11de762 (bit-exact, pin = 1440/10240 preserved): batched HC (1.31M → 7.7k launches/chunk), 4-way V-row tiled qwen4_gdn_step_batch_v2 (127 → ~56 regs, 64× state traffic cut), chunk-batched router, batched PLE. Final-tree prefill: 2K tokens 18,15 at 52.0 tok/s [19.23 ms/tok, moe 15.54]; 8K tokens 7721,26125 at 38.7 tok/s [moe 22.33]; 16K tokens 15,15 at 33.5 tok/s [moe 25.81]. Measured 2K stage delta −4.07 ms/tok vs B6a+B6b; decodeDelta 0. Coarse stage totals do not isolate cuEventSynchronize on the 2-slot DMA ring; per-event instrumentation is needed to confirm short-tail ring pressure. Gates: gpu_parity qsa/prefill PASS, determinism PASS, gate0 179/179."
+        },
+        {
+          id: "P31",
+          title: "quant_kv_q8 in-place K block-0 aliasing fix",
+          status: "done",
+          evidence: "763a8a2 · src/model.v · csrc/qsa_sm61.cu · csrc/gpu_parity.cu",
+          detail:
+            "Landed in 763a8a2: CPU quant_kv_q8 now stages each 32-element source block into a local buffer before writing dst, so the fp16 scale write no longer overwrites src[0] of K block 0 in place. Removed the mirrored hk==0 && warp==0 && lane==0 scale-overwrite quirk from qwen4_qsa_kv_append_q8_batch; gpu_parity now checks clean Q8_0 output against q8_flat. Validation: gpu_parity qsa PASS, determinism PASS, gate0 179/179. Golden tokens unchanged: 2K 18,15 (52.0 tok/s), 16K 15,15 (33.5 tok/s), pin 1440. FP32 reference weights/oracle were unavailable (HF metadata only); verified against the in-repo clean Q8_0 reference."
+        },
+        {
+          id: "P32",
+          title: "Measured .q4e prefill baseline + synchronized attribution (763a8a2)",
+          status: "done",
+          evidence: "763a8a2 · QWEN4_PIN_DYNAMIC=0 · gate0 179/179",
+          detail:
+            "End-to-end (763a8a2, bit-exact, pin = 1440, 179/179 gate0): 2K 52.0 tok/s (tokens 18,15), 8K 38.7 tok/s (7721,26125), 16K 33.5 tok/s (15,15). Synchronized attribution (QWEN4_PIN_DYNAMIC=0): cool 2K (19.892 ms/tok): routed moe_pass1+pass2 8.833 ms (44.4%, 228 GF/s), dense Q4_0 (gdn_dense + qsa_dense + moe_shared) 5.373 ms (27.0%, ~550 GF/s) → both GEMMs 71.4%; remaining non-GEMM floor 5.69 ms (hc 2.28, qsa_attend 1.34, ple 1.15, gdn_core 0.34, router 0.15, qsa_index 0.009). 16K (29.182 ms/tok, 1.47x of 2K): qsa_index is only 0.122 ms/tok (0.4%). B6a indexer cut to 0.009 ms/tok (2K) / 0.122 ms/tok (16K)."
+        },
+        {
+          id: "P33",
+          title: "Max-Q ~75 s clock-throttle diagnostic (16K)",
+          status: "done",
+          evidence: "1 s nvidia-smi trace · 2K vs 16K · 494 s 16K run",
+          detail:
+            "2K sustains 1,628 MHz avg (82°C max). 16K (494 s) holds 1,620–1,657 MHz for ~75 s (84–89°C peak), then drops to ~721–999 MHz (897 MHz post-drop / 1,012 MHz run avg; clocks.mem steady 3,504 MHz). The 1,628/1,012 = 1.61x clock ratio matches the 1.55–1.64x inflation across every context-independent stage (29.18/1.61 ≈ 18.1 ms/tok clock-normalized) → B6a–B6c achieved flat O(1) context scaling; ~90% of the 2K→16K gap is Max-Q throttling (minor qsa_attend 1.81x KV locality = ~0.3–0.4 ms/tok)."
+        },
+        {
+          id: "P34",
+          title: "B7.2 2D register-tiled + SMEM-staged __dp4a MMQ (candidate)",
+          status: "candidate",
+          evidence: "B7.1 4cbec65 verified · B7.2 target 1.0–2.5 TOPS",
+          detail:
+            "B7.1 capped out at BN_warp = 1 with no shared-memory activation tile: qwen4_gemm_q3k (and q4_0_soa) have all 8 warps independently read xq8k from global/L2 (4.56 MiB xq8k at pf_b = 2048 vs 1.0 MiB GP107 L2). B7.2 candidate: 2D register-tiled + SMEM-staged __dp4a MMQ (BN = 64, BM = 32, BK = 32, block = 128, 4 × 4 output patch/thread, ~3.4–3.8 KiB SMEM, 0 spills, ~58–64 regs, 0 extra global VRAM / pin = 1440) for qwen4_gemm_q4_0_soa_2d (target 1.5–2.5 TOPS) and qwen4_gemm_q3k_2d (M > 8, target 1.0–1.6 TOPS). Projected: cool 2K 19.89 → ~8.2–9.3 ms/tok (107–122 tok/s), realistic 16K (w/ 75 s boost window) 494 s / 33.5 t/s → ~163–193 s (85–100 tok/s, 2.5–3.0x). Re-check N = 8 DMA ring only after B7.2 brings gemm_q3k near the ~1.0–1.3 ms/tok PCIe floor."
         }
       ],
       measurements: {
@@ -348,10 +388,13 @@
         "The grouped kernel itself is correct (bit-identical, 27/27) but only 5.4% faster in isolation at B=256; amortization saturates at M≈8, and the chunk path forfeits GPU-pinned-expert overlap, not the bucketing.",
         "GGUF GPU side is closed: 7a+7b recovered −3.45 ms/tok; only ~0.1 ms remains on ssm_beta_alpha.",
         "CPU side is closed: 7c is bit-identical and −4.4% only on the 11 MB bench-iq; real 12 GB streaming decode is neutral (moe_cpu ~38.5–40 ms), DRAM/TLB-bound.",
-        "GGUF prefill is closed: 6a was NO-GO; A2/A3 prefix caching handles warm multi-turn. The .q4e prefill path is quiet 2K 42.9 / 16K 37.8 tok/s after A7+B7+B6a; B6b (working tree) keeps bit-exact 18,15 / 15,15 with 2K 42.4 tok/s @load~3 and 16K 30.2 @load~9.6, normalized attention ~4.2 ms/tok vs 6.53. B6c remains.",
+        "GGUF prefill is closed: 6a was NO-GO; A2/A3 prefix caching handles warm multi-turn. Five .q4e prefill commits landed bit-exact: B7.1 (4cbec65), B6a (407d8e5), B6b (530b8c5), B6c (11de762), and the quant_kv_q8 fix (763a8a2). Final tree: 2K 52.0 / 8K 38.7 / 16K 33.5 tok/s with golden tokens 18,15 / 7721,26125 / 15,15 and pin = 1440. Current baseline includes A7 + B6a–B6c + B7.1; A9 endgame remains candidate.",
+        "Prefill baseline attribution (763a8a2, QWEN4_PIN_DYNAMIC=0): cool 2K 19.892 ms/tok = routed moe_pass1+pass2 8.833 ms (44.4%, 228 GF/s) + dense Q4_0 (gdn_dense + qsa_dense + moe_shared) 5.373 ms (27.0%, ~550 GF/s) → both GEMMs 71.4%; remaining non-GEMM floor 5.69 ms (hc 2.28, qsa_attend 1.34, ple 1.15, gdn_core 0.34, router 0.15, qsa_index 0.009). At 16K (29.182 ms/tok, 1.47x of 2K) qsa_index is only 0.122 ms/tok (0.4%).",
+        "Max-Q clock-throttle diagnostic (16K, 494 s): 2K sustains 1,628 MHz avg (82°C max); 16K holds 1,620–1,657 MHz for ~75 s (84–89°C peak), then drops to ~721–999 MHz (897 MHz post-drop / 1,012 MHz run avg; clocks.mem steady 3,504 MHz). The 1,628/1,012 = 1.61x clock ratio matches the 1.55–1.64x inflation across every context-independent stage (29.18/1.61 ≈ 18.1 ms/tok clock-normalized) → B6a–B6c achieved flat O(1) context scaling; ~90% of the 2K→16K gap is Max-Q throttling (minor qsa_attend 1.81x KV locality = ~0.3–0.4 ms/tok).",
+        "B7.1 (4cbec65) isolated gains: gemm_q3k +27% at M = 16/64 (196.8 → 251.1 GF/s raw, 229.9 GF/s chain; in-situ 2K ~228 GF/s = 2.3% of GP107's 10.0 TOPS __dp4a peak @ 1,628 MHz); gemm_q4_0_soa +15–20% large (~551–568 GF/s), +62% small-K (228.5 → 370.1 GF/s). Capped out at BN_warp = 1 with no shared-memory activation tile — all 8 warps independently read xq8k from global/L2. B7.2 candidate: 2D register-tiled + SMEM-staged __dp4a MMQ (BN = 64, BM = 32, BK = 32, block = 128, 4 × 4 output patch/thread, ~3.4–3.8 KiB SMEM, 0 spills, ~58–64 regs, 0 extra global VRAM / pin = 1440) for qwen4_gemm_q4_0_soa_2d (target 1.5–2.5 TOPS) and qwen4_gemm_q3k_2d (M > 8, target 1.0–1.6 TOPS); projected cool 2K 19.89 → ~8.2–9.3 ms/tok (107–122 tok/s), realistic 16K (w/ 75 s boost window) 494 s / 33.5 t/s → ~163–193 s (85–100 tok/s, 2.5–3.0x).",
         "B1 landings: 528f202 fuses HC/shared glue (+1.5%) and 77dab05 batches routed gate/up/swiglu/combine (679→~340 launches, gate+up +26%, +4.5% decode); quiet .q4e decode 26.02→27.19 tok/s. Pin cap 1800 stays untaken (inside host noise).",
         "D1 tooling is ready (C/OpenMP weighted Q4_0/Q3_K quantisers + --core-only/--imatrix packer, gate0 178); no v2 artifact yet — imatrix collector, 60 GB FP8 stream and PPL/bench validation remain.",
-        "Prefill endgame: A9 is the .q4e prefill-only capstone on A7+B6+B7, alongside D2 for the linear-RCO decode endgame; targets ~8.2 ms/tok @16K (~122 t/s) / ~143 t/s @2K with 0 new VRAM and pin = 1440, and adds the matching Prefill Endgame preset.",
+        "Prefill endgame: A9 is the .q4e prefill-only capstone on A7 + B6 + B7.1 (B7.2 candidate), alongside D2 for the linear-RCO decode endgame; targets ~8.2 ms/tok @16K (~122 t/s) / ~143 t/s @2K with 0 new VRAM and pin = 1440, and adds the matching Prefill Endgame preset.",
         "Baseline split: T1 Decode and T2 Prefill are zero-delta root baselines in a dedicated column; T0 was dropped. Decode-only nodes depend on T1, prefill-only on T2, cross-cutting A2/A6/A8/D1 on both; presets include T1,T2 with unchanged model math.",
         "Static route calibration is closed: balanced, 27-seed, and blended traces all lose to the shipped route_cal on the held-out 3-domain mean; keep the shipped table.",
         "C2 dynamic cache roughly doubles held-out coverage (29.5→62.9% @4k) and halves cpu_moe (15.7–19.9→7.4–7.8 ms), but quiet decode gains only ~+7% because pinned work moves onto the GPU critical path; K=2 is the quiet optimum, K=8 the under-load choice.",
@@ -376,13 +419,16 @@
         "Static calibration closed (9ade1bd): 27-seed mean 26.8 and blend 28.6 vs shipped 30.8; code hit 13.4/17.2 vs 22.1; shipped route_cal stays.",
         "B1a (528f202) fuses decode HC/shared glue: launches ~2,140→~1,860, +1.5%, bit-identical, 0 spills. B1b (77dab05) batches routed gate/up/swiglu/combine: launches 679→~340, gate+up 33.5→42.3 GB/s (+26%), quiet A/B 26.02→27.19 tok/s (+4.5%), bit-identical, 0 spills; down GEMV stays per-expert. Pin cap 1800 measured inside host noise; keep 1440.",
         "D1 tooling (0f4c7dd, d4520be, 3a567e9): FP8 source preflight and single-pass core-only plan, C/OpenMP imatrix weighted Q4_0/Q3_K quantisers with NumPy reference, repack.py --core-only/--imatrix; gate0 178. Collector + corpus, 60 GB pack and PPL/bench validation pending; no v2 core built.",
-        "Prefill (5b19ac8, 4cbec65, 407d8e5 + B6b working tree): A7 tail-alias measured; B7 PF_M_TILE 4→8 / Q3K 8→16 with SMEM row index and __launch_bounds__(256,3); B6a batched QSA indexer/topk512 + device n_active, bit-exact, 0 new VRAM; B6b batched head_norm/RoPE, Q8_0 KV append (byte-exact), Q8_0 sparse attention (8-split exact, 16 KiB smem dequant tile, 45 regs/0 spills/4 CTAs/SM) and reduce_gate, scratch aliasing dead pv.ydelta_dev (16 MiB, 0 new VRAM, pin 1440). Verified B7: q3k 54 regs/0 spills/7,680 B smem, q4_0_soa 53/0 → 4 CTAs/SM; gate0 179, parity cos=1.0, determinism bit-identical. Measured 2K 41.4–42.9 tok/s [23.3–24.1 ms/tok], 16K 35.3–37.8 [26.45–28.31 ms/tok; attn 6.73, moe 12.05 on busy 16K]; B6b working tree: 2K 42.4 [23.55] @load~3, 16K 30.2 [33.09; attn 5.40 ≈ 4.2 normalized] @load~9.6, tokens bit-exact 18,15 / 15,15; B6c remains.",
-        "B6b parity quirk: the latent CPU quant_kv_q8 in-place K block-0 aliasing bug (fp16 scale write overwrites the low 16 bits of the first K float before quantisation) surfaced during B6b. GPU qwen4_qsa_kv_append_q8_batch mirrors that byte for exact parity with decode/CPU; V is unaffected. No standalone fix(qsa) quant_kv_q8 commit is in git log, so the CPU bug is queued as a standalone bugfix (fixing it would change existing outputs/tokens).",
-        "DMA ring diagnostic (2K, instrumentation reverted): ev_sync 8.16 of 10.48 ms/tok MoE, CPU copy 0.29, GEMM launch 0.03, stream_sync 0.35; unpinned=5,260, pinned=611. The 2-slot ring wait is GPU compute backpressure, not PCIe/copy; widening is not warranted until MoE compute drops further.",
+        "Prefill (5b19ac8, 4cbec65 B7.1, 407d8e5 B6a, 530b8c5 B6b, 11de762 B6c, 763a8a2 fix): A7 tail-alias measured; B7.1 verified (PF_M_TILE 4→8 / Q3K 8→16, srow[8][16] SMEM, q3k 54 regs / 0 spills / 7,680 B smem, q4_0_soa 53 regs / 0 spills, ≥3 CTAs/SM; gemm_q3k +27% at M = 16/64 to 251.1 GF/s raw, gemm_q4_0_soa +15–20% large / +62% small-K; capped at BN_warp = 1 with no SMEM activation tile); B6a indexer/topk512 + device n_active (qsa_index 0.009 ms/tok @2K / 0.122 ms/tok @16K); B6b head_norm/RoPE, Q8_0 KV append, 8-split sparse attention (16 KiB smem dequant tile, 45 regs/0 spills/4 CTAs/SM) + reduce_gate, dead pv.ydelta_dev scratch; B6c batched HC/GDN/router/PLE; quant_kv_q8 aliasing fixed. Final tree: 2K 52.0 tok/s [19.23 ms/tok, moe 15.54] / 8K 38.7 [moe 22.33] / 16K 33.5 [moe 25.81], golden tokens 18,15 / 7721,26125 / 15,15, determinism PASS, gate0 179/179, pin 1440. Synchronized attribution (QWEN4_PIN_DYNAMIC=0): cool 2K 19.892 ms/tok = routed MoE pass1+2 8.833 ms (44.4%, 228 GF/s) + dense Q4_0 5.373 ms (27.0%, ~550 GF/s) → GEMMs 71.4%; non-GEMM floor 5.69 ms. 16K 29.182 ms/tok (1.47x) is ~90% Max-Q clock throttle after ~75 s (1,628 → 1,012 MHz run avg; 29.18/1.61 ≈ 18.1 ms/tok normalized); qsa_index is only 0.4% at 16K. B7.2 candidate: 2D register-tiled + SMEM-staged __dp4a MMQ (BN=64, BM=32, BK=32, block=128, 4×4 output/thread, ~3.4–3.8 KiB SMEM, 0 spills, ~58–64 regs, 0 extra VRAM, pin=1440) for qwen4_gemm_q4_0_soa_2d (1.5–2.5 TOPS) + qwen4_gemm_q3k_2d (M > 8, 1.0–1.6 TOPS); projected cool 2K ~8.2–9.3 ms/tok (107–122 tok/s), realistic 16K ~163–193 s (85–100 tok/s, 2.5–3.0x). Re-check N = 8 DMA ring only after B7.2 brings gemm_q3k near the ~1.0–1.3 ms/tok PCIe floor.",
+        "quant_kv_q8 aliasing fixed in 763a8a2: CPU quant_kv_q8 stages each 32-element source block into a local buffer before writing dst, so the fp16 scale no longer overwrites src[0] of K block 0; the mirrored GPU quirk in qwen4_qsa_kv_append_q8_batch was removed and gpu_parity now checks clean Q8_0 output against q8_flat. Validation: parity PASS, determinism PASS, gate0 179/179; golden tokens unchanged 2K 18,15 (52.0 tok/s) / 16K 15,15 (33.5 tok/s), pin 1440. No FP32 oracle was available, so verification used the in-repo clean Q8_0 reference.",
+        "DMA ring diagnostic (2K, instrumentation reverted): ev_sync 8.16 of 10.48 ms/tok MoE, CPU copy 0.29, GEMM launch 0.03, stream_sync 0.35; unpinned=5,260, pinned=611. The 2-slot ring wait is GPU compute backpressure, not PCIe/copy; re-check N = 8 ring only after B7.2 brings gemm_q3k near the ~1.0–1.3 ms/tok PCIe floor.",
+        "Measured prefill baseline (763a8a2, bit-exact, pin = 1440, 179/179 gate0): 2K 52.0 tok/s (18,15), 8K 38.7 tok/s (7721,26125), 16K 33.5 tok/s (15,15). Synchronized attribution (QWEN4_PIN_DYNAMIC=0): cool 2K 19.892 ms/tok = routed MoE pass1+2 8.833 ms (44.4%, 228 GF/s) + dense Q4_0 5.373 ms (27.0%, ~550 GF/s); non-GEMM floor 5.69 ms (hc 2.28, qsa_attend 1.34, ple 1.15, gdn_core 0.34, router 0.15, qsa_index 0.009). 16K 29.182 ms/tok (1.47x): qsa_index 0.122 ms/tok (0.4%).",
+        "Max-Q clock-throttle diagnostic (1 s nvidia-smi trace): 2K sustains 1,628 MHz avg (82°C max); 16K (494 s) holds 1,620–1,657 MHz for ~75 s (84–89°C peak), then drops to ~721–999 MHz (897 MHz post-drop / 1,012 MHz run avg; clocks.mem steady 3,504 MHz). 1,628/1,012 = 1.61x matches the 1.55–1.64x inflation of every context-independent stage → B6a–B6c achieved flat O(1) context scaling; ~90% of the 2K→16K gap is throttling (minor qsa_attend 1.81x KV locality = ~0.3–0.4 ms/tok).",
+        "B7 is partially landed: B7.1 (4cbec65) is in the baseline, B7.2 is candidate. B7.1 isolated gains: gemm_q3k +27% at M = 16/64 (196.8 → 251.1 GF/s raw, 229.9 GF/s chain; in-situ 2K ~228 GF/s = 2.3% of GP107's 10.0 TOPS __dp4a peak @ 1,628 MHz); gemm_q4_0_soa +15–20% large (~551–568 GF/s), +62% small-K (228.5 → 370.1 GF/s). B7.2 spec: 2D register-tiled + SMEM-staged __dp4a MMQ (BN = 64, BM = 32, BK = 32, block = 128, 4 × 4 output patch/thread, ~3.4–3.8 KiB SMEM, 0 spills, ~58–64 regs, 0 extra global VRAM / pin = 1440), target 1.5–2.5 TOPS (q4_0_soa_2d) / 1.0–1.6 TOPS (q3k_2d, M > 8); projected cool 2K ~8.2–9.3 ms/tok, realistic 16K ~163–193 s.",
         "Stale docs: tasks.md now reflects the implemented Phase 1; docs/GGUF_PHASE7.md has the final scorecard (§8) and 7c result (§9).",
-        "GGUF cold prefill is measured only at 512 tokens (GGUF 12.3 t/s / 41.77 s; .q4e 37.1 t/s / 13.82 s). .q4e now has A7 2K/8K/16K measurements and B7+B6a 2K/16K measurements; the external 209 t/s @16K claim remains unverified."
+        "GGUF cold prefill is measured only at 512 tokens (GGUF 12.3 t/s / 41.77 s; .q4e 37.1 t/s / 13.82 s). .q4e now has A7 2K/8K/16K measurements and the final-tree baseline at 763a8a2 (52.0 / 38.7 / 33.5 tok/s); the external 209 t/s @16K claim remains unverified."
       ],
-      next: "B7 (gemm_q3k + gemm_q4_0_soa v2 register-tiled __dp4a MMQ) → B6c (batched HC + gdn_step_batch_v2 + router/PLE)"
+      next: "B7.2 (2D register-tiled + SMEM-staged sm_61 __dp4a MMQ for gemm_q4_0_soa_2d + gemm_q3k_2d) → post-B7.2 N = 8 DMA ring re-check"
     },
 
     nodes: [
@@ -419,18 +465,18 @@
         prereqs: [],
         decodeDelta: 0,
         prefillDeltaMs: 0,
-        impactShort: "prefill base 12.8 t/s (GGUF) / 36.2 t/s (.q4e) @2K",
-        prefill: "GGUF 12.8 tok/s · 160 s @ 2K (13.8 with A1); .q4e 36.2 t/s · 57 s @ 2K (37.0 t/s / 13.82 s measured @512)",
-        ttft: "~160 s @ 2K (GGUF) · ~57 s @ 2K (.q4e); 13.82 s @512 (.q4e)",
+        impactShort: "prefill base GGUF 12.8 t/s; .q4e base 36.2 / current baseline 52.0 t/s @2K",
+        prefill: "GGUF 12.8 t/s · 160 s @ 2K (13.8 with A1); .q4e base 36.2 t/s, current baseline 52.0 t/s · 39 s @ 2K (B6c landed; 8K 38.7, 16K 33.5)",
+        ttft: "~160 s @ 2K (GGUF) · ~39 s @ 2K current .q4e baseline · 13.82 s @512 measured",
         vramMiB: 0,
         rssGiB: 0,
         pplDelta: 0,
         effort: 0,
         rating: "Baseline",
-        verdict: "Phase baseline (measured/calibrated): GGUF token-by-token prefill 12.76 tok/s at 256 tok (A1 measurement baseline; 512-tok cold 41.77 s = 12.26 t/s), and .q4e 37.0 tok/s at 512 tok / 13.82 s (36.15 tok/s at 2K from the A7 pf_b=256 baseline). Current .q4e after A7+B7+B6a measures 2K 41.4–42.9 tok/s [23.3–24.1 ms/tok] and 16K 35.3–37.8 tok/s [26.45–28.31 ms/tok]. Prefill-only nodes require T2.",
+        verdict: "Phase baseline (measured/calibrated): GGUF token-by-token prefill 12.76 tok/s at 256 tok (A1 measurement baseline; 512-tok cold 41.77 s = 12.26 t/s), and .q4e 37.0 tok/s at 512 tok / 13.82 s (36.15 tok/s at 2K from the A7 pf_b=256 baseline). Final tree .q4e with B6b (530b8c5) + B6c (11de762) landed: 2K 52.0 tok/s [19.23 ms/tok, moe 15.54], 8K 38.7 [moe 22.33], 16K 33.5 [moe 25.81]; golden tokens 18,15 / 7721,26125 / 15,15; pin = 1440/10240. Prefill-only nodes require T2.",
         mechanism:
-          "Prefill path baseline: token-by-token GGUF IQ3_XXS prefill with pinned experts, and layer-major chunked .q4e prefill (pf_b=256 baseline, CSR expert buckets, dp4a gemm_q3k). TTFT is extrapolated linearly from 2K tokens: ttft = 2,048 x ms/tok. Each taken node contributes its prefillDeltaMs (GGUF base 78.37 ms/tok; .q4e base 27.66 ms/tok); A2 is a cache-hit warm-TTFT overlay instead of a per-token delta. T2 owns prefill work (A1, A3–A5, A7, A9, B6, B7); cross-cutting nodes (A2, A6, A8, D1) require both T1 and T2.",
-        source: "cd42a83 · 5b19ac8 · 4cbec65 · 407d8e5 · docs/PIN_HITRATE.md"
+          "Prefill path baseline: token-by-token GGUF IQ3_XXS prefill with pinned experts, and layer-major chunked .q4e prefill (pf_b=256 baseline, CSR expert buckets, dp4a gemm_q3k). TTFT is extrapolated linearly from 2K tokens: ttft = 2,048 x ms/tok. Each taken node contributes its prefillDeltaMs (GGUF base 78.37 ms/tok; .q4e base 27.66 ms/tok); A2 is a cache-hit warm-TTFT overlay instead of a per-token delta. Current .q4e baseline includes landed A7, B6a-B6c and B7 (prefill 19.23 ms/tok = 52.0 t/s @2K). T2 owns prefill work (A1, A3–A5, A7, A9, B6a–B6c, B7); cross-cutting nodes (A2, A6, A8, D1) require both T1 and T2.",
+        source: "cd42a83 · 5b19ac8 · 4cbec65 · 407d8e5 · 530b8c5 · 11de762 · 763a8a2 · docs/PIN_HITRATE.md"
       },
 
       {
@@ -590,8 +636,8 @@
         pplDelta: 0,
         effort: 5,
         rating: "Done · measured",
-        verdict: "Done · measured. Landed (00d75e1, 5b19ac8) via 170.7 MiB tail-aliasing of d_pin_pool (133 slots [1307..1440), keeping 1,307 pinned experts live and pin = 1440 intact at 32K ctx). decodeDelta: 0. Measured vs pf_b=256 baseline (bit-exact): 2K 36.15→37.8 t/s (1.05x, diag 26.98 ms/tok); 8K 22.2→29.9 t/s (1.35x); 16K 21.5→28.3 t/s (1.32x, diag 35.32 ms/tok). Diagnostic findings: falsifies the earlier 4-6.5x MoE-only projection (~2x ceiling on current kernels); N=8 DMA ring at pf_b=256 was neutral (36.15→36.25 t/s); Pass-1 pinned (3.85 ms/exp) vs Pass-2 unpinned (4.21 ms/exp) proved the 9.46 ms/tok ring wait is GPU GEMM compute backpressure, not PCIe. Cumulative .q4e prefill after B7 (4cbec65) + B6a (407d8e5): quiet 2K 42.9 tok/s [23.28 ms/tok] / 16K 37.8 [26.45 ms/tok, attn 13.36→6.53]; busy-host re-verify 2K 41.4–42.6 / 16K 35.3 [28.31 ms/tok].",
-        mechanism: "PrefillScratchViews is 25.8 MiB at pf_b=256 and scales ~82.8 KiB/token: 87.9 MiB at 1024 and 170.7 MiB at 2048; attention is micro-chunked at pf_mc=64 (fixed part stays 5.1 MiB, no pf_b x ctx materialization). The 170.7 MiB scratch aliases the tail 133 slots [1307..1440) of the 1,440-slot, 1,856 MiB d_pin_pool during prefill only; slots >=1307 are clamped out of Pass-1 and invalidated on prefill exit, preserving 1,307 pinned experts (90.8%) and pin = 1440 at 32K ctx with zero extra VRAM. arena_pinned_prefill stays 32 MiB for packet staging; the 2-slot ping-pong stays (N=8 ring measured neutral: 36.15→36.25 t/s). Measured vs pf_b=256 baseline (bit-exact): 2K 36.15→37.8 t/s (1.05x, diag 26.98 ms/tok); 8K 22.2→29.9 t/s (1.35x); 16K 21.5→28.3 t/s (1.32x, diag 35.32 ms/tok). Falsifies the earlier 4-6.5x MoE-only projection (~2x ceiling on current kernels). Breakdown @16K (35.32 ms/tok): moe_q3k 11.35 ms (~177 GFLOP/s), qsa_index 6.44 ms (+6.26 ms from 2K), dense_q4_0 ~5.8 ms (~505 GFLOP/s), hc 4.87 ms (1.31M launches/chunk), qsa_attend 2.76 ms, gdn_core 1.69 ms, router 0.69 ms, ple 0.67 ms. Pass-1 pinned (3.85 ms/exp) vs Pass-2 unpinned (4.21 ms/exp) proved the 9.46 ms/tok ring wait is GPU GEMM compute backpressure, not PCIe. Current cumulative with B7+B6a: 2K 42.9 tok/s [23.28 ms/tok], 16K 37.8 tok/s [26.45 ms/tok].",
+        verdict: "Done · measured. Landed (00d75e1, 5b19ac8) via 170.7 MiB tail-aliasing of d_pin_pool (133 slots [1307..1440), keeping 1,307 pinned experts live and pin = 1440 intact at 32K ctx). decodeDelta: 0. Measured vs pf_b=256 baseline (bit-exact): 2K 36.15→37.8 t/s (1.05x, diag 26.98 ms/tok); 8K 22.2→29.9 t/s (1.35x); 16K 21.5→28.3 t/s (1.32x, diag 35.32 ms/tok). Diagnostic findings: falsifies the earlier 4-6.5x MoE-only projection (~2x ceiling on current kernels); N=8 DMA ring at pf_b=256 was neutral (36.15→36.25 t/s); Pass-1 pinned (3.85 ms/exp) vs Pass-2 unpinned (4.21 ms/exp) proved the 9.46 ms/tok ring wait is GPU GEMM compute backpressure, not PCIe. Cumulative .q4e prefill after B7.1 (4cbec65) + B6a (407d8e5): quiet 2K 42.9 tok/s [23.28 ms/tok] / 16K 37.8 [26.45 ms/tok, attn 13.36→6.53]; busy-host re-verify 2K 41.4–42.6 / 16K 35.3 [28.31 ms/tok]; final tree with B6b+B6c+fix: 2K 52.0 / 8K 38.7 / 16K 33.5 tok/s.",
+        mechanism: "PrefillScratchViews is 25.8 MiB at pf_b=256 and scales ~82.8 KiB/token: 87.9 MiB at 1024 and 170.7 MiB at 2048; attention is micro-chunked at pf_mc=64 (fixed part stays 5.1 MiB, no pf_b x ctx materialization). The 170.7 MiB scratch aliases the tail 133 slots [1307..1440) of the 1,440-slot, 1,856 MiB d_pin_pool during prefill only; slots >=1307 are clamped out of Pass-1 and invalidated on prefill exit, preserving 1,307 pinned experts (90.8%) and pin = 1440 at 32K ctx with zero extra VRAM. arena_pinned_prefill stays 32 MiB for packet staging; the 2-slot ping-pong stays (N=8 ring measured neutral: 36.15→36.25 t/s). Measured vs pf_b=256 baseline (bit-exact): 2K 36.15→37.8 t/s (1.05x, diag 26.98 ms/tok); 8K 22.2→29.9 t/s (1.35x); 16K 21.5→28.3 t/s (1.32x, diag 35.32 ms/tok). Falsifies the earlier 4-6.5x MoE-only projection (~2x ceiling on current kernels). Breakdown @16K (35.32 ms/tok): moe_q3k 11.35 ms (~177 GFLOP/s), qsa_index 6.44 ms (+6.26 ms from 2K), dense_q4_0 ~5.8 ms (~505 GFLOP/s), hc 4.87 ms (1.31M launches/chunk), qsa_attend 2.76 ms, gdn_core 1.69 ms, router 0.69 ms, ple 0.67 ms. Pass-1 pinned (3.85 ms/exp) vs Pass-2 unpinned (4.21 ms/exp) proved the 9.46 ms/tok ring wait is GPU GEMM compute backpressure, not PCIe. Cumulative with B7.1+B6a: 2K 42.9 tok/s [23.28 ms/tok], 16K 37.8 tok/s [26.45 ms/tok]; final tree with B6b+B6c+fix: 2K 52.0 / 8K 38.7 / 16K 33.5 tok/s.",
         source: "5b19ac8 · 00d75e1 · 4cbec65 · 407d8e5 · src/arena.v · src/model.v prefill_prepare/prefill_release"
       },
       {
@@ -619,13 +665,13 @@
       {
         id: "A9",
         name: "Batched Prefill Endgame",
-        short: ["Prefill Endgame", "A7+B7+B6 capstone"],
+        short: ["Prefill Endgame", "A7+B7+B6c capstone"],
         branch: "A",
         tier: 3,
         kind: "endgame",
-        prereqs: ["A7", "B6", "B7"],
+        prereqs: ["A7", "B6c", "B7"],
         decodeDelta: 0,
-        prefillDeltaMs: -16.31,
+        prefillDeltaMs: -12.24,
         impactShort: "prefill ~8.2 ms/tok (proj.)",
         prefill: "~122 t/s @16K · ~143 t/s @2K (proj.)",
         ttft: "135 s @16K (proj.)",
@@ -634,9 +680,9 @@
         pplDelta: 0,
         effort: 2.5,
         rating: "Endgame",
-        verdict: "Candidate capstone (.q4e, prefill-only, decodeDelta: 0, pin = 1440 preserved): finishes the batched prefill path on top of A7 (pf_b=2048 tail-alias), B7 (register-tiled MMQ, 4cbec65) and B6 (B6a landed in 407d8e5; B6b landed in the uncommitted working tree; B6c remains). Quiet A7+B7+B6a is 2K 42.9 tok/s [23.28 ms/tok] / 16K 37.8 [26.45 ms/tok]; busy-host re-verify 2K 41.4–42.6 / 16K 35.3 [28.31 ms/tok]; B6b working tree bit-exact adds 2K 42.4 tok/s [23.55 ms/tok] at load ~3 and 16K 30.2 tok/s [33.09 ms/tok] under load ~9.6 (normalized attention ~4.2 ms/tok vs 6.53). The endgame target stays ~8.2 ms/tok @16K (~122 t/s, 135 s cold TTFT vs 579 s) / ~143 t/s @2K.",
-        mechanism: "Full .q4e prefill endgame after A7+B7+B6: B6c batches HC/router/GDN/PLE across pf_mc=64; B6b batched head_norm/RoPE, Q8_0 KV append, sparse attention + reduce_gate is landed in the working tree (scratch aliases dead pv.ydelta_dev, 0 new VRAM); then re-tune pf_b/pf_mc and the 2-slot DMA ring now that Q3_K compute dropped, and overlap the remaining MoE GEMM with attention/HC to approach the target. Scratch stays aliased (pv.moe_pkt_dev / pv.ydelta_dev / d_pin_pool tail; 0 new VRAM, pin = 1440 preserved). Not implemented; decodeDelta 0 (prefill-only).",
-        source: "5b19ac8 · 4cbec65 · 407d8e5 · csrc/prefill_sm61.cu · csrc/qsa_sm61.cu · src/model.v"
+        verdict: "Candidate capstone (.q4e, prefill-only, decodeDelta: 0, pin = 1440 preserved): finishes the batched prefill path on top of A7 (pf_b=2048 tail-alias), B7.1 (register-tiled MMQ, 4cbec65; B7.2 2D MMQ candidate) and the B6 upgrade chain (B6a in 407d8e5; B6b in 530b8c5; B6c in 11de762; quant_kv_q8 fix in 763a8a2). Final tree current baseline measures 2K 52.0 tok/s [19.23 ms/tok, moe 15.54] / 8K 38.7 [moe 22.33] / 16K 33.5 [moe 25.81] with golden tokens 18,15 / 7721,26125 / 15,15 and pin = 1440; ~90% of the 2K→16K gap is a ~75 s Max-Q clock drop (1,628 → 1,012 MHz run avg). The endgame target stays ~8.2 ms/tok @16K (~122 t/s, 135 s cold TTFT vs 579 s) / ~143 t/s @2K; B7.2 is queued ahead of the A9 re-tune.",
+        mechanism: "Full .q4e prefill endgame after A7+B7.1+B6c: B6c batches HC/router/GDN/PLE across pf_mc=64 and is landed in 11de762; B6b batched head_norm/RoPE, Q8_0 KV append, sparse attention + reduce_gate is landed in 530b8c5; 763a8a2 removes the CPU quant_kv_q8 in-place K block-0 aliasing and its GPU mirror. Remaining A9 work is post-B6c re-tuning: B7.2 2D register-tiled + SMEM-staged __dp4a MMQ first, then pf_b/pf_mc and the 2-slot DMA ring, plus overlapping the residual MoE GEMM with attention/HC to approach the target. A9's own projected delta is the remainder after B6c's measured -4.07 ms/tok stage (total endgame path still 6.99 ms/tok @2K). Scratch stays aliased (pv.moe_pkt_dev / pv.ydelta_dev / d_pin_pool tail; 0 new VRAM, pin = 1440 preserved). Not implemented; decodeDelta 0 (prefill-only).",
+        source: "5b19ac8 · 4cbec65 · 407d8e5 · 530b8c5 · 11de762 · 763a8a2 · csrc/prefill_sm61.cu · csrc/qsa_sm61.cu · src/model.v"
       },
 
       {
@@ -656,6 +702,7 @@
         rssGiB: 0,
         pplDelta: 0,
         effort: 1.5,
+        landed: true,
         rating: "A-Tier (partial)",
         verdict: "Partial and landed: greedy GPU argmax already ships in both engines; 528f202 fused the `.q4e` decode HC/shared glue (−~280 launches, +1.5%) and 77dab05 batched routed gate/up/swiglu/combine (679→~340 launches, gate+up 33.5→42.3 GB/s, quiet A/B 26.02→27.19 tok/s, +4.5%), all bit-identical with 0 spills. Remaining: temp>0 GPU sampling/top-k, QSA KV CPU round-trip, PLE gather.",
         mechanism:
@@ -757,26 +804,70 @@
         source: "9cf2027 · 2a1c22a · docs/GGUF_PHASE7.md §5–§6"
       },
       {
-        id: "B6",
-        name: "Batched QSA & Non-MoE Prefill",
-        short: ["Batched QSA", "Non-MoE Prefill"],
+        id: "B6a",
+        name: "Batched QSA Indexer + topk512",
+        short: ["B6a Indexer", "topk512 + n_active"],
         branch: "B",
         tier: 3,
         kind: "normal",
         prereqs: ["T2"],
         decodeDelta: 0,
         prefillDeltaMs: -1.65,
-        impactShort: "Partially landed · B6a+B6b done; B6c remaining",
-        prefill: "B6a+B6b: 2K 42.4 t/s [23.55 ms/tok] @load~3 · 16K attn 5.40 raw @load~9.6 = ~4.2 normalized (13.36→~4.2 total, ~−9.2 ms/tok); B6c ~5.9 ms/tok left",
-        ttft: "135 s @16K with B6c (proj.)",
+        impactShort: "landed · indexer + topk512",
+        prefill: "with A7+B7: 2K 42.9 t/s [23.28 ms/tok] · 16K 37.8 [26.45 ms/tok; attn 13.36→6.53]",
+        ttft: "—",
         vramMiB: 0,
         rssGiB: 0,
         pplDelta: 0,
-        effort: 6,
-        rating: "Partially Landed",
-        verdict: "Partially Landed (B6a + B6b done; B6c remaining). B6a landed (407d8e5): qwen4_qsa_index_score_batch (warp-per-token + 32-group SMEM K tile, 32 regs / 16 KiB SMEM / 0 spills), qwen4_qsa_topk512_batch (__ballot_sync ascending compaction, 38 regs / 1.1 KiB / 0 spills), and qwen4_qsa_attend_q8_dev / _q4_dev (device-resident n_active, removing ~143k DtoH syncs @ 16K). Aliased in dead pv.moe_pkt_dev (5.25 MiB); 0 extra VRAM, pin == 1440. Bit-exact (18,15 / 15,15; 179/179 gate0). Measured (407d8e5): 2K 42.9 t/s (attn 5.81 → 5.12 ms/tok, sum 23.28 ms/tok); 16K 37.8 t/s (attn 13.36 → 6.53 ms/tok, −6.83 ms/tok, sum 26.45 ms/tok). B6b landed in the uncommitted working tree (no B6b commit in git log yet): qwen4_head_norm_rope_batch, qwen4_qsa_kv_append_q8_batch, qwen4_qsa_attend_q8_batch (8-split bit-exact, cooperative 8-token dequantized float tile in 16 KiB SMEM, 45 regs / 0 spills / 4 CTAs/SM), qwen4_qsa_reduce_gate_batch (28 regs), plus single-shot 32 KiB RoPE upload ring (h_rope_batch). Aliased in dead pv.ydelta_dev (~8.49 of 16 MiB); 0 extra VRAM, pin == 1440. Bit-identical (0.0 max logit diff on 2K Q8; 18,15 / 15,15; 179/179 gate0). Measured: 2K 42.4 t/s (attn 5.21 ms/tok, load ~3); 16K attn 5.40 ms/tok raw under heavy host load (~9.6) = ~4.2 ms/tok load-normalized (total B6a + B6b 16K attn drop: 13.36 → ~4.2 ms/tok, ~−9.2 ms/tok). Latent CPU quant_kv_q8 in-place K block-0 aliasing bug surfaced during B6b; mirrored in B6b for parity and queued as a standalone bugfix (no standalone fix(qsa) quant_kv_q8 commit in git log). B6c remaining (candidate): Batched HC (1.31M → 7.7k launches/chunk), 4-way V-row tiled qwen4_gdn_step_batch_v2 (127 → ~56 regs, 64× state traffic cut), chunk-batched router, and batched PLE (~5.9 ms/tok remaining target, 0 extra VRAM). decodeDelta: 0.",
-        mechanism: "Parent / Lane: Branch B (.q4e GPU kernels, decodeDelta: 0, pin = 1440 preserved), three stages (B6a / B6b / B6c). B6a landed (407d8e5): qwen4_qsa_index_score_batch warp-per-token tiled scoring, lane-strided FMA order + warp_sum tree, 32-group SMEM K tile (32 regs / 16 KiB SMEM / 0 spills); qwen4_qsa_topk512_batch radix top-byte cutoff + deterministic ascending-g __ballot_sync compaction writing device n_active (38 regs / 1.1 KiB / 0 spills); qwen4_qsa_attend_q8_dev/_q4_dev read device n_active removing per-token DtoH + cuStreamSynchronize (~143k syncs @16K); batch scratch aliases dead pv.moe_pkt_dev (5.25 MiB), per-token fallback when bn>64; P0 idx_scores sizing in 27690d4. B6b landed in the uncommitted working tree: pf_qsa B6b path does single-shot 32 KiB RoPE upload per micro-chunk into a 1 MiB pinned 32-slot h_rope_batch ring; qwen4_head_norm_rope_batch one (head, token) CTA over n_tok tokens; qwen4_qsa_kv_append_q8_batch grid (bn,2), warp per 32-dim Q8_0 block; indexer append loop over table group-start slices; B6a score/topk; qwen4_qsa_attend_q8_batch grid (2,n_splits,bn) with cooperative 8-token dequantized float tile in 16 KiB SMEM, warp-per-q-head, 8-split exact old lane mapping/reduction order (45 regs / 0 spills / 4 CTAs/SM); qwen4_qsa_reduce_gate_batch grid (16,bn) (28 regs); Q4_0 and non-b6b chunks keep fallback. Scratch aliases dead pv.ydelta_dev (16 MiB; partial O [bn][8][HQ][HD] + m/l + RoPE table ~8.49 MiB); 0 extra VRAM, pin == 1440. Parity: 2-split/contiguous attend was ~5e-7 off and propagated into discrete MoE router flips (2K Q8 logits max ~0.9, 16K tokens 612,1584 vs 15,15); 8-split exact arithmetic matches existing per-token attend bit-for-bit. GPU K quantizer mirrors the latent CPU quant_kv_q8 in-place K block-0 aliasing bug (fp16 scale write overwrites low 16 bits of first float of K block 0 before quantisation) for byte parity with decode/CPU; V unaffected; CPU bug queued as a standalone bugfix (no standalone fix(qsa) quant_kv_q8 commit in git log). B6c remaining (candidate): Batched HC (1.31M → 7.7k launches/chunk), 4-way V-row tiled qwen4_gdn_step_batch_v2 (127 → ~56 regs, 64× state traffic cut), chunk-batched router, and batched PLE (~5.9 ms/tok remaining target, 0 extra VRAM).",
-        source: "working tree B6b (uncommitted; not yet in git log) · 407d8e5 B6a · 27690d4 · csrc/qsa_sm61.cu · csrc/gpu_parity.cu · src/model.v · src/arena.v"
+        effort: 2,
+        rating: "Done · landed",
+        verdict: "Done / Landed (407d8e5, bit-exact, pin = 1440). qwen4_qsa_index_score_batch (warp-per-token + 32-group SMEM K tile, 32 regs / 16 KiB SMEM / 0 spills), qwen4_qsa_topk512_batch (__ballot_sync ascending compaction, 38 regs / 1.1 KiB / 0 spills), and qwen4_qsa_attend_q8_dev / _q4_dev (device-resident n_active, removing ~143k DtoH syncs @ 16K). Aliased in dead pv.moe_pkt_dev (5.25 MiB); 0 extra VRAM, pin == 1440. Bit-exact (18,15 / 15,15; 179/179 gate0). Measured (407d8e5): 2K 42.9 t/s (attn 5.81 → 5.12 ms/tok, sum 23.28 ms/tok); 16K 37.8 t/s (attn 13.36 → 6.53 ms/tok, −6.83 ms/tok, sum 26.45 ms/tok). Synchronized attribution cuts qsa_index to 0.009 ms/tok (2K) / 0.122 ms/tok (16K, 0.4%). decodeDelta: 0.",
+        mechanism: "Batched QSA indexer stage (B6a): qwen4_qsa_index_score_batch warp-per-token tiled scoring, lane-strided FMA order + warp_sum tree, 32-group SMEM K tile (32 regs / 16 KiB SMEM / 0 spills); qwen4_qsa_topk512_batch radix top-byte cutoff + deterministic ascending-g __ballot_sync compaction writing device n_active (38 regs / 1.1 KiB / 0 spills); qwen4_qsa_attend_q8_dev/_q4_dev read device n_active removing per-token DtoH + cuStreamSynchronize (~143k syncs @16K); batch scratch aliases dead pv.moe_pkt_dev (5.25 MiB), per-token fallback when bn>64; P0 idx_scores sizing in 27690d4. Bit-exact parity (gpu_parity qsa N={64,2048,2049,2052,4096,16384}; attend_q8_dev bit-diff 0/4096); 0 new VRAM, pin = 1440/10240 preserved. Synchronized attribution (763a8a2, QWEN4_PIN_DYNAMIC=0) shows qsa_index at 0.009 ms/tok (2K) / 0.122 ms/tok (16K, 0.4%). decodeDelta 0 (prefill-only).",
+        source: "407d8e5 · 27690d4 · csrc/qsa_sm61.cu · src/kernels.v · src/model.v"
+      },
+      {
+        id: "B6b",
+        name: "Batched QSA Attention + Prep",
+        short: ["B6b Attention", "head_norm/KV/attend"],
+        branch: "B",
+        tier: 3,
+        kind: "normal",
+        prereqs: ["B6a"],
+        decodeDelta: 0,
+        prefillDeltaMs: 0,
+        impactShort: "landed · 16K attn ~4.2 ms normalized",
+        prefill: "2K neutral [42.4 t/s @load~3] · 16K attn 5.40 raw @load~9.6 = ~4.2 normalized vs 6.53 (13.36→~4.2 total, ~−9.2 ms/tok)",
+        ttft: "—",
+        vramMiB: 0,
+        rssGiB: 0,
+        pplDelta: 0,
+        effort: 2,
+        rating: "Done · landed",
+        verdict: "Done / Landed (530b8c5, bit-exact, pin = 1440): qwen4_head_norm_rope_batch, qwen4_qsa_kv_append_q8_batch, qwen4_qsa_attend_q8_batch (8-split bit-exact, cooperative 8-token dequantized float tile in 16 KiB SMEM, 45 regs / 0 spills / 4 CTAs/SM), qwen4_qsa_reduce_gate_batch (28 regs), plus single-shot 32 KiB RoPE upload ring (h_rope_batch). Aliased in dead pv.ydelta_dev (~8.49 of 16 MiB); 0 extra VRAM, pin == 1440. Bit-identical (0.0 max logit diff on 2K Q8; 18,15 / 15,15; 179/179 gate0). Measured: 2K 42.4 t/s (attn 5.21 ms/tok, load ~3); 16K attn 5.40 ms/tok raw under heavy host load (~9.6) = ~4.2 ms/tok load-normalized (total B6a + B6b 16K attn drop: 13.36 → ~4.2 ms/tok, ~−9.2 ms/tok). The latent CPU quant_kv_q8 in-place K block-0 aliasing bug surfaced during B6b, was mirrored for parity, then fixed standalone in 763a8a2 (CPU + GPU mirror removed; parity now checks clean q8_flat). 2K prefill delta 0; decodeDelta: 0.",
+        mechanism: "Batched QSA sparse attention + prep stage (B6b, 530b8c5): pf_qsa B6b path does single-shot 32 KiB RoPE upload per micro-chunk into a 1 MiB pinned 32-slot h_rope_batch ring; qwen4_head_norm_rope_batch one (head, token) CTA over n_tok tokens; qwen4_qsa_kv_append_q8_batch grid (bn,2), warp per 32-dim Q8_0 block; indexer append loop over table group-start slices; B6a score/topk; qwen4_qsa_attend_q8_batch grid (2,n_splits,bn) with cooperative 8-token dequantized float tile in 16 KiB SMEM, warp-per-q-head, 8-split exact old lane mapping/reduction order (45 regs / 0 spills / 4 CTAs/SM); qwen4_qsa_reduce_gate_batch grid (16,bn) (28 regs); Q4_0 and non-b6b chunks keep fallback. Scratch aliases dead pv.ydelta_dev (16 MiB; partial O [bn][8][HQ][HD] + m/l + RoPE table ~8.49 MiB); 0 extra VRAM, pin == 1440. Parity: 2-split/contiguous attend was ~5e-7 off and propagated into discrete MoE router flips (2K Q8 logits max ~0.9, 16K tokens 612,1584 vs 15,15); 8-split exact arithmetic matches existing per-token attend bit-for-bit. 763a8a2 subsequently removed the mirrored CPU quant_kv_q8 in-place K block-0 aliasing quirk and updated parity to clean q8_flat. decodeDelta 0 (prefill-only).",
+        source: "530b8c5 · 763a8a2 · csrc/qsa_sm61.cu · csrc/gpu_parity.cu · src/model.v · src/arena.v"
+      },
+      {
+        id: "B6c",
+        name: "Batched Non-MoE Floor",
+        short: ["B6c Non-MoE", "HC + GDN v2 + PLE"],
+        branch: "B",
+        tier: 3,
+        kind: "normal",
+        prereqs: ["B6b"],
+        decodeDelta: 0,
+        prefillDeltaMs: -4.07,
+        impactShort: "landed · 2K 52.0 t/s · moe 15.54 ms/tok",
+        prefill: "2K 52.0 t/s [19.23 ms/tok, moe 15.54] · 8K 38.7 [moe 22.33] · 16K 33.5 [moe 25.81]; tokens 18,15 / 7721,26125 / 15,15 (pin=1440)",
+        ttft: "—",
+        vramMiB: 0,
+        rssGiB: 0,
+        pplDelta: 0,
+        effort: 2,
+        rating: "Done · landed",
+        verdict: "Done / Landed in 11de762 (bit-exact, pin = 1440/10240 preserved, part of current .q4e baseline): Batched HC (1.31M → 7.7k launches/chunk), 4-way V-row tiled qwen4_gdn_step_batch_v2 (127 → ~56 regs, 64× state traffic cut), chunk-batched router, and batched PLE. Final-tree prefill: 2K tokens 18,15 at 52.0 tok/s [19.23 ms/tok, moe 15.54]; 8K tokens 7721,26125 at 38.7 tok/s [moe 22.33]; 16K tokens 15,15 at 33.5 tok/s [moe 25.81]. Measured scalar delta −4.07 ms/tok vs the B6a+B6b path; decodeDelta 0 (prefill-only).",
+        mechanism: "Batched non-MoE floor stage (B6c, 11de762): batch HC across pf_mc=64 to collapse 1.31M launches/chunk → ~7.7k; 4-way V-row tiled qwen4_gdn_step_batch_v2 with 127 → ~56 regs and 64× state traffic cut; chunk-batched router; batched PLE (csrc/aux_sm61.cu, hc_mix_sm61.cu, ple_sm61.cu, prefill_sm61.cu, router_sm61.cu; wired in src/kernels.v and src/model.v). Scratch aliases dead MoE buffers during attention/HC micro-chunks; 0 extra VRAM, pin = 1440 preserved. Bit-exact golden tokens unchanged at 2K 18,15 / 8K 7721,26125 / 16K 15,15; determinism and gate0 179/179 pass. The coarse stage totals do not isolate cuEventSynchronize on the 2-slot DMA ring; per-event instrumentation is needed to confirm short-tail ring pressure.",
+        source: "11de762 · csrc/aux_sm61.cu · csrc/hc_mix_sm61.cu · csrc/ple_sm61.cu · csrc/prefill_sm61.cu · csrc/router_sm61.cu · src/kernels.v · src/model.v"
       },
       {
         id: "B7",
@@ -788,17 +879,17 @@
         prereqs: ["T2"],
         decodeDelta: 0,
         prefillDeltaMs: -1.5,
-        impactShort: "done · verified (4cbec65)",
-        prefill: "with B6a: 2K 41.4–42.9 [23.3–24.1 ms/tok] · 16K 35.3–37.8 [26.45–28.31]",
+        impactShort: "B7.1 landed · B7.2 candidate",
+        prefill: "B7.1 isolated: gemm_q3k +27% (251.1 GF/s raw @ M=16) · q4_0_soa +15–20% large / +62% small-K; final tree 2K 52.0 / 8K 38.7 / 16K 33.5 t/s",
         ttft: "—",
         vramMiB: 0,
         rssGiB: 0,
         pplDelta: 0,
         effort: 10,
-        rating: "Done · landed",
-        verdict: "Landed in 4cbec65 and re-verified (bit-exact, zero extra VRAM, pin = 1440/10240 preserved): PF_M_TILE 4→8 for qwen4_gemm_q4_0_soa with q4_unpack_soa hoisting Q4_0 block unpack out of the token loop; PF_M_TILE_Q3K 8→16 for qwen4_gemm_q3k with row indices staged in SMEM srow[warp][16] and row_stride/k_off computed on the fly; __launch_bounds__(256,3). Resources: qwen4_gemm_q3k 54 regs / 0 spills / 7,680 B smem; qwen4_gemm_q4_0_soa 53 regs / 0 spills → 4 CTAs/SM each. Gates: gpu_parity prefill cos=1.0000000, driver G1.1, determinism bit-identical, gate0 179. Benchmarks (bit-exact 18,15 / 15,15): quiet 2K 42.9 tok/s [23.28 ms/tok], 16K 37.8 [26.45 ms/tok]; busy-host 2K 41.4–42.6 at load 3–4, 16K 35.3 at load 7.5 [28.31 ms/tok]. Isolated q3kbench M=16: gate 148.5 + up 141.3 + swiglu 5.1 + down 249.9 = 531.6 µs/chunk (~186 GFLOP/s, 2.54 GB/s effective).",
-        mechanism: "Unpack Q3_K (2 int32 words + 1 scale/lane) and Q4_0 (8 int32 words/lane) once per block and reuse across BM = 16 (qwen4_gemm_q3k) and BM = 8 (qwen4_gemm_q4_0_soa). q4_unpack_soa hoists the 8 int32 word unpack out of the token loop; qwen4_gemm_q3k stages row_idx[BM] in shared memory srow[warp][BM] (0 registers) and computes xb = xq8k + srow*row_stride + k_off on the fly to avoid spilling 64-bit row pointers. Grids in src/model.v and gpu_parity.cu match the new M tiles; __launch_bounds__(256,3) targets >=3 CTAs/SM; resources verify 54/53 regs, 0 spills, 4 CTAs/SM. Bit-exact parity (gpu_parity prefill). 2-slot DMA-ring diagnostic at 2K (temporary counters, reverted): ev_sync 8.16 ms/tok out of 10.48 ms/tok MoE, CPU copy 0.29, GEMM launch 0.03, end-of-layer stream_sync 0.35; unpinned=5,260, pinned=611 expert-layer events. The ev_sync wait is GPU compute backpressure through the slot-reuse event, not PCIe or CPU copy; widening the ring is not warranted until MoE compute drops much further. decodeDelta 0 (prefill-only).",
-        source: "4cbec65 · verification report · src/model.v · csrc/prefill_sm61.cu · csrc/gpu_parity.cu"
+        rating: "Partially Landed (B7.1 done)",
+        verdict: "Partially Landed: B7.1 landed in 4cbec65 and re-verified (bit-exact, zero extra VRAM, pin = 1440/10240 preserved): PF_M_TILE 4→8 for qwen4_gemm_q4_0_soa with q4_unpack_soa; PF_M_TILE_Q3K 8→16 for qwen4_gemm_q3k with row indices staged in SMEM srow[8][16] and row_stride/k_off computed on the fly; __launch_bounds__(256,3). Resources: qwen4_gemm_q3k 54 regs / 0 spills / 7,680 B smem; qwen4_gemm_q4_0_soa 53 regs / 0 spills → 4 CTAs/SM each. Isolated gains: gemm_q3k +27% at M = 16/64 (196.8 → 251.1 GF/s raw, 229.9 GF/s chain; in-situ 2K ~228 GF/s = 2.3% of GP107's 10.0 TOPS __dp4a peak @ 1,628 MHz); gemm_q4_0_soa +15–20% large (~551–568 GF/s), +62% small-K (228.5 → 370.1 GF/s). Why B7.1 capped out: qwen4_gemm_q3k (and q4_0_soa) kept BN_warp = 1 with no shared-memory activation tile — all 8 warps independently read xq8k from global/L2. B7.2 candidate: 2D register-tiled + SMEM-staged __dp4a MMQ (BN = 64, BM = 32, BK = 32, block = 128, 4 × 4 output patch/thread, ~3.4–3.8 KiB SMEM, 0 spills, ~58–64 regs, 0 extra global VRAM / pin = 1440) for qwen4_gemm_q4_0_soa_2d (target 1.5–2.5 TOPS) and qwen4_gemm_q3k_2d (M > 8, target 1.0–1.6 TOPS). Projected: cool 2K 19.89 → ~8.2–9.3 ms/tok (107–122 tok/s), realistic 16K (w/ 75 s boost window) 494 s / 33.5 t/s → ~163–193 s (85–100 tok/s, 2.5–3.0x). Gates: gpu_parity prefill cos=1.0000000, driver G1.1, determinism bit-identical, gate0 179. Benchmarks (bit-exact 18,15 / 15,15): quiet 2K 42.9 tok/s [23.28 ms/tok], 16K 37.8 [26.45 ms/tok]; busy-host 2K 41.4–42.6 at load 3–4, 16K 35.3 at load 7.5 [28.31 ms/tok]. Isolated q3kbench M=16: 531.6 µs/chunk (~186 GFLOP/s). decodeDelta 0 (prefill-only).",
+        mechanism: "Unpack Q3_K (2 int32 words + 1 scale/lane) and Q4_0 (8 int32 words/lane) once per block and reuse across BM = 16 (qwen4_gemm_q3k) and BM = 8 (qwen4_gemm_q4_0_soa). q4_unpack_soa hoists the 8 int32 word unpack out of the token loop; qwen4_gemm_q3k stages row_idx[BM] in shared memory srow[warp][BM] (0 registers) and computes xb = xq8k + srow*row_stride + k_off on the fly to avoid spilling 64-bit row pointers. Grids in src/model.v and gpu_parity.cu match the new M tiles; __launch_bounds__(256,3) targets >=3 CTAs/SM; resources verify 54/53 regs, 0 spills, 4 CTAs/SM. Bit-exact parity (gpu_parity prefill). Isolated gains: gemm_q3k +27% at M = 16/64 (196.8 → 251.1 GF/s raw, 229.9 GF/s chain; in-situ 2K ~228 GF/s = 2.3% of GP107's 10.0 TOPS __dp4a peak @ 1,628 MHz); gemm_q4_0_soa +15–20% large (~551–568 GF/s), +62% small-K (228.5 → 370.1 GF/s). Why B7.1 capped out: qwen4_gemm_q3k (and q4_0_soa) kept BN_warp = 1 with no shared-memory activation tile — all 8 warps independently read xq8k from global/L2. B7.2 candidate: 2D register-tiled + SMEM-staged __dp4a MMQ (BN = 64, BM = 32, BK = 32, block = 128, 4 × 4 output patch/thread, ~3.4–3.8 KiB SMEM, 0 spills, ~58–64 regs, 0 extra global VRAM / pin = 1440) for qwen4_gemm_q4_0_soa_2d (target 1.5–2.5 TOPS) and qwen4_gemm_q3k_2d (M > 8, target 1.0–1.6 TOPS). Projected: cool 2K 19.89 → ~8.2–9.3 ms/tok (107–122 tok/s), realistic 16K (w/ 75 s boost window) 494 s / 33.5 t/s → ~163–193 s (85–100 tok/s, 2.5–3.0x). 2-slot DMA-ring diagnostic at 2K (temporary counters, reverted): ev_sync 8.16 ms/tok out of 10.48 ms/tok MoE, CPU copy 0.29, GEMM launch 0.03, end-of-layer stream_sync 0.35; unpinned=5,260, pinned=611 expert-layer events. The ev_sync wait is GPU compute backpressure through the slot-reuse event, not PCIe or CPU copy; re-check N = 8 DMA ring only after B7.2 brings gemm_q3k near the ~1.0–1.3 ms/tok PCIe floor. decodeDelta 0 (prefill-only).",
+        source: "4cbec65 (B7.1) · B7.2 candidate plan · src/model.v · csrc/prefill_sm61.cu · csrc/gpu_parity.cu"
       },
 
       {
@@ -958,10 +1049,10 @@
         id: "quick",
         engine: "q4e",
         name: "Quick-Win Polish (.q4e)",
-        nodes: ["T1", "T2", "A2", "C2", "B1"],
-        expected: { ms: 70.8, tps: 14.12, days: 7.0, prefillMs: 27.66, prefillTps: 36.15, ttft2kS: 56.6 },
+        nodes: ["T1", "T2", "A2", "A7", "B6a", "B6b", "B6c", "B7", "C2", "B1"],
+        expected: { ms: 70.8, tps: 14.12, days: 28.0, prefillMs: 19.23, prefillTps: 52.0, ttft2kS: 39.4 },
         summary:
-          "C2 dynamic cache (default-on since 766de48) plus B1 landed HC/shared fusions and batched routed MoE on .q4e; remaining B1 work is temp>0 GPU sampling/top-k, QSA KV round-trip and PLE gather. Cached multi-turn TTFT ~0.1 s; RSS and PPL essentially unchanged."
+          "Current .q4e baseline plus B1 landed HC/shared fusions and batched routed MoE; remaining B1 work is temp>0 GPU sampling/top-k, QSA KV round-trip and PLE gather. Baseline prefill already includes landed A7+B6a-c+B7 (2K 52.0 tok/s); cached multi-turn TTFT ~0.1 s; RSS and PPL essentially unchanged."
       },
       {
         id: "gguf",
@@ -976,27 +1067,27 @@
         id: "q4e-baseline",
         engine: "q4e",
         name: "Current .q4e Baseline",
-        nodes: ["T1", "T2", "A2", "C2"],
-        expected: { ms: 73.0, tps: 13.7, days: 5.5, prefillMs: 27.66, prefillTps: 36.15, ttft2kS: 56.6 },
-        summary: "A2 prefix cache + C2 dynamic cache (default-on since 766de48) on .q4e. Model base is the shared 75.8 ms research model; the scorecard .q4e baseline is 20.05 tok/s (quiet default after C2+B1 ~27.2 tok/s)."
+        nodes: ["T1", "T2", "A2", "A7", "B6a", "B6b", "B6c", "B7", "C2"],
+        expected: { ms: 73.0, tps: 13.7, days: 26.5, prefillMs: 19.23, prefillTps: 52.0, ttft2kS: 39.4 },
+        summary: "Current measured .q4e baseline: A2 prefix cache + C2 dynamic cache + landed A7 + B6a + B6b + B6c + B7.1 prefill chain (4cbec65, 407d8e5, 530b8c5, 11de762; quant_kv_q8 fix 763a8a2): 2K 52.0 / 8K 38.7 / 16K 33.5 tok/s, golden tokens 18,15 / 7721,26125 / 15,15, pin=1440. Model base is the shared 75.8 ms research model; the scorecard .q4e decode baseline is 20.05 tok/s (quiet default after C2+B1 ~27.2 tok/s)."
       },
       {
         id: "prefill-endgame",
         engine: "q4e",
         name: "Prefill Endgame (.q4e)",
-        nodes: ["T1", "T2", "A2", "A7", "B6", "B7", "A9"],
-        expected: { ms: 75.8, tps: 13.19, days: 25.0, prefillMs: 6.99, prefillTps: 143.06, ttft2kS: 14.3 },
+        nodes: ["T1", "T2", "A2", "C2", "A7", "B6a", "B6b", "B6c", "B7", "A9"],
+        expected: { ms: 73.0, tps: 13.7, days: 29.0, prefillMs: 6.99, prefillTps: 143.06, ttft2kS: 14.3 },
         summary:
-          "Batched .q4e prefill capstone: A7 tail-alias + B7 MMQ + B6 (B6a+B6b done in working tree, B6c remaining) + A9 endgame re-tune/overlap. Decode stays unchanged (prefill-only); target ~122 t/s @16K (8.2 ms/tok) and ~143 t/s @2K with A2 warm cache."
+          "Batched .q4e prefill capstone on the current baseline (A7 + B6a + B6b + B6c + B7.1 already landed; B7.2 candidate): A9 adds the post-B6c endgame re-tune/overlap. Decode keeps the baseline C2 cache; target ~122 t/s @16K (8.2 ms/tok) and ~143 t/s @2K with A2 warm cache."
       },
       {
         id: "endgame",
         engine: "q4e",
         name: "Linear RCO Endgame",
-        nodes: ["T1", "T2", "A2", "B1", "C2", "D1", "D2"],
-        expected: { ms: 34.5, tps: 28.99, days: 17.5, prefillMs: 27.66, prefillTps: 36.15, ttft2kS: 56.6 },
+        nodes: ["T1", "T2", "A2", "A7", "B6a", "B6b", "B6c", "B7", "C2", "B1", "D1", "D2"],
+        expected: { ms: 34.5, tps: 28.99, days: 38.5, prefillMs: 19.23, prefillTps: 52.0, ttft2kS: 39.4 },
         summary:
-          "Replaces vpgather IQ* with imatrix linear K-quants. D1 tooling has landed (quantisers + --core-only/--imatrix packer); v2 core, collector and PPL validation are pending. ~12.8-13.0 GiB RSS, ~2.35 PPL projection, not yet re-anchored to the measured 49.9 ms baseline."
+          "Current .q4e baseline plus B1, D1 and D2: replaces vpgather IQ* with imatrix linear K-quants. D1 tooling has landed (quantisers + --core-only/--imatrix packer); v2 core, collector and PPL validation are pending. ~12.8-13.0 GiB RSS, ~2.35 PPL projection, not yet re-anchored to the measured 49.9 ms baseline."
       }
     ],
 
@@ -1351,7 +1442,7 @@
   // presets, traps, and HUD; shared nodes appear in both views.
   const ENGINE_OWNERS = {
     gguf: ["A1", "A3", "A4", "A5", "A6", "B3", "B4", "B5", "C1", "C3", "C4"],
-    q4e: ["A7", "A8", "A9", "B1", "B2", "B6", "B7", "C2", "D1", "D2"],
+    q4e: ["A7", "A8", "A9", "B1", "B2", "B6a", "B6b", "B6c", "B7", "C2", "D1", "D2"],
     shared: ["T1", "T2", "A2"]
   };
   for (const node of DATA.nodes) {

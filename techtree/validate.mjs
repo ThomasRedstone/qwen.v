@@ -13,9 +13,15 @@ const warnings = [];
 const ids = new Set();
 const byId = Object.fromEntries(data.nodes.map((n) => [n.id, n]));
 const branchIds = new Set(data.branches.map((b) => b.id));
-const T0 = data.meta.baseline;
+const BASE = data.meta.baseline;
 const engineIds = new Set(Object.keys(data.meta.engines || {}));
 if (!engineIds.size) fail("missing meta.engines");
+for (const engine of engineIds) {
+  const cfg = data.meta.engines[engine];
+  if (!Number.isFinite(cfg.prefillBaseMs) || cfg.prefillBaseMs <= 0) {
+    fail(`${engine}: prefillBaseMs must be a positive number`);
+  }
+}
 for (const node of data.nodes) {
   if (!Array.isArray(node.engines) || !node.engines.length) {
     fail(`${node.id}: missing engines`);
@@ -43,11 +49,16 @@ for (const node of data.nodes) {
   if (node.branch !== "ROOT" && !branchIds.has(node.branch)) {
     fail(`${node.id}: unknown branch ${node.branch}`);
   }
-  if (node.kind === "root" && node.id !== "T0") {
-    fail(`${node.id}: only T0 may be the root node`);
+  if (node.kind === "root" && node.prereqs.length) {
+    fail(`${node.id}: root node must have no prerequisites`);
   }
   if (!Number.isFinite(node.effort) || node.effort < 0) {
     fail(`${node.id}: effort must be a non-negative number`);
+  }
+  if (!Number.isFinite(node.prefillDeltaMs)) {
+    fail(`${node.id}: prefillDeltaMs must be numeric`);
+  } else if ((node.kind === "root" || node.kind === "trap") && node.prefillDeltaMs !== 0) {
+    fail(`${node.id}: ${node.kind} nodes must have prefillDeltaMs 0`);
   }
   for (const prereq of node.prereqs) {
     if (!byId[prereq]) fail(`${node.id}: missing prerequisite ${prereq}`);
@@ -77,8 +88,10 @@ function visit(id, stack) {
 }
 for (const node of data.nodes) if (!color.has(node.id)) visit(node.id, [node.id]);
 
-// Reachability from T0.
-const reachable = new Set(["T0"]);
+// Reachability from root nodes.
+const roots = data.nodes.filter((node) => node.kind === "root").map((node) => node.id);
+if (!roots.length) fail("missing root node");
+const reachable = new Set(roots);
 let changed = true;
 while (changed) {
   changed = false;
@@ -91,12 +104,13 @@ while (changed) {
   }
 }
 for (const node of data.nodes) {
-  if (!reachable.has(node.id)) fail(`${node.id}: unreachable from T0`);
+  if (!reachable.has(node.id)) fail(`${node.id}: unreachable from root`);
 }
 
 function computePath(nodeIds, engine) {
   const cfg = (data.meta.engines || {})[engine] || {};
-  let ms = Number.isFinite(cfg.modelBaseMs) ? cfg.modelBaseMs : T0.decodeMs;
+  let ms = Number.isFinite(cfg.modelBaseMs) ? cfg.modelBaseMs : BASE.decodeMs;
+  let prefillMs = Number.isFinite(cfg.prefillBaseMs) ? cfg.prefillBaseMs : 0;
   let days = 0;
   for (const id of nodeIds) {
     const node = byId[id];
@@ -106,17 +120,31 @@ function computePath(nodeIds, engine) {
     }
     if (node.kind === "trap") fail(`path must not include trap ${id}`);
     ms += node.decodeDelta;
+    if (!(node.engines || []).includes(engine)) {
+      fail(`${id} is not owned by ${engine}`);
+    }
+    prefillMs += Number(node.prefillDeltaMs) || 0;
     days += node.effort;
   }
   if (nodeIds.includes("D1") && nodeIds.includes("C1")) ms += 1.5;
-  return { ms, tps: 1000 / ms, days };
+  prefillMs = Math.max(2, prefillMs);
+  return {
+    ms,
+    tps: 1000 / ms,
+    days,
+    prefillMs,
+    prefillTps: 1000 / prefillMs,
+    ttft2kS: 2.048 * prefillMs
+  };
 }
 
 const presetIds = new Set();
 for (const preset of data.presets) {
   if (presetIds.has(preset.id)) fail(`duplicate preset id: ${preset.id}`);
   presetIds.add(preset.id);
-  if (!preset.nodes.includes("T0")) fail(`${preset.id}: preset must include T0`);
+  for (const root of roots) {
+    if (!preset.nodes.includes(root)) fail(`${preset.id}: preset must include root ${root}`);
+  }
   if (!engineIds.has(preset.engine)) fail(`${preset.id}: unknown engine ${preset.engine}`);
   for (const id of preset.nodes) {
     const node = byId[id];
@@ -127,7 +155,14 @@ for (const preset of data.presets) {
 
   const actual = computePath(preset.nodes, preset.engine);
   const expected = preset.expected || {};
-  for (const [key, tolerance] of [["ms", 0.05], ["tps", 0.05], ["days", 0.05]]) {
+  for (const [key, tolerance] of [
+    ["ms", 0.05],
+    ["tps", 0.05],
+    ["days", 0.05],
+    ["prefillMs", 0.05],
+    ["prefillTps", 0.05],
+    ["ttft2kS", 0.2]
+  ]) {
     if (!Number.isFinite(expected[key])) fail(`${preset.id}: missing expected.${key}`);
     else if (Math.abs(actual[key] - expected[key]) > tolerance) {
       fail(
@@ -142,13 +177,13 @@ for (const engine of engineIds) {
   if (!data.presets.some((p) => p.engine === engine)) fail(`no preset for engine ${engine}`);
 }
 
-// Per-engine reachability from T0 through same-engine or shared prerequisites.
+// Per-engine reachability from root nodes through same-engine or shared prerequisites.
 for (const engine of engineIds) {
   const inEngine = (id) => {
     const node = byId[id];
     return node && (node.engines || []).includes(engine);
   };
-  const reach = new Set(["T0"]);
+  const reach = new Set(roots.filter(inEngine));
   let grew = true;
   while (grew) {
     grew = false;
@@ -162,7 +197,7 @@ for (const engine of engineIds) {
   }
   for (const node of data.nodes) {
     if (inEngine(node.id) && !reach.has(node.id)) {
-      fail(`${node.id}: unreachable in ${engine} from T0`);
+      fail(`${node.id}: unreachable in ${engine} from root`);
     }
   }
 }

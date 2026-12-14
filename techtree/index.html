@@ -21,8 +21,9 @@
 
   <section class="hud" aria-label="Path metrics">
     <div class="hud-head">
-      <h2>Qwen4-35B-A3B Tech Tree</h2>
-      <p>GTX 1050 Ti (4 GB) + i7-8750H</p>
+      <h2>Qwen4-35B-A3B Tech Tree <span class="hud-head-sep">//</span> <span class="hud-head-sub">Command Telemetry</span></h2>
+      <p>Hardware rig: GTX 1050 Ti (4 GB) + i7-8750H</p>
+      <span class="hud-mode" id="hudMode">CURRENT BASELINE · MEASURED</span>
     </div>
     <div class="hud-grid">
       <div class="hud-metric">
@@ -33,6 +34,8 @@
         </div>
         <span class="hud-badge" id="hudMtpBadge" hidden></span>
         <span class="hud-badge" id="hudMeasuredBadge" hidden></span>
+        <span class="hud-detail" id="hudDecodeDetail"></span>
+        <div class="hud-meter" id="hudDecodeMeter"></div>
       </div>
       <div class="hud-metric">
         <span class="hud-label">2k Prefill TTFT</span>
@@ -41,6 +44,8 @@
           <span class="hud-sub" id="hudPrefillTps">—</span>
         </div>
         <span class="hud-badge is-good" id="hudCacheBadge" hidden>Warm: 0.133 s</span>
+        <span class="hud-detail" id="hudPrefillDetail">prompt ingest throughput</span>
+        <div class="hud-meter" id="hudPrefillMeter"></div>
       </div>
       <div class="hud-metric">
         <span class="hud-label">Peak VRAM</span>
@@ -49,6 +54,8 @@
           <span class="hud-sub">/ 4096 MiB</span>
         </div>
         <span class="hud-badge is-warn" id="hudVramBadge" hidden>Near 4 GB Cap</span>
+        <span class="hud-detail" id="hudVramDetail"></span>
+        <div class="hud-meter" id="hudVramMeter"></div>
       </div>
       <div class="hud-metric">
         <span class="hud-label">Host Anon RSS</span>
@@ -56,6 +63,8 @@
           <span class="hud-value" id="hudRss">—</span>
           <span class="hud-sub">/ 30 GB DDR4</span>
         </div>
+        <span class="hud-detail" id="hudRssDetail"></span>
+        <div class="hud-meter" id="hudRssMeter"></div>
       </div>
       <div class="hud-metric">
         <span class="hud-label">Perplexity (PPL)</span>
@@ -63,6 +72,8 @@
           <span class="hud-value" id="hudPpl">—</span>
           <span class="hud-sub" id="hudPplDelta">—</span>
         </div>
+        <span class="hud-detail" id="hudPplDetail">baseline quality anchor</span>
+        <div class="hud-meter" id="hudPplMeter"></div>
       </div>
       <div class="hud-metric">
         <span class="hud-label">Total Effort</span>
@@ -70,6 +81,8 @@
           <span class="hud-value" id="hudEffort">—</span>
           <span class="hud-sub" id="hudUnlockedCount">—</span>
         </div>
+        <span class="hud-detail" id="hudEffortDetail"></span>
+        <div class="hud-meter" id="hudEffortMeter"></div>
       </div>
     </div>
   </section>
@@ -88,7 +101,7 @@
       <div class="controls-actions">
         <button type="button" class="control-btn" id="progressJump">PROGRESS</button>
         <button type="button" class="control-btn" id="swapJump">MODEL SWAP</button>
-        <button type="button" class="control-btn" id="resetPath">RESET TREE</button>
+        <button type="button" class="control-btn danger" id="resetPath" title="Reset path to the baseline tree">RESET TREE</button>
         <button type="button" class="control-btn" id="copyLink">COPY LINK</button>
       </div>
     </div>
@@ -104,8 +117,24 @@
   </section>
 
   <section class="diagram-card" aria-label="Technology graph">
-    <svg id="techSvg" class="tech-svg" viewBox="0 0 680 600" role="img" aria-label="Interactive Qwen4-35B-A3B optimization technology tree">
+    <div class="diagram-toolbar">
+      <span class="diagram-tool-label">GRAPH CANVAS <span class="tool-sep">//</span> TECH TREE MATRIX</span>
+      <button type="button" class="diagram-btn" id="zoomOut" aria-label="Zoom out">−</button>
+      <span class="zoom-label" id="zoomLabel">100%</span>
+      <button type="button" class="diagram-btn" id="zoomIn" aria-label="Zoom in">+</button>
+      <button type="button" class="diagram-btn" id="zoomFit">Fit</button>
+      <button type="button" class="diagram-btn" id="zoomReset">1:1</button>
+      <button type="button" class="diagram-btn" id="viewToggle" aria-pressed="false">List</button>
+    </div>
+    <div class="diagram-viewport" id="diagramViewport">
+    <svg id="techSvg" class="tech-svg" viewBox="0 0 1260 940" role="img" aria-label="Interactive Qwen4-35B-A3B optimization technology tree">
       <defs>
+        <pattern id="gridFine" width="24" height="24" patternUnits="userSpaceOnUse">
+          <path d="M24 0H0V24" fill="none" stroke="#131518" stroke-width="0.6" />
+        </pattern>
+        <pattern id="gridMajor" width="120" height="120" patternUnits="userSpaceOnUse">
+          <path d="M120 0H0V120" fill="none" stroke="#1a1c20" stroke-width="0.9" />
+        </pattern>
         <marker id="caretIdle" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
           <path d="M 3 1.2 L 7.5 5 L 3 8.8 z" fill="#4b4b4b" />
         </marker>
@@ -119,13 +148,32 @@
           <path d="M 3 1.2 L 7.5 5 L 3 8.8 z" fill="#f2f2f2" />
         </marker>
       </defs>
+      <rect width="1260" height="940" fill="#0c0d0f" />
+      <rect width="1260" height="940" fill="url(#gridFine)" />
+      <rect width="1260" height="940" fill="url(#gridMajor)" />
+      <rect class="matrix-frame" x="10" y="8" width="1240" height="924" />
+      <path class="matrix-ticks" d="M10 22V8H24 M1236 8H1250V22 M10 918V932H24 M1236 932H1250V918" />
       <g id="svgLanes"></g>
       <g id="svgTiers"></g>
       <g id="svgEdges"></g>
+      <g id="svgHeaders"></g>
       <g id="svgNodes"></g>
     </svg>
+    </div>
+    <div class="tree-list" id="treeList" hidden></div>
+    <div class="graph-legend">
+      <span class="legend-item"><i class="sw active"></i>ACTIVE BASELINE (T2)</span>
+      <span class="legend-item"><i class="sw researched"></i>RESEARCHED / LANDED</span>
+      <span class="legend-item"><i class="sw path-add"></i>PROJECTED PATH ADDITION</span>
+      <span class="legend-item"><i class="sw progress"></i>IN PROGRESS</span>
+      <span class="legend-item"><i class="sw available"></i>AVAILABLE TECH</span>
+      <span class="legend-item"><i class="sw nogo"></i>NO-GO (MEASURED)</span>
+      <span class="legend-item"><i class="sw locked"></i>ENDGAME LOCKED</span>
+      <span class="legend-hint">[CLICK] ACTIVATE PATH / TOGGLE NODE &nbsp; [R] RESET</span>
+    </div>
   </section>
 
+  <div id="liveStatus" class="sr-only" aria-live="polite" aria-atomic="true"></div>
   <section class="inspector" id="inspector" aria-live="polite"></section>
 
   <section class="panel progress-panel" id="progressPanel" aria-labelledby="progressTitle">
@@ -178,7 +226,7 @@
     <div class="notes-grid">
       <div>
         <h4>WHAT IS REAL</h4>
-        <p>The T0 baseline is the shipped <code>feature/gguf-iq3-xxs</code> branch: 75.8 ms/token (13.2 tok/s), 155 s for a 2k-token prefill, 3,650 MiB VRAM, 2.7 GiB anon RSS, and 2.276 teacher-forced PPL on the real IQ3_XXS shard.</p>
+        <p>The T1/T2 baseline is the shipped <code>feature/gguf-iq3-xxs</code> branch: 75.8 ms/token (13.2 tok/s), ~155 s for a 2k-token prefill, 3,650 MiB VRAM, 2.7 GiB anon RSS, and 2.276 teacher-forced PPL on the real IQ3_XXS shard.</p>
         <p>The 2026-12-12 measurement round (<code>06d9fee</code>) added decode-only pin counters to both engines and measured held-out hit rates; see Measurement Progress above. All other decode figures are projections from the clean additive model. Prefill/TTFT entries and the MTP table are measured or calibrated research figures. They are not new benchmarks produced by this dashboard.</p>
       </div>
       <div>
