@@ -74,8 +74,10 @@ chips, and inspector to one engine. Shared nodes appear in both.
 | shared | T0, A2 | — | — |
 
 `B1` is **partial**: greedy GPU argmax already ships in both engines; the node covers
-the remaining op fusion + GPU top-k. `B2` has **no CUDA-graph code** in `src/` or
-`csrc/`; it is a `.q4e` projection. Neither is in the current baseline.
+the remaining op fusion + GPU top-k. `B2` is a **measured NO-GO**: the B2a CUDA-graph
+prototype (`1b9aad4`, opt-in `QWEN4_CUDA_GRAPHS=1`) was perf-neutral on sm_61 (27.24 off
+vs 26.96 on tok/s) and reverted; the libcuda surface stays closed at 24 (`docs/Q4E_B2A.md`).
+Neither is on the canonical path.
 
 The HUD's **Decode Speed** is the additive model for the selected engine; the
 `measured …` badge under it is the real scorecard baseline. In the `.q4e` view the
@@ -105,7 +107,7 @@ Preset checks (validated by `validate.mjs`):
 | Quick-Win Polish (.q4e) | `.q4e` | 70.8 ms / 14.1 tok/s | 7.0 d |
 | Max Zero-Copy GGUF | GGUF | 63.85 ms / 15.7 tok/s | 18.7 d |
 | Current .q4e Baseline | `.q4e` | 73.0 ms / 13.7 tok/s | 5.5 d |
-| Linear RCO Endgame | `.q4e` | 32.7 ms / 30.6 tok/s | 20.5 d |
+| Linear RCO Endgame | `.q4e` | 34.5 ms / 29.0 tok/s | 17.5 d |
 
 Prefill/TTFT entries are mostly per-node research figures, not a combined model.
 `A1` is measured: 12.76→13.80 tok/s on a 256-token prompt. `A2` is measured too:
@@ -120,9 +122,9 @@ aliasing `d_pin_pool` as scratch. The 2048-token scratch is 170.7 MiB and fits t
 1,856 MiB pin pool (attention is micro-chunked, so it does not scale with ctx), which
 projects **4-6.5x** cold prefill at >=2K ctx with no permanent VRAM cost. Cold prefill is
 currently measured only at 512 tok; 4K/8K/16K are unmeasured. `A8` (Sparse QSA KV Ring) is
-a **hold** candidate for lossless 64K-128K context via a 16K-32K VRAM KV ring + pinned-RAM
-sparse gather of QSA's fixed 2,048-token indexer pick; it is parked until the in-flight
-`prefix_cache`/`kv_disk` tier lands. The HUD's host-RSS
+a **candidate** for lossless 64K-128K context via a 16K-32K VRAM KV ring + pinned-RAM
+sparse gather of QSA's fixed 2,048-token indexer pick; the `prefix_cache`/`kv_disk` tier
+has landed, so the coordination hold is cleared, but A8 itself is still unimplemented. The HUD's host-RSS
 denominator is the 30 GB DDR4 installed in the host, not a measured cap.
 
 ## MTP workload mode

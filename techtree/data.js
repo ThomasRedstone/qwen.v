@@ -372,10 +372,10 @@
         pplDelta: 0,
         effort: 1.5,
         rating: "S-Tier",
-        verdict: "Implemented in 7ba35b8; warm TTFT 0.133 s vs 45.49 s cold, hit=99%, VRAM unchanged. A2.2 candidate (vkllm F5) adds multi-boundary checkpoints for prefix switching; decodeDelta 0.",
+        verdict: "Implemented in 7ba35b8; warm TTFT 0.133 s vs 45.49 s cold, hit=99%, VRAM unchanged. Landed disk tier (52658fd..62cf666): disk-persistent prefix snapshots (src/kv_disk.v, default 4 GiB), system/tools shape protected from eviction, single-flight FIFO gateway queue + KV snapshot guards, cold-reset divergence logging. A2.2 candidate (boundary checkpoints) still open.",
         mechanism:
-          "GGUF PrefixCache uses dynamic PrefixSizes and the .q4e snapshot logic. State-only snapshot was 63.10 MiB/slot (GDN 62.9 MB + conv 2.9 MB + PLE 0.3 MB + indexer rolling 5 KB); two slots = 126.2 MiB host. A2.1/A3 (8a6ed9c) adds token-keyed snapshots with positional QSA KV + indexer K, longest-prefix eviction, EINTR retries, and structured prefix frames. A2.2 (candidate, from vkllm F5): N semantic boundary checkpoints (system prompt + each turn + every 2,048 tok) with pinned host-RAM buffers and a copy-on-write QSA KV buffer — targets multi-prefix switching / rewind TTFT rather than linear continuation; ~63 MiB host RAM per checkpoint, decodeDelta 0.",
-        source: "7ba35b8 · 8a6ed9c · src/serve_uds.v"
+          "GGUF PrefixCache uses dynamic PrefixSizes and the .q4e snapshot logic. State-only snapshot was 63.10 MiB/slot (GDN 62.9 MB + conv 2.9 MB + PLE 0.3 MB + indexer rolling 5 KB); two slots = 126.2 MiB host. A2.1/A3 (8a6ed9c) adds token-keyed snapshots with positional QSA KV + indexer K, longest-prefix eviction, EINTR retries, and structured prefix frames. Landed disk tier (52658fd..62cf666): src/kv_disk.v persists each snapshot as a CRC-checked *.qkv under $QWEN4_KV_DIR (default 4 GiB budget), the primary system/tools shape is protected from eviction, and the gateway uses a single-flight FIFO queue with KV snapshot guards. A2.2 (candidate, from vkllm F5): N semantic boundary checkpoints (system prompt + each turn + every 2,048 tok) with pinned host-RAM buffers and a copy-on-write QSA KV buffer — targets multi-prefix switching / rewind TTFT rather than linear continuation; ~63 MiB host RAM per checkpoint, decodeDelta 0.",
+        source: "7ba35b8 · 8a6ed9c · 52658fd..62cf666 · src/serve_uds.v · src/kv_disk.v"
       },
       {
         id: "A3",
@@ -503,8 +503,8 @@
         rssGiB: 0,
         pplDelta: 0,
         effort: 8,
-        rating: "Candidate · hold",
-        verdict: "HOLD (coordinate): lossless 64K-128K Q8_0 context on 4 GB via a 16K-32K VRAM KV ring plus a pinned-RAM sparse gather for QSA's fixed indexer_budget=2048 (512 x 4 blocks). Deferred until the concurrent prefix_cache/kv_disk work lands; deliberately not in progress.next.",
+        rating: "Candidate",
+        verdict: "Candidate (hold cleared): lossless 64K-128K Q8_0 context on 4 GB via a 16K-32K VRAM KV ring plus a pinned-RAM sparse gather for QSA's fixed indexer_budget=2048 (512 x 4 blocks). The prefix_cache/kv_disk tier has landed (52658fd..62cf666), so the coordination hold is cleared; still an unimplemented candidate, deliberately not in progress.next.",
         mechanism: "QSA attends only to the ~2,048-token indexer pick, so older KV can live in pinned host RAM and only the selected blocks are gathered per step (<= ~21.2 MiB, <= ~2.8 ms at ~8 GB/s), keeping the result lossless (same KV values). The arena currently auto-ladders ctx to 32,768 max (plan_kv / QWEN4_KV_CTX) with the whole qsa_kv + qsa_idx_k resident in VRAM, so 64K-128K does not fit today. Needs qsa_idx_k residency planning at long ctx (indexer K also scales with ctx) plus a ring/gather design. Coordinate with the in-flight prefix_cache + kv_disk tier.",
         source: "src/arena.v plan_kv / qsa_kv / qsa_idx_k; src/consts.v indexer_budget=2048"
       },
@@ -537,21 +537,21 @@
         short: ["CUDA Graphs", "for Decode"],
         branch: "B",
         tier: 2,
-        kind: "normal",
+        kind: "trap",
         prereqs: ["B1"],
-        decodeDelta: -1.8,
-        impactShort: "-1.8 ms",
+        decodeDelta: 0,
+        impactShort: "NO-GO · neutral",
         prefill: "—",
         ttft: "—",
-        vramMiB: 4,
+        vramMiB: 0,
         rssGiB: 0,
         pplDelta: 0,
         effort: 3,
-        rating: "B-Tier (proj.)",
-        verdict: "No CUDA-graph code exists in src/ or csrc/; this is a projection for the `.q4e` ~280-launch decode loop.",
+        rating: "NO-GO (measured)",
+        verdict: "B2a prototyped the 30 GDN decode blocks as CUDA graphs (opt-in QWEN4_CUDA_GRAPHS=1, default off), measured perf-neutral on sm_61 (27.24 off vs 26.96 on tok/s; equal medians), then reverted. B2b is not worth pursuing; do not re-open (docs/Q4E_B2A.md).",
         mechanism:
-          "Replay static per-layer GPU segments instead of launching ~280 kernels per token. Only the non-overlapped portion remains after B1. Not implemented in either engine.",
-        source: "CUDA Graphs (not implemented)"
+          "Each GDN layer's fixed, pos-independent [hc_pre, gdn, hc_post, hc_pre] block (21 launches) was captured as one graph, lazily on the first decode token; QSA stayed eager (pos-dependent RoPE/KV/indexer offsets). The routed-MoE down became qwen4_moe_down_slot (static shape, bit-identical, REG:50, 0 spills). Byte-identical on held-out prompts and on determinism for both gate states; libcuda surface 24->31 then reverted to 24. Neutral because .q4e decode is GPU-bound on large GEMVs with the host enqueuing ahead, so Pascal graph-replay overhead (~5-8 us x 30/token) cancels the saved launch overhead.",
+        source: "1b9aad4 (reverted) · docs/Q4E_B2A.md"
       },
       {
         id: "B3",
@@ -799,8 +799,8 @@
         id: "endgame",
         engine: "q4e",
         name: "Linear RCO Endgame",
-        nodes: ["T0", "A2", "B1", "B2", "C2", "D1", "D2"],
-        expected: { ms: 32.7, tps: 30.58, days: 20.5 },
+        nodes: ["T0", "A2", "B1", "C2", "D1", "D2"],
+        expected: { ms: 34.5, tps: 28.99, days: 17.5 },
         summary:
           "Replaces vpgather IQ* with imatrix linear K-quants. ~12.8-13.0 GiB RSS, ~2.35 PPL, on the .q4e engine. Projection not yet re-anchored to the measured 49.9 ms baseline."
       }
@@ -1134,6 +1134,21 @@
           "Real streaming is DRAM/TLB-bound across the 12 GB mmap, not gather-port-bound."
         ],
         recommendation: "Keep the bit-identical fusion (it costs nothing) but do not count it as a decode win. Next is C2."
+      },
+      {
+        id: "B2",
+        title: "CUDA Graphs for Decode (B2a)",
+        subtitle: "Launch-overhead win erased by GPU-bound GEMVs",
+        verdict: "Measured NO-GO: 27.24 (off) vs 26.96 (on) tok/s on sm_61, equal medians; prototype reverted.",
+        detail:
+          "QWEN4_CUDA_GRAPHS=1 captured each of the 30 GDN decode blocks (21 launches) as one graph; QSA stayed eager. The routed-MoE down became qwen4_moe_down_slot (static shape, bit-identical, REG:50, 0 spills). Byte-identical on held-out prompts and determinism for both gate states; the libcuda surface went 24->31 then reverted to 24.",
+        bullets: [
+          "Best-case: graphs off 27.24 tok/s, on 26.96 tok/s; 160-token medians 19.54 (off) vs 19.70 (on).",
+          "Decode is GPU-bound on large GEMVs and the host already enqueues ahead, so Pascal graph-replay overhead (~5-8 us x 30/token) cancels the saved launch overhead.",
+          "B2b (d_pos device scalar + capturing the 10 QSA layers) is not worth pursuing.",
+          "Driver surface stays closed at 24 libcuda symbols (libcuda-only)."
+        ],
+        recommendation: "Do not re-open B2. See docs/Q4E_B2A.md."
       }
     ]
   };
