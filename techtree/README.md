@@ -116,14 +116,28 @@ unchanged. `B5` is measured too: **−3.45 ms/tok** (7a −1.99, 7b −1.47), qu
 ~13.8–14.2 tok/s. `C4`/7c is measured and **neutral** on real decode (−4.4 % only when
 cache-resident); `C1` is retired as a dead end. `A4`/`A5` chunked prefill are withdrawn:
 Phase 6a is a NO-GO (pin-ON
-~22% slower; pin-OFF within noise), so there is no uncached-prefill win yet. `A7` landed
-(`5b19ac8`): `pf_b=2048` with the prefill overlay tail-aliased into `d_pin_pool`
-`[1307..1440)` (90.8% of C2 preserved, pin==1440 at 32K ctx). Measured cold prefill
-**1.04x @2K (37.8 t/s)**, **1.47x @4K (34.3)**, **1.35x @8K (29.9)**, **1.18x @16K (25.3)**,
-bit-exact, decode-after-prefill unchanged (16.44 vs 16.50 t/s). The 4-6.5x projection did
-not hold: non-moe (hc+attn+ple) is 13.5/19.2/23.4 ms/tok, a ~2x hard ceiling; reaching
-150-200 t/s (4-6x) needs `B6` (batched QSA indexer+attention prefill) and `B7`
-(register-tiled sm_61 __dp4a MMQ). `A8` (Sparse QSA KV Ring) is
+~22% slower; pin-OFF within noise), so there is no uncached-prefill win yet. `A7` is
+Done · measured (`00d75e1`): `pf_b=2048` with the prefill overlay tail-aliased into
+`d_pin_pool` `[1307..1440)` (133 slots = 170.7 MiB, keeping 1,307 pinned experts live and
+`pin = 1440` intact at 32K ctx), `decodeDelta: 0`. Measured vs `pf_b=256` baseline
+(bit-exact): **1.05x @2K (36.15→37.8 t/s, diag 26.98 ms/tok)**, **1.35x @8K (22.2→29.9)**,
+**1.32x @16K (21.5→28.3, diag 35.32 ms/tok)**. Diagnostic findings: the 4–6.5x MoE-only
+projection is falsified (~2x ceiling on current kernels); the N=8 DMA ring at `pf_b=256`
+was neutral (36.15→36.25 t/s), and Pass-1 pinned (3.85 ms/exp) vs Pass-2 unpinned
+(4.21 ms/exp) proved the 9.46 ms/tok ring wait is GPU GEMM compute backpressure, not
+PCIe. Breakdown @16K (35.32 ms/tok): `moe_q3k` 11.35 ms (~177 GFLOP/s), `qsa_index`
+6.44 ms (+6.26 ms from 2K), `dense_q4_0` ~5.8 ms (~505 GFLOP/s), `hc` 4.87 ms
+(1.31M launches/chunk), `qsa_attend` 2.76 ms, `gdn_core` 1.69 ms, `router` 0.69 ms,
+`ple` 0.67 ms. Candidates on top of A7 (`.q4e`, Branch B, `decodeDelta: 0`,
+`pin = 1440` preserved): **B7** register-tiled sm_61 `__dp4a` MMQ (unpack Q3_K 2 int32
+words + 1 scale/lane and Q4_0 8 int32 words/lane once per block, reuse across BM=16 /
+BM=8–16, `row_idx[BM]` in SMEM, ≥3 CTAs/SM, bit-exact; projected −13.2 ms/tok:
+28.3→~45 t/s @16K, 37.8→~73 t/s @2K) and **B6** Batched QSA & Non-MoE Prefill
+(B6a indexer 6.44→~0.3 ms/tok, B6c non-MoE floor saves ~5.9 ms/tok, B6b sparse
+attention + batched `qsa_append`/`qsa_rope` 2.76→~1.0 ms/tok; requires P0 `idx_scores`
+sizing to `ctx/indexer_ratio*4` = 32 KiB; aliases dead MoE buffers, 0 new tail slots).
+Together A7 + B7 + B6 projects 35.32→~8.2 ms/tok (~122 t/s @16K, 135 s cold TTFT vs
+579 s today; ~143 t/s @2K). `A8` (Sparse QSA KV Ring) is
 a **candidate** for lossless 64K-128K context via a 16K-32K VRAM KV ring + pinned-RAM
 sparse gather of QSA's fixed 2,048-token indexer pick; the `prefix_cache`/`kv_disk` tier
 has landed, so the coordination hold is cleared, but A8 itself is still unimplemented. The HUD's host-RSS
@@ -156,7 +170,10 @@ static route calibration closed (`4ef7961`, `9ade1bd`); **C2 dynamic cache**
 (`fff7706`, `.q4e` opt-in, +7 %).
 - **In progress:** none. The working tree has an uncommitted C2 default-on flip
   (`src/model.v`), not yet counted.
-- **Candidate:** partial-`IQ3_S` pinning for the 14 non-full layers; A3 GPU dp4a GEMM.
+- **Candidate:** partial-`IQ3_S` pinning for the 14 non-full layers; A3 GPU dp4a GEMM;
+  `.q4e` prefill B6 (Batched QSA & Non-MoE) and B7 (Register-Tiled sm_61 `__dp4a` MMQ).
+- **Next:** `idx_scores >8K` P0 fix → B7 (`gemm_q3k` + `gemm_q4_0_soa` v2) → B6a
+  (batched QSA indexer).
 - **Blocked:** the R2/R3 linear RCO build (no BF16 shards, 22 GB free, missing
   kernels); 6b until A3 or a pinned-expert path changes the balance.
 
