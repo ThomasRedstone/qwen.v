@@ -241,20 +241,12 @@ QW4_KERNEL void qwen4_moe_gate_up(const uint8_t *w_pool, const int *meta,
 QW4_KERNEL void qwen4_moe_swiglu_quant(const float *gu, uint8_t *mid,
                                       const int *meta, int n_ff);
 
-// qwen4_moe_down_slot: one expert's down projection with the slot index as a
-// *kernel argument*, so a CUDA graph can hold 8 fixed nodes (slot_idx 0..7) that
-// early-exit when slot_idx >= meta[0]. Same body and same ordered scatter as the
-// per-expert qwen4_gemm_q3k call it replaces.
-QW4_KERNEL void qwen4_moe_down_slot(const uint8_t *w_pool, const int *meta,
-                                    const uint8_t *mid, float *y, int n_in,
-                                    int n_out, int expert_stride, int down_off,
-                                    int slot_idx);
-
-// qwen4_moe_combine: out = y_shared + (y_delta + y_gpu), or y_shared + y_gpu
-// when meta[1] == 0 -- the exact fp32 order of the old add_residual chain.
+// qwen4_moe_combine: g = sum_j w[j]*ys[j]; out = y_shared + (y_delta + g)
+// (or y_shared + g when use_delta == 0) -- the exact fp32 order of the old
+// zero + kk scatter-accumulates + add_residual chain.
 QW4_KERNEL void qwen4_moe_combine(const float *y_shared, const float *y_delta,
-                                  const float *y_gpu, const int *meta,
-                                  float *out, int n);
+                                 const float *ys, const int *meta,
+                                 float *out, int n);
 
 // b-step Gated DeltaNet; S[hv][v][k] read/written once per chunk.
 QW4_KERNEL void qwen4_gdn_step_batch(float *S, const float *q, const float *k,

@@ -23,11 +23,6 @@ NVCC = shutil.which("nvcc")
 READELF = shutil.which("readelf")
 
 # The closed Driver API surface. Any addition must be deliberate.
-#
-# B2a added the seven graph entry points (capture/instantiate/launch/upload/
-# destroy) so a decode layer's fixed launch block can replay as one graph. They
-# are part of libcuda.so.1, so the surface stays libcuda-only -- but it is now a
-# closed 31-symbol set, not 24.
 EXPECTED_SYMBOLS = {
     "cuInit", "cuDeviceGet", "cuDeviceGetAttribute", "cuDevicePrimaryCtxRetain",
     "cuCtxSetCurrent", "cuMemGetInfo_v2", "cuMemAlloc_v2", "cuMemFree_v2",
@@ -36,8 +31,6 @@ EXPECTED_SYMBOLS = {
     "cuMemHostGetDevicePointer_v2", "cuModuleLoadData", "cuModuleGetFunction",
     "cuLaunchKernel", "cuStreamCreate", "cuStreamSynchronize", "cuStreamWaitEvent",
     "cuEventCreate", "cuEventRecord", "cuEventSynchronize",
-    "cuStreamBeginCapture", "cuStreamEndCapture", "cuGraphInstantiateWithFlags",
-    "cuGraphLaunch", "cuGraphUpload", "cuGraphExecDestroy", "cuGraphDestroy",
 }
 
 pytestmark = pytest.mark.skipif(
