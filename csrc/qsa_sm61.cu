@@ -103,6 +103,54 @@ qwen4_head_norm_rope_f32(const float *__restrict__ x, const float *__restrict__ 
     }
 }
 
+// Batched (token, head) variant for prefill micro-chunks. `rope` holds 128 f32
+// per token: cos_pos[32], sin_pos[32], cos_grp[32], sin_grp[32]. grid=(n_heads,bn).
+extern "C" __global__ void __launch_bounds__(256, 2)
+qwen4_head_norm_rope_batch(const float *__restrict__ x, const float *__restrict__ w,
+                           const float *__restrict__ rope, float *__restrict__ y,
+                           int n_heads, int head_dim, int rot, float eps,
+                           int n_tok, int x_stride, int y_stride) {
+    __shared__ float xn[QWEN4_QSA_HEAD_DIM];
+    __shared__ float red[32];
+    const int h = blockIdx.x;
+    const int t = blockIdx.y;
+    if (h >= n_heads || t >= n_tok) return;
+    const int tid = threadIdx.x;
+    const float *xh = x + (size_t)t * x_stride + (size_t)h * head_dim;
+    float *yh = y + (size_t)t * y_stride + (size_t)h * head_dim;
+    const float *cos = rope + (size_t)t * 128;
+    const float *sin = cos + 32;
+
+    float ss = 0.0f;
+    for (int i = tid; i < head_dim; i += blockDim.x) ss += xh[i] * xh[i];
+    ss = warp_sum(ss);
+    if ((tid & 31) == 0) red[tid >> 5] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float s = 0.0f;
+        for (int i = 0; i < (int)(blockDim.x >> 5); ++i) s += red[i];
+        red[0] = rsqrtf(s / (float)head_dim + eps);
+    }
+    __syncthreads();
+
+    const float sc = red[0];
+    for (int i = tid; i < head_dim; i += blockDim.x) xn[i] = xh[i] * sc * (1.0f + w[i]);
+    __syncthreads();
+
+    const int half = rot >> 1;
+    for (int i = tid; i < head_dim; i += blockDim.x) {
+        if (i < half) {
+            const float a = xn[i], b = xn[i + half];
+            yh[i] = a * cos[i] - b * sin[i];
+        } else if (i < rot) {
+            const int j = i - half;
+            yh[i] = xn[i] * cos[j] + xn[j] * sin[j];
+        } else {
+            yh[i] = xn[i];
+        }
+    }
+}
+
 // ------------------------------------------------------------------ append
 
 // One token's K and V. K is already normed and rotated by
@@ -119,6 +167,75 @@ qwen4_qsa_append_kv(float *__restrict__ k_cache, float *__restrict__ v_cache,
     const size_t src = (size_t)hk * QWEN4_QSA_HEAD_DIM + d;
     k_cache[off] = k_new[src];
     v_cache[off] = v_new[src];
+}
+
+// Batched GPU-side Q8_0 KV append for prefill: one warp per 32-dim Q8_0 block,
+// grid=(bn, QSA_HKV), block=256. Matches the CPU quant_kv_q8 bytes exactly
+// (amax/127 half scale, nearbyintf, [-127,127] clamp, zero-block special case).
+extern "C" __global__ void __launch_bounds__(256, 4)
+qwen4_qsa_kv_append_q8_batch(const float *__restrict__ k_new,
+                             const float *__restrict__ v_new,
+                             uint8_t *__restrict__ k_cache,
+                             uint8_t *__restrict__ v_cache,
+                             int pos0, int bn) {
+    const int t = blockIdx.x;
+    const int hk = blockIdx.y;
+    if (t >= bn || hk >= QWEN4_QSA_HKV) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;   // 32-dim block within the 256-dim head
+    const int lane = tid & 31;
+    const int nb = QWEN4_QSA_HEAD_DIM / 32; /* 8 */
+    if (warp >= nb) return;
+
+    const size_t src = (size_t)t * (QWEN4_QSA_HKV * QWEN4_QSA_HEAD_DIM)
+                     + (size_t)hk * QWEN4_QSA_HEAD_DIM + (size_t)warp * 32 + lane;
+    const float kv = k_new[src];
+    const float vv = v_new[src];
+    float ak = fabsf(kv), av = fabsf(vv);
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        ak = fmaxf(ak, __shfl_xor_sync(0xffffffffu, ak, mask));
+        av = fmaxf(av, __shfl_xor_sync(0xffffffffu, av, mask));
+    }
+
+    const size_t base = (size_t)(pos0 + t)
+                      * (QWEN4_QSA_HKV * nb * 34)
+                      + (size_t)(hk * nb + warp) * 34;
+    uint8_t *kb = k_cache + base;
+    uint8_t *vb = v_cache + base;
+
+    uint16_t kd = 0, vd = 0;
+    int kq = 0, vq = 0;
+    if (ak > 0.0f) {
+        const __half h = __float2half_rn(ak / 127.0f);
+        kd = __half_as_ushort(h);
+        float kx = kv;
+        // Existing CPU quant_kv_q8 quantises K in place: writing the fp16
+        // scale at dst[0..1] overwrites the low 16 bits of src[0] (K block 0,
+        // element 0) before it is read. Mirror that byte for bit parity with
+        // the decode/CPU KV cache.
+        if (hk == 0 && warp == 0 && lane == 0) {
+            uint32_t bits = __float_as_uint(kx);
+            bits = (bits & 0xffff0000u) | (uint32_t)kd;
+            kx = __uint_as_float(bits);
+        }
+        int q = (int)nearbyintf(kx * (127.0f / ak));
+        kq = q > 127 ? 127 : (q < -127 ? -127 : q);
+    }
+    if (av > 0.0f) {
+        const __half h = __float2half_rn(av / 127.0f);
+        vd = __half_as_ushort(h);
+        int q = (int)nearbyintf(vv * (127.0f / av));
+        vq = q > 127 ? 127 : (q < -127 ? -127 : q);
+    }
+    if (lane == 0) {
+        kb[0] = (uint8_t)(kd & 0xff);
+        kb[1] = (uint8_t)(kd >> 8);
+        vb[0] = (uint8_t)(vd & 0xff);
+        vb[1] = (uint8_t)(vd >> 8);
+    }
+    kb[2 + lane] = (uint8_t)(int8_t)kq;
+    vb[2 + lane] = (uint8_t)(int8_t)vq;
 }
 
 // Accumulate the current token's indexer k into a per-layer rolling sum; when
@@ -569,11 +686,167 @@ qwen4_qsa_attend_q4_dev(const float *q, const uint8_t *k, const uint8_t *v,
     attend_body<true>(q, k, v, active, *n_active_dev, tail_from, n_tail, pO, pm, pl);
 }
 
+// ------------------------------------------------------------ batched attend (B6b)
+
+// Batched Q8_0 sparse attention for a prefill micro-chunk. grid=(kv_heads,
+// n_splits, bn), block=256: warp w owns q-head kvh*8+w. 8 attended tokens are
+// cooperatively dequantised into shared floats per barrier (mirroring attend_one
+// exactly), so the 8 warps reuse K/V with zero inner __syncthreads and the
+// per-split online-softmax partials stay bit-identical to the per-token path.
+#define QSA_BATCH_TILE_T 8
+
+extern "C" __global__ void __launch_bounds__(256, 4)
+qwen4_qsa_attend_q8_batch(const float *__restrict__ q, int q_stride,
+                          const uint8_t *__restrict__ k_cache,
+                          const uint8_t *__restrict__ v_cache,
+                          const uint16_t *__restrict__ active_groups,
+                          const int *__restrict__ n_active_dev,
+                          int pos0, int bn, int n_splits,
+                          float *__restrict__ part_o,
+                          float *__restrict__ part_m,
+                          float *__restrict__ part_l) {
+    __shared__ float sk[QSA_BATCH_TILE_T][QWEN4_QSA_HEAD_DIM];
+    __shared__ float sv[QSA_BATCH_TILE_T][QWEN4_QSA_HEAD_DIM];
+
+    const int kvh = blockIdx.x;
+    const int split = blockIdx.y;
+    const int t = blockIdx.z;
+    if (kvh >= QWEN4_QSA_HKV || t >= bn || split >= n_splits) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int q_h = kvh * QSA_HEADS_PER_BLOCK + warp;
+
+    const int n_act = n_active_dev[t];
+    const int pos = pos0 + t;
+    const int n_valid = pos + 1;
+    const int ngroups = n_valid / QWEN4_INDEXER_RATIO;
+    const int tail_from = ngroups * QWEN4_INDEXER_RATIO;
+    const int n_tail = n_valid - tail_from;
+    const int n_tokens = n_act * QWEN4_INDEXER_RATIO;
+    const int per = (n_tokens + n_splits - 1) / n_splits;
+    const int i0 = split * per;
+    const int i1 = (i0 + per < n_tokens) ? (i0 + per) : n_tokens;
+    const int base_len = (i1 > i0) ? (i1 - i0) : 0;
+    const int total = base_len + (split == 0 ? n_tail : 0);
+
+    // Same lane->dim mapping (lane + i*32) and per-lane order as attend_one so
+    // the per-split online-softmax partials are bit-identical.
+    float q_reg[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        q_reg[i] = q[(size_t)t * q_stride + (size_t)q_h * QWEN4_QSA_HEAD_DIM
+                   + (size_t)(lane + i * 32)];
+    float o_reg[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) o_reg[i] = 0.0f;
+    float m_i = -INFINITY, l_i = 0.0f;
+
+    const int tok_cache_stride = QWEN4_QSA_HKV * (QWEN4_QSA_HEAD_DIM / 32) * 34;
+    const int head_cache_off = kvh * (QWEN4_QSA_HEAD_DIM / 32) * 34;
+    const int d_blk = tid >> 5;          // Q8_0 block for dim tid
+    const int d_off = tid & 31;
+    const int d_blk_byte = d_blk * 34;
+
+    for (int k0 = 0; k0 < total; k0 += QSA_BATCH_TILE_T) {
+        const int tile_n = (total - k0 < QSA_BATCH_TILE_T) ? (total - k0) : QSA_BATCH_TILE_T;
+        // Cooperative exact dequant of tile_n tokens into shared floats: one
+        // thread per head-dim, coalesced within each 32-element Q8_0 block.
+#pragma unroll 1
+        for (int s = 0; s < tile_n; ++s) {
+            const int k = k0 + s;
+            int tok;
+            if (k < base_len) {
+                const int ii = i0 + k;
+                const int g = ii >> 2;
+                const int ag = (int)active_groups[(size_t)t * QSA_GROUP_BUDGET + g];
+                tok = ag * QWEN4_INDEXER_RATIO + (ii & 3);
+            } else {
+                tok = tail_from + (k - base_len);
+            }
+            const size_t off = (size_t)tok * tok_cache_stride + head_cache_off
+                             + (size_t)d_blk_byte;
+            const uint8_t *kb = k_cache + off;
+            const uint8_t *vb = v_cache + off;
+            const uint16_t hk = (uint16_t)kb[0] | ((uint16_t)kb[1] << 8);
+            const uint16_t hv = (uint16_t)vb[0] | ((uint16_t)vb[1] << 8);
+            sk[s][tid] = __half2float(__ushort_as_half(hk))
+                       * (float)(int)(int8_t)kb[2 + d_off];
+            sv[s][tid] = __half2float(__ushort_as_half(hv))
+                       * (float)(int)(int8_t)vb[2 + d_off];
+        }
+        __syncthreads();
+
+#pragma unroll 1
+        for (int s = 0; s < tile_n; ++s) {
+            float partial = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                partial += q_reg[i] * sk[s][lane + i * 32];
+            partial = warp_sum(partial) * rsqrtf((float)QWEN4_QSA_HEAD_DIM);
+            partial = __shfl_sync(0xffffffffu, partial, 0);
+
+            const float mn = fmaxf(m_i, partial);
+            const float e = __expf(partial - mn);
+            const float corr = __expf(m_i - mn);
+            l_i = l_i * corr + e;
+
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                o_reg[i] = o_reg[i] * corr + e * sv[s][lane + i * 32];
+            m_i = mn;
+        }
+        __syncthreads();
+    }
+
+    const int slot_o = (t * n_splits + split) * QWEN4_QSA_HQ + q_h;
+    float *dst = part_o + (size_t)slot_o * QWEN4_QSA_HEAD_DIM;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) dst[lane + i * 32] = o_reg[i];
+    if (lane == 0) {
+        part_m[slot_o] = m_i;
+        part_l[slot_o] = l_i;
+    }
+}
+
 // ------------------------------------------------------------ reduce/gate
 
 __device__ __forceinline__ int slot_of(int head, int split) {
     return (split * QSA_HEAD_GROUPS + head / QSA_HEADS_PER_BLOCK) * QSA_HEADS_PER_BLOCK
            + head % QSA_HEADS_PER_BLOCK;
+}
+
+// Batched split merge + sigmoid gate for prefill micro-chunks. grid=(qsa_hq, bn),
+// block=256 (one dimension per thread). Layout matches attend_q8_batch:
+// partial slot = (t*n_splits + split)*qsa_hq + head.
+extern "C" __global__ void __launch_bounds__(256, 4)
+qwen4_qsa_reduce_gate_batch(const float *__restrict__ part_o,
+                            const float *__restrict__ part_m,
+                            const float *__restrict__ part_l,
+                            const float *__restrict__ gate,
+                            float *__restrict__ y,
+                            int q_stride, int n_splits, int bn) {
+    const int head = blockIdx.x;
+    const int t = blockIdx.y;
+    const int d = threadIdx.x;
+    if (head >= QWEN4_QSA_HQ || t >= bn || d >= QWEN4_QSA_HEAD_DIM) return;
+
+    float M = -INFINITY;
+    for (int s = 0; s < n_splits; ++s) {
+        const int idx = (t * n_splits + s) * QWEN4_QSA_HQ + head;
+        M = fmaxf(M, part_m[idx]);
+    }
+    float L = 0.0f, acc = 0.0f;
+    for (int s = 0; s < n_splits; ++s) {
+        const int idx = (t * n_splits + s) * QWEN4_QSA_HQ + head;
+        const float w = __expf(part_m[idx] - M);
+        L += part_l[idx] * w;
+        acc += part_o[(size_t)idx * QWEN4_QSA_HEAD_DIM + d] * w;
+    }
+    const size_t gidx = (size_t)t * q_stride + (size_t)head * QWEN4_QSA_HEAD_DIM + d;
+    const float g = 1.0f / (1.0f + __expf(-gate[gidx]));
+    y[(size_t)t * (QWEN4_QSA_HQ * QWEN4_QSA_HEAD_DIM)
+      + (size_t)head * QWEN4_QSA_HEAD_DIM + d] = g * (acc / L);
 }
 
 // Merge the QSA_SPLITS partials by log-sum-exp, then y = sigmoid(gate) * O.

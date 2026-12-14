@@ -121,11 +121,27 @@ QW4_KERNEL void qwen4_head_norm_rope_f32(const float *x, const float *w,
                                          float *y, int n_heads, int head_dim,
                                          int rot, float eps);
 
+// Batched prefill variant: one (head, token) block; `rope` holds 128 f32 per
+// token (cos/sin at pos and group start). grid=(n_heads, n_tok).
+QW4_KERNEL void qwen4_head_norm_rope_batch(const float *x, const float *w,
+                                           const float *rope, float *y,
+                                           int n_heads, int head_dim, int rot,
+                                           float eps, int n_tok, int x_stride,
+                                           int y_stride);
+
 // Store one token's already normed+roped K and raw V. The cache is laid out
 // [ctx][H_KV][head_dim]; grid.x picks the KV head.
 QW4_KERNEL void qwen4_qsa_append_kv(float *k_cache, float *v_cache,
                                     const float *k_new, const float *v_new,
                                     int pos);
+
+// Batched GPU-side Q8_0 KV append for prefill. grid=(bn, QSA_HKV), block=256;
+// one warp per 32-dim Q8_0 block, byte-exact vs the CPU quantiser.
+QW4_KERNEL void qwen4_qsa_kv_append_q8_batch(const float *k_new,
+                                             const float *v_new,
+                                             uint8_t *k_cache,
+                                             uint8_t *v_cache,
+                                             int pos0, int bn);
 
 // Accumulate one token's indexer k into the rolling sum; when the group
 // completes (pos % ratio == ratio-1): mean-pool -> (1+w) RMSNorm -> RoPE at the
@@ -171,9 +187,28 @@ QW4_KERNEL void qwen4_qsa_attend_q4_dev(const float *q, const uint8_t *k,
                                         const int *n_active_dev, int tail_from,
                                         int n_tail, float *pO, float *pm, float *pl);
 
+// B6b batched Q8_0 sparse attention for prefill micro-chunks. grid=(2, n_splits,
+// bn), block=256; 16 attended tokens staged per barrier, warp-per-q-head.
+QW4_KERNEL void qwen4_qsa_attend_q8_batch(const float *q, int q_stride,
+                                          const uint8_t *k_cache,
+                                          const uint8_t *v_cache,
+                                          const uint16_t *active_groups,
+                                          const int *n_active_dev,
+                                          int pos0, int bn, int n_splits,
+                                          float *part_o, float *part_m,
+                                          float *part_l);
+
 QW4_KERNEL void qwen4_qsa_reduce_gate(const float *pO, const float *pm,
                                       const float *pl, const float *gate,
                                       float *y);
+
+// Batched split merge + sigmoid gate; grid=(qsa_hq, bn), block=256.
+QW4_KERNEL void qwen4_qsa_reduce_gate_batch(const float *part_o,
+                                            const float *part_m,
+                                            const float *part_l,
+                                            const float *gate, float *y,
+                                            int q_stride, int n_splits,
+                                            int bn);
 
 /* ---- PLE (per-layer embedding) ----------------------------------------- */
 
