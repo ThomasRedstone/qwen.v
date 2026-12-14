@@ -2429,7 +2429,19 @@ fn (mut rt GgufRuntime) remember_forwarded(id u32) {
 }
 
 fn (mut rt GgufRuntime) take_prefix_snapshot(pos int, system bool, tokens []u32) ! {
+	rt.take_prefix_snapshot_internal(pos, system, tokens, false)!
+}
+
+fn (mut rt GgufRuntime) take_prefix_snapshot_manual(pos int, system bool, tokens []u32) ! {
+	rt.take_prefix_snapshot_internal(pos, system, tokens, true)!
+}
+
+fn (mut rt GgufRuntime) take_prefix_snapshot_internal(pos int, system bool, tokens []u32,
+	force bool) ! {
 	if !rt.prefix.enabled || pos <= 0 || pos > rt.ctx_cap {
+		return
+	}
+	if !force && rt.prefix.min_snap_tokens > 0 && pos < rt.prefix.min_snap_tokens {
 		return
 	}
 	if tokens.len < pos {
@@ -2479,7 +2491,8 @@ fn (mut rt GgufRuntime) restore_prefix_snapshot(slot int) ! {
 	rt.pos = snap.pos
 }
 
-/// Capture the current live token sequence (idle only).
+/// Capture the current live token sequence (idle only). Manual capture bypasses
+/// the tiny-request threshold so an explicit SAVE always produces a snapshot.
 fn (mut rt GgufRuntime) cache_snapshot_current() ! {
 	if rt.prefix.cached.len == 0 || rt.pos != rt.prefix.cached.len {
 		return error('no live prefix to snapshot (pos=${rt.pos}, cached=${rt.prefix.cached.len})')
@@ -2487,7 +2500,7 @@ fn (mut rt GgufRuntime) cache_snapshot_current() ! {
 	if prefix_snapshot_has(&rt.prefix, rt.pos, false, rt.prefix.cached) {
 		return
 	}
-	rt.take_prefix_snapshot(rt.pos, false, rt.prefix.cached)!
+	rt.take_prefix_snapshot_manual(rt.pos, false, rt.prefix.cached)!
 }
 
 /// Restore a snapshot into live state and make its token prefix the live cache.
@@ -2536,6 +2549,7 @@ fn (mut rt GgufRuntime) prepare_prefix(new_ids []u32) !PrefixPlan {
 	if cache_current && lcp == rt.prefix.cached.len && new_ids.len > rt.prefix.cached.len {
 		plan.start = rt.prefix.cached.len
 		plan.hit = plan.start
+		plan.source = 'exact'
 		return plan
 	}
 	mut limit := new_ids.len - 1
@@ -2550,6 +2564,7 @@ fn (mut rt GgufRuntime) prepare_prefix(new_ids []u32) !PrefixPlan {
 		plan.start = rt.prefix.snaps[slot].pos
 		plan.hit = plan.start
 		plan.restored = true
+		plan.source = 'ram'
 		return plan
 	}
 	// Warm-tier fallback: restore a matching disk snapshot after a restart.
@@ -2563,11 +2578,16 @@ fn (mut rt GgufRuntime) prepare_prefix(new_ids []u32) !PrefixPlan {
 			plan.hit = pos
 			plan.lcp = pos
 			plan.restored = true
+			plan.source = 'disk'
 			return plan
 		}
 	}
+	if rt.prefix.disk_enabled && rt.prefix.disk_entries.len > 0 {
+		println('prefix: disk no match (${rt.prefix.disk_diagnose(new_ids)})')
+	}
 	rt.reset()!
 	plan.reset = true
+	plan.source = 'cold'
 	return plan
 }
 

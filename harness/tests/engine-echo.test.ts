@@ -86,4 +86,77 @@ describe("cross-language UDS echo", () => {
     expect(done).toBe(true);
     expect(tokens.join("")).toBe("Hello, world!");
   });
+
+  it.skipIf(!engineAvailable)("writes a >256 KiB generate frame without stalling", async () => {
+    const socket = `/tmp/qwen4-echo-${crypto.randomUUID()}.sock`;
+    const proc = Bun.spawn({
+      cmd: [ENGINE, "--uds-echo", socket, TOKENIZER],
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    cleanups.push(async () => {
+      proc.kill();
+      await proc.exited;
+      try {
+        unlinkSync(socket);
+      } catch {
+        // already gone
+      }
+    });
+
+    let client: EngineClient | null = null;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if (existsSync(socket)) {
+        try {
+          client = new EngineClient({ path: socket, autoReconnect: false });
+          await client.connect();
+          break;
+        } catch {
+          client = null;
+        }
+      }
+      await Bun.sleep(20);
+    }
+    expect(client).not.toBeNull();
+    cleanups.push(() => client!.close());
+    await client!.waitForReady(2000);
+
+    // 30,512 ids + a 120 KB prompt is ~300 KB of NDJSON: a single Bun
+    // socket.write of this size stalls, which used to leave the engine waiting
+    // for a newline (the HUD stuck at PREFILL 0%).
+    const promptIds = Array.from({ length: 30_512 }, (_, i) => i);
+    let done = false;
+    let error: string | null = null;
+    let tokens = 0;
+    client!.generate(
+      "echo-large",
+      {
+        prompt: "y".repeat(120_000),
+        prompt_ids: promptIds,
+        temperature: 0.7,
+        top_p: 0.95,
+        top_k: 20,
+        max_tokens: 8,
+        stop: ["<|im_end|>"],
+        preserve_thinking: true,
+      },
+      {
+        onToken: () => {
+          tokens++;
+        },
+        onDone: () => {
+          done = true;
+        },
+        onError: (frame) => {
+          error = frame.message;
+        },
+      },
+    );
+    for (let attempt = 0; attempt < 200 && !done && error === null; attempt++) {
+      await Bun.sleep(50);
+    }
+    expect(error).toBeNull();
+    expect(done).toBe(true);
+    expect(tokens).toBeGreaterThan(0);
+  });
 });

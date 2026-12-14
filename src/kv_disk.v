@@ -615,6 +615,28 @@ fn (mut c PrefixCache) apply_policy(budget_mb int, ttl_h int, high_water_pct int
 	c.disk_enforce_budget()!
 }
 
+// Human-readable reason a prompt missed the warm tier (best partial match).
+fn (c &PrefixCache) disk_diagnose(ids []u32) string {
+	if c.disk_entries.len == 0 {
+		return 'no disk snapshots'
+	}
+	mut best := 0
+	mut best_id := ''
+	mut best_pos := 0
+	for e in c.disk_entries {
+		lcp := prefix.common_prefix(ids, e.tokens)
+		if lcp > best {
+			best = lcp
+			best_id = e.id
+			best_pos = e.pos
+		}
+	}
+	if best_id == '' {
+		return '${c.disk_entries.len} on disk, no token overlap'
+	}
+	return '${c.disk_entries.len} on disk, best ${best_id} lcp=${best}/${best_pos}'
+}
+
 fn (mut c PrefixCache) disk_find_match(ids []u32, limit int) ?int {
 	if !c.disk_enabled || c.disk_entries.len == 0 {
 		return none

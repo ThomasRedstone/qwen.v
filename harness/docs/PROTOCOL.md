@@ -128,7 +128,7 @@ gateway returns `503 engine_unavailable`.
 ### `prefix`
 
 ```json
-{"op":"prefix","req_id":"req_01H...","prompt":14332,"cached":839,"lcp":1,"start":13268,"hit":13268,"restored":true,"reset":false,"snap_at":3814,"diverge":true,"diverge_at":1,"cached_tok":846,"new_tok":8678,"snapshot_bytes":480000000,"snapshots":[{"slot":0,"pos":3814,"system":true,"pinned":false,"bytes":480000000},{"slot":1,"pos":13268,"system":false,"pinned":true,"bytes":480000000}]}
+{"op":"prefix","req_id":"req_01H...","prompt":14332,"cached":839,"lcp":1,"start":13268,"hit":13268,"restored":true,"reset":false,"source":"ram","snap_at":3814,"diverge":true,"diverge_at":1,"cached_tok":846,"new_tok":8678,"snapshot_bytes":480000000,"snapshots":[{"slot":0,"pos":3814,"system":true,"pinned":false,"bytes":480000000},{"slot":1,"pos":13268,"system":false,"pinned":true,"bytes":480000000}]}
 ```
 
 Sent once per request, after the cache decision and before prefill. It gives the
@@ -144,6 +144,7 @@ currently resident in host RAM.
 | `hit` | Tokens skipped via exact continuation or a snapshot |
 | `restored` | A snapshot was restored |
 | `reset` | The live state was reset (cold prefill) |
+| `source` | Match tier: `exact` (continuation), `ram` (RAM slot), `disk` (`.qkv`), `cold` (reset) |
 | `snap_at` | Request's system/tools boundary |
 | `diverge`, `diverge_at` | First differing token vs the live cached stream |
 | `cached_tok`, `new_tok` | The two token ids at `diverge_at` |

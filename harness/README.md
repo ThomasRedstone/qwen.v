@@ -92,6 +92,20 @@ disables TTL), `QWEN4_KV_HIGH_WATER_PCT` (default `90`; LRU evicts down to
 `bin/qwen4_serve --test-kv-disk [dir]` for a GPU-free
 write/read/CRC/fingerprint/pin/TTL selftest.
 
+### Concurrency
+
+The engine runs **one request at a time**. The gateway owns a single-flight FIFO
+queue (`QWEN4_QUEUE_DEPTH`, default `6`): a second concurrent completion waits
+instead of racing into the engine, and overflow returns `429 queue_full` with
+`Retry-After: 5`. The first-frame watchdog is armed only when a request is
+dispatched. A client abort removes a queued request without touching the engine;
+an aborted active request cancels and frees the slot as the engine unwinds.
+Read-only and disk-only cache actions are allowed during a generation; RAM/live
+mutations return `409`. There is no mid-generation preemption or batching.
+Snapshot creation is skipped below `QWEN4_KV_MIN_SNAP_TOKENS` so tiny auxiliary
+requests (thread titles) don't evict the two RAM slots or write junk `.qkv`
+files.
+
 Point an OpenAI-compatible agent at `http://127.0.0.1:8000/v1` with model id
 `qwen4-35b-a3b` (or whatever the engine reports in `meta.model_id`). If
 `QWEN4_API_KEY` is set, send `Authorization: Bearer <key>`; the HUD accepts
@@ -128,6 +142,7 @@ Point an OpenAI-compatible agent at `http://127.0.0.1:8000/v1` with model id
 | Env var | Default | Meaning |
 | --- | --- | --- |
 | `QWEN4_ENGINE_SOCKET` | `/tmp/engine.sock` | Engine Unix socket |
+| `QWEN4_ENGINE_FIRST_FRAME_MS` | `60000` | Fail a request if the engine sends no frame (prefix/progress/tok) within this window after dispatch; `0` disables |
 | `QWEN4_PORT` | `8000` | HTTP port |
 | `QWEN4_HOST` | `127.0.0.1` | Bind address (keep loopback unless auth is set) |
 | `QWEN4_API_KEY` | unset | If set, `Bearer` auth is required for `/v1/*`, `/hud`, WS |
@@ -153,7 +168,9 @@ Point an OpenAI-compatible agent at `http://127.0.0.1:8000/v1` with model id
 | `QWEN4_KV_MAX_MB` | `2048` | Disk snapshot budget; LRU-evicts unpinned entries past it |
 | `QWEN4_KV_TTL_H` | `72` | Reap unpinned disk snapshots older than this many hours (`0` disables) |
 | `QWEN4_KV_HIGH_WATER_PCT` | `90` | LRU evicts when usage exceeds this % of budget, down to `high - 10`% |
+| `QWEN4_KV_MIN_SNAP_TOKENS` | `2048` | Skip snapshots below this position so tiny requests don't churn RAM slots / `.qkv` (`0` disables) |
 | `QWEN4_KV_DISK` | `1` | `0` disables the disk tier (RAM-only snapshots) |
+| `QWEN4_QUEUE_DEPTH` | `6` | Requests queued behind the single engine slot; overflow returns `429 queue_full` |
 
 `createGateway()` also accepts overrides (`thinkOpen`, `thinkClose`,
 `defaultThinking`, `maxCtx`, `modelId`, `guardToolResults`,
@@ -169,6 +186,8 @@ embedding.
 | `GET /v1/models` | Model id, context window, quantization, engine version |
 | `GET /v1/models/:id` | Single model, or `404 model_not_found` |
 | `GET /healthz` | Engine link state + uptime (includes `debug`) |
+| `GET /control/queue` | Active + queued requests (`id`, `status`, `wait_ms`, `prompt_tokens`, `label`) |
+| `POST /control/queue/cancel` | `{"id":"req_…"}` — drop a still-queued request (never dispatched) |
 | `GET /hud` | Monochrome HUD, including the API request log when debug is on |
 | `GET /debug/requests` | Recent raw HTTP exchanges (`?since=<seq>`), redacted auth |
 | `POST /debug/enable` | Toggle capture at runtime (`{"enabled":true}`) |

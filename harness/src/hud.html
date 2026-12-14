@@ -201,6 +201,9 @@
   .segbar .done { background: var(--ink); }
   .segbar .remain { flex: 1; background: #1b1b1b; }
   .seg-legend { display: flex; justify-content: space-between; gap: 10px; color: var(--faint); font-size: 10px; letter-spacing: 0.1em; margin-top: 4px; }
+  .queue-row { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; font-size: 10px; letter-spacing: 0.08em; color: var(--dim); }
+  .queue-row .qitem { display: flex; align-items: center; gap: 6px; }
+  .queue-row .qitem button { padding: 1px 6px; margin: 0; }
 
   /* ------------------------------------------------------------ reciprocal */
   .reciprocal { cursor: pointer; transition: border-color 120ms ease; }
@@ -431,6 +434,7 @@
           <span id="segDoneLabel">PREFILLED 0</span>
           <span id="segRemainLabel">REMAINING 0</span>
         </div>
+        <div id="queueRow" class="queue-row" hidden></div>
         <canvas id="spark" aria-label="token speed sparkline"></canvas>
         <div class="row" style="border:0;padding-top:0">
           <span class="k" id="pipeFoot">IDLE</span>
@@ -443,7 +447,7 @@
           <h2>[F2] KV &amp; Sessions</h2>
           <button id="sumExpand" type="button">F2 MAXIMIZE / SWITCH</button>
         </div>
-        <div class="row"><span class="k">ACTIVE SESSION</span><span class="v" id="sumSession">&mdash;</span></div>
+        <div class="row"><span class="k">RESIDENT PREFIX</span><span class="v" id="sumSession">&mdash;</span></div>
         <div class="row"><span class="k">KV USED</span><span class="v" id="sumKv">&mdash;</span></div>
         <div class="row"><span class="k">AUTO-SNAP</span><span class="v"><span class="pill ok" id="sumSnap">AUTO-REWRITE</span> <span class="muted" id="sumTtl"></span></span></div>
         <div class="row" style="border-bottom:0">
@@ -551,7 +555,7 @@
       <article class="card" id="sessionsCard">
         <div class="card-head">
           <h2>Sessions &amp; Workspaces</h2>
-          <button id="sesNew" type="button" title="capture the live prefix as a snapshot">NEW SESSION</button>
+          <button id="sesNew" type="button" title="restore the selected disk prefix into a RAM slot before the next turn">PREWARM PREFIX</button>
         </div>
         <input id="sesSearch" type="search" placeholder="filter sessions..." style="width:100%;margin-bottom:6px" />
         <div id="sesGroups"><div class="session-empty">no sessions</div></div>
@@ -560,13 +564,14 @@
 
       <article class="card" id="inspectorCard">
         <div class="card-head">
-          <h2 id="inspTitle">Active Session Inspector</h2>
+          <h2 id="inspTitle">Prefix &amp; .qkv Inspector</h2>
         </div>
         <div class="row"><span class="k">KEY / PREFIX</span><span class="v" id="inspKey">&mdash;</span></div>
         <div class="row"><span class="k">SOURCE</span><span class="v muted" id="inspSource">&mdash;</span></div>
         <div class="row"><span class="k">HIT RATE</span><span class="v" id="inspHit">&mdash;</span></div>
         <div class="row"><span class="k">LAST ACCESS</span><span class="v" id="inspAccess">&mdash;</span></div>
         <div class="row"><span class="k">TIER</span><span class="v" id="inspTier">&mdash;</span></div>
+        <div class="row"><span class="k">LAST MATCH</span><span class="v" id="inspMatch">&mdash;</span></div>
         <div class="actions" style="margin-top:10px">
           <button id="inspSave" type="button">SAVE SNAPSHOT</button>
           <button id="inspPin" type="button">PIN</button>
@@ -676,6 +681,7 @@
   const pipeReq = $("pipeReq");
   const pipeRateLabel = $("pipeRateLabel");
   const pipeFoot = $("pipeFoot");
+  const queueRow = $("queueRow");
   const etaEl = $("eta");
 
   let lastCtrlLog = "";
@@ -1141,7 +1147,9 @@
       const gpu = lastFrame && lastFrame.hw && lastFrame.hw.gpu;
       const vram = gpu && gpu.mem_total_mib ? Math.round((gpu.mem_used_mib / gpu.mem_total_mib) * 100) : 0;
       const phase = lastFrame && lastFrame.session ? (lastFrame.session.phase || "IDLE") : "IDLE";
-      f1.textContent = fmt(rate, 1) + " t/s \u00b7 VRAM " + vram + "% \u00b7 " + (hudBusy ? phase : "IDLE");
+      const q = queuedCount(lastFrame);
+      f1.textContent = fmt(rate, 1) + " t/s \u00b7 VRAM " + vram + "% \u00b7 " + (hudBusy ? phase : "IDLE") +
+        (q > 0 ? " \u00b7 Q:" + q : "");
     }
     if (currentView === "f2") {
       f2.textContent = "[F2] ACTIVE";
@@ -1153,7 +1161,9 @@
         const used = (p.dUsed || 0) + (p.rUsed || 0);
         const snaps = cacheState ? (Number(cacheState.snapshot_count || 0) + Number(cacheState.disk_count || 0))
           : (logPolicy ? logPolicy.snapshots : null);
-        f2.textContent = fmtGiB(used) + " \u00b7 " + (snaps === null ? "\u2014" : snaps + " snaps") + " \u00b7 AUTO-REWRITE";
+        const q = queuedCount(lastFrame);
+        f2.textContent = fmtGiB(used) + " \u00b7 " + (snaps === null ? "\u2014" : snaps + " snaps") + " \u00b7 AUTO-REWRITE" +
+          (q > 0 ? " \u00b7 Q:" + q : "");
       }
     }
   }
@@ -1245,7 +1255,7 @@
       setPhase(phase);
     } else {
       $("tps").innerHTML = '0.0<span class="unit">tok/s</span>';
-      pipeRateLabel.textContent = "WAITING";
+      pipeRateLabel.textContent = queuedCount(frame) > 0 ? "QUEUED" : "IDLE";
       pipeReq.textContent = "";
       etaEl.textContent = "\u2014";
       $("tokens").textContent = "0";
@@ -1442,20 +1452,24 @@
   }
 
   function updateActionDisabled() {
-    const can = engineLinked && !hudBusy;
+    const busy = hudBusy || queuedCount(lastFrame) > 0;
+    const canRam = engineLinked && !busy; // RAM/live mutations: idle only
+    const canDisk = engineLinked; // disk-only .qkv mutations: safe during a turn
     const sel = selectedSession();
     const live = sel !== null && sel.kind === "live";
-    $("polPrune").disabled = !can;
-    $("polPurge").disabled = !can || (cacheState ? Number(cacheState.disk_count || 0) === 0 : true);
+    const diskSel = sel !== null && sel.kind === "disk";
+    $("polPrune").disabled = !canDisk;
+    $("polPurge").disabled = !canDisk || (cacheState ? Number(cacheState.disk_count || 0) === 0 : true);
     $("polDry").disabled = !cacheState;
-    $("sesNew").disabled = !can || !cacheState || (Number(cacheState.cached || 0) === 0 && ramUsed() === 0);
-    $("inspSave").disabled = !can || !cacheState;
-    $("inspPin").disabled = !can || !sel || live;
-    $("inspDelete").disabled = !can || !sel || live;
+    // "PREWARM PREFIX" restores a disk .qkv into a RAM slot -> idle only.
+    $("sesNew").disabled = !canRam || !diskSel;
+    $("inspSave").disabled = !canRam || !cacheState;
+    $("inspPin").disabled = diskSel ? !canDisk : (!canRam || !sel || live);
+    $("inspDelete").disabled = diskSel ? !canDisk : (!canRam || !sel || live);
     $("inspOffload").hidden = !sel || sel.kind !== "ram";
     $("inspLoad").hidden = !sel || sel.kind !== "disk";
-    $("inspOffload").disabled = !can;
-    $("inspLoad").disabled = !can;
+    $("inspOffload").disabled = !canRam;
+    $("inspLoad").disabled = !canRam;
     if (sel) $("inspPin").textContent = sel.pinned ? "UNPIN" : "PIN";
   }
 
@@ -1578,7 +1592,10 @@
     updateActionDisabled();
     const hit = lastFrame && lastFrame.session && lastFrame.session.kv_hit_pct !== null && lastFrame.session.kv_hit_pct !== undefined
       ? Number(lastFrame.session.kv_hit_pct).toFixed(1) + "%" : "\u2014";
-    const sig = s ? [s.key, s.pinned, s.pos, s.bytes, s.mtime, s.stale, s.kind, hit].join("|") : "none";
+    const prefix = lastFrame && lastFrame.session ? lastFrame.session.prefix || null : null;
+    const matchTier = prefix && typeof prefix.source === "string" ? prefix.source
+      : prefix ? (prefix.restored ? "restored" : (prefix.reset ? "cold" : "live")) : "";
+    const sig = s ? [s.key, s.pinned, s.pos, s.bytes, s.mtime, s.stale, s.kind, hit, matchTier].join("|") : "none";
     if (sig === lastInspSig) return;
     lastInspSig = sig;
 
@@ -1586,18 +1603,19 @@
     const tl = $("inspTimeline");
     const pv = $("inspPreview");
     if (!s) {
-      title.textContent = "Active Session Inspector";
+      title.textContent = "Prefix & .qkv Inspector";
       $("inspKey").textContent = "\u2014";
       $("inspSource").textContent = "\u2014";
       $("inspHit").textContent = "\u2014";
       $("inspAccess").textContent = "\u2014";
       $("inspTier").textContent = "\u2014";
+      $("inspMatch").textContent = "\u2014";
       tl.replaceChildren(Object.assign(document.createElement("div"), { className: "session-empty", textContent: "select a session" }));
       pv.replaceChildren(Object.assign(document.createElement("span"), { className: "pl", textContent: "token text is not sent to the HUD" }));
       return;
     }
     const isLive = s.kind === "live";
-    title.textContent = "Active Session Inspector: " + sessionLabel(s);
+    title.textContent = "Prefix & .qkv Inspector: " + sessionLabel(s);
     $("inspKey").textContent = isLive
       ? (s.reqId || "live turn")
       : (s.id || sessionLabel(s)) + (s.system ? " (SYSTEM)" : " (TURN)");
@@ -1610,6 +1628,13 @@
     $("inspAccess").textContent = isLive ? "live" : (s.mtime ? ago(s.mtime) : (s.kind === "ram" ? "live" : "\u2014"));
     $("inspTier").textContent = isLive ? "LIVE"
       : s.kind === "ram" ? "RAM Slot " + s.slot : (s.stale ? "Disk (STALE)" : "Disk");
+    const matchText = matchTier === "exact" ? "EXACT CONT."
+      : matchTier === "ram" ? "RAM SLOT"
+      : matchTier === "disk" ? "DISK .QKV"
+      : matchTier === "cold" ? "COLD PREFILL"
+      : matchTier === "restored" ? "RESTORED"
+      : matchTier === "live" ? "LIVE" : "\u2014";
+    $("inspMatch").textContent = isLive ? matchText : "\u2014";
 
     const rev = document.createElement("div");
     rev.className = "rev";
@@ -1626,7 +1651,7 @@
     note.textContent = isLive
       ? (s.phase || "in progress") + " \u00b7 SAVE SNAPSHOT to persist"
       : (s.created ? new Date(s.created * 1000).toLocaleTimeString() : (s.kind === "ram" ? "live" : "\u2014")) +
-        " \u00b7 " + (s.system ? "system/tools prefix" : "agentic turn prefix");
+        " \u00b7 " + (s.system ? "SYS+TOOLS" : "TURN COMPLETE");
     rev.append(head, note);
     tl.replaceChildren(rev);
 
@@ -1663,13 +1688,15 @@
         const msg = body && body.error && body.error.message ? body.error.message : res.status + " " + res.statusText;
         throw new Error(msg);
       }
-      cacheState = body;
       snapError = "";
-      const afterDisk = Number(body.disk_count || 0);
+      // A disk-only action during a generation returns `{queued:true}` without a
+      // fresh state; keep the last state and just note that it is pending.
+      const hasState = body !== null && typeof body === "object" && Array.isArray(body.disk_snapshots);
+      if (hasState) cacheState = body;
+      const afterDisk = hasState ? Number(body.disk_count || 0) : beforeDisk;
       auditAction(action, target, beforeDisk, afterDisk);
-      // Fold the fresh state into the last telemetry frame so render() does not
-      // overwrite it with the pre-action cache snapshot.
-      lastFrame = Object.assign({}, lastFrame || {}, { cache: body });
+      if (body && body.queued) logAudit(action.toUpperCase() + " queued (engine busy)");
+      lastFrame = Object.assign({}, lastFrame || {}, cacheState ? { cache: cacheState } : {});
       render(lastFrame);
     } catch (err) {
       snapError = err && err.message ? err.message : String(err);
@@ -1737,17 +1764,62 @@
   }
 
   // ------------------------------------------------------ footer / master render
+  function queuedCount(frame) {
+    const items = frame && Array.isArray(frame.queue) ? frame.queue : [];
+    return items.filter((i) => i.status === "queued" || i.status === "cancelling").length;
+  }
+  function renderQueue(frame) {
+    const items = frame && Array.isArray(frame.queue) ? frame.queue : [];
+    const waiting = items.filter((i) => i.status === "queued" || i.status === "cancelling");
+    if (waiting.length === 0) {
+      queueRow.hidden = true;
+      queueRow.replaceChildren();
+      return;
+    }
+    queueRow.hidden = false;
+    const nodes = [];
+    const head = document.createElement("span");
+    head.textContent = "QUEUE (" + waiting.length + ")";
+    nodes.push(head);
+    waiting.forEach((item, index) => {
+      const el = document.createElement("span");
+      el.className = "qitem";
+      const label = document.createElement("span");
+      const wait = Math.max(0, Math.round(Number(item.wait_ms || 0) / 1000));
+      label.textContent = "#" + (index + 1) + " " + shortReq(item.id) + " (" + wait + "s)";
+      label.title = (item.label || "") + " \u00b7 " + formatter.format(item.prompt_tokens || 0) + " tok \u00b7 " + (item.status || "");
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = "\u00d7";
+      btn.title = "cancel this queued request";
+      btn.addEventListener("click", () => { void cancelQueued(String(item.id)); });
+      el.append(label, btn);
+      nodes.push(el);
+    });
+    queueRow.replaceChildren(...nodes);
+  }
+  async function cancelQueued(id) {
+    try {
+      await fetch(apiUrl("/control/queue/cancel"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id }),
+      });
+    } catch { /* ignore */ }
+  }
   function harnessState(frame) {
     if (footOverride) return footOverride;
+    const queued = queuedCount(frame);
+    const suffix = queued > 0 ? " \u00b7 QUEUED: " + queued : "";
     const s = frame.session;
-    if (s && s.tokens !== undefined) {
+    if (s && s.tokens !== undefined && !s.done) {
       const phase = s.phase || "PREFILL";
-      if (s.done) return "DONE \u2014 " + (s.finish_reason || "stop");
-      if (phase === "PREFILL") return "PREFILLING";
-      if (phase === "THINK") return "THINKING";
-      if (phase === "TOOL") return "TOOL CALL";
-      return "GENERATING";
+      if (phase === "PREFILL") return "PREFILLING" + suffix;
+      if (phase === "THINK") return "THINKING" + suffix;
+      if (phase === "TOOL") return "TOOL CALL" + suffix;
+      return "GENERATING" + suffix;
     }
+    if (queued > 0) return "QUEUED: " + queued;
     return "IDLE \u2014 WAITING FOR A ZED TURN";
   }
   function updateFoot(frame) {
@@ -1774,6 +1846,7 @@
     $("ctx").textContent = engine.max_ctx ? formatter.format(engine.max_ctx) : "\u2014";
 
     renderPipeline(frame);
+    renderQueue(frame);
     renderKVSummary(frame);
     renderGPU(frame);
     renderHost(frame);
@@ -1900,7 +1973,10 @@
   $("polPrune").addEventListener("click", () => { void runPrune(); });
   $("polPurge").addEventListener("click", () => { void runPurge(); });
   $("polDry").addEventListener("click", runDry);
-  $("sesNew").addEventListener("click", () => { void cacheAction("snap", undefined, "SNAP"); });
+  $("sesNew").addEventListener("click", () => {
+    const s = selectedSession();
+    if (s && s.kind === "disk") void cacheAction("load", { id: s.id }, "LOAD");
+  });
   $("sesSearch").addEventListener("input", () => { renderSessions(true); });
   // Delegated selection: rows are re-rendered as state changes, but the listener
   // lives on the stable container, so a click is never lost mid-rebuild.

@@ -62,6 +62,7 @@ fn (mut m Model) run_uds_request(mut server uds.Server, req uds.GenerateRequest)
 		diverge = ' diverge_at=${plan.lcp} cached_tok=${m.prefix.cached[plan.lcp]} new_tok=${req.prompt_ids[plan.lcp]}'
 	}
 	println('prefix: prompt=${req.prompt_ids.len} cached=${m.prefix.cached.len} lcp=${plan.lcp} start=${plan.start} hit=${plan.hit}(${hit_pct}%) restored=${plan.restored} reset=${plan.reset} snap_at=${req.snapshot_at}${diverge}')
+	C.qw4_flush_stdout()
 	server.send_prefix(req.req_id, prefix_info(&m.prefix, plan, req.prompt_ids.len,
 		req.snapshot_at, req.prompt_ids))
 
@@ -343,7 +344,11 @@ fn run_uds_session(core string, tokenizer_path string, threads int, socket_path 
 					// snapshots are still valid. Drop only cached_ids so a retry can restore
 					// the best snapshot instead of cold-prefilling the whole conversation.
 					m.prefix.cached.clear()
-					if !server.cancelled() {
+					if server.cancelled() {
+						// Always emit a terminal frame so the gateway can release the
+						// single engine slot only after the engine has unwound.
+						server.send_done(req.req_id, 'abort', 0, req.prompt_ids.len, 0)
+					} else {
 						server.send_error(req.req_id, 'internal', err.str())
 					}
 				}
@@ -412,6 +417,7 @@ fn run_uds_gguf_request(mut server uds.Server, mut rt GgufRuntime, req uds.Gener
 		diverge = ' diverge_at=${plan.lcp} cached_tok=${rt.prefix.cached[plan.lcp]} new_tok=${req.prompt_ids[plan.lcp]}'
 	}
 	println('prefix: prompt=${prompt_len} cached=${rt.prefix.cached.len} lcp=${plan.lcp} start=${plan.start} hit=${plan.hit}(${hit_pct}%) restored=${plan.restored} reset=${plan.reset} snap_at=${req.snapshot_at}${diverge}')
+	C.qw4_flush_stdout()
 	server.send_prefix(req.req_id, prefix_info(&rt.prefix, plan, prompt_len, req.snapshot_at,
 		req.prompt_ids))
 
@@ -424,7 +430,9 @@ fn run_uds_gguf_request(mut server uds.Server, mut rt GgufRuntime, req uds.Gener
 			// The live state is at an unknown position; keep token snapshots so
 			// the next attempt can restore the best one.
 			rt.prefix.cached.clear()
-			if !server.cancelled() {
+			if server.cancelled() {
+				server.send_done(req.req_id, 'abort', 0, prompt_len, 0)
+			} else {
 				server.send_error(req.req_id, 'internal', err.str())
 			}
 			return
@@ -440,7 +448,9 @@ fn run_uds_gguf_request(mut server uds.Server, mut rt GgufRuntime, req uds.Gener
 			// The live state is at an unknown position; keep token snapshots so
 			// the next attempt can restore the best one.
 			rt.prefix.cached.clear()
-			if !server.cancelled() {
+			if server.cancelled() {
+				server.send_done(req.req_id, 'abort', 0, prompt_len, 0)
+			} else {
 				server.send_error(req.req_id, 'internal', err.str())
 			}
 			return
@@ -451,7 +461,9 @@ fn run_uds_gguf_request(mut server uds.Server, mut rt GgufRuntime, req uds.Gener
 			// The live state is at an unknown position; keep token snapshots so
 			// the next attempt can restore the best one.
 			rt.prefix.cached.clear()
-			if !server.cancelled() {
+			if server.cancelled() {
+				server.send_done(req.req_id, 'abort', 0, prompt_len, 0)
+			} else {
 				server.send_error(req.req_id, 'internal', err.str())
 			}
 			return

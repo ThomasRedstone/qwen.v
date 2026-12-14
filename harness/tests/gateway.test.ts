@@ -424,6 +424,46 @@ describe("T11 OpenAI-compatible HTTP surface", () => {
     expect(engine.cancels.length).toBeGreaterThan(0);
   });
 
+  it("keeps the slot locked until a cancelled request reaches the engine terminal", async () => {
+    let releaseDone: (() => void) | undefined;
+    const doneGate = new Promise<void>((resolve) => {
+      releaseDone = resolve;
+    });
+    let started = 0;
+    const engine = new FakeEngine(async (reqId, _params, handlers) => {
+      started++;
+      handlers.onToken?.({ op: "tok", req_id: reqId, text: "partial", is_prefill_done: true });
+      // The first request only finishes once the test releases the gate, which
+      // models the engine taking a while to unwind after a cancel.
+      if (started === 1) await doneGate;
+      handlers.onDone?.({ op: "done", req_id: reqId, reason: "stop", tokens: 1 });
+    });
+    const gateway = await startGateway(engine);
+    const controller = new AbortController();
+    const response = await postChat(gateway, chatBody(), { signal: controller.signal });
+    const reader = response.body!.getReader();
+    await reader.read();
+    controller.abort();
+    await Bun.sleep(20);
+    // The client is gone, but the engine has not acknowledged yet: the slot
+    // must stay locked so the next request can't enter a still-busy engine.
+    expect(engine.cancels.length).toBe(1);
+    expect(gateway.queue.busy).toBe(true);
+    // A follow-up request (Zed stop + re-send) queues rather than dispatching.
+    const next = postChat(gateway, chatBody({ stream: false }));
+    await Bun.sleep(20);
+    expect(started).toBe(1);
+    expect(gateway.queue.depth).toBe(1);
+    // Once the engine emits its terminal frame the slot releases and the
+    // queued request runs.
+    releaseDone?.();
+    const nextResponse = await next;
+    expect(nextResponse.status).toBe(200);
+    expect(started).toBe(2);
+    expect(gateway.queue.busy).toBe(false);
+    expect(gateway.queue.depth).toBe(0);
+  });
+
   it("serves health and returns 503 when the engine socket is missing", async () => {
     const gateway = await createGateway({
       engineSocket: `/tmp/qwen4-missing-${crypto.randomUUID()}.sock`,
@@ -468,6 +508,11 @@ describe("T12 HUD + telemetry websocket", () => {
     expect(html).toContain('id="kvSummaryCard"');
     expect(html).toContain('id="sesGroups"');
     expect(html).toContain('id="polRetention"');
+    // Queue + prefix-match UI.
+    expect(html).toContain('id="queueRow"');
+    expect(html).toContain('id="inspMatch"');
+    expect(html).toContain("PREWARM PREFIX");
+    expect(html).toContain("/control/queue/cancel");
   });
 
   it("exposes idle-only snapshot control over /control/cache", async () => {
@@ -567,7 +612,7 @@ describe("T12 HUD + telemetry websocket", () => {
     expect(bad.status).toBe(400);
   });
 
-  it("rejects snapshot control while a request is active", async () => {
+  it("gates RAM/live cache mutations while a request is active, but allows reads", async () => {
     let release: (() => void) | undefined;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
@@ -580,14 +625,99 @@ describe("T12 HUD + telemetry websocket", () => {
     const gateway = await startGateway(engine);
     const chat = postChat(gateway, chatBody({ stream: false }));
     await Bun.sleep(20);
-    const res = await fetch(`${gateway.url}/control/cache`, {
+    const mutate = await fetch(`${gateway.url}/control/cache`, {
       method: "POST",
       headers: { ...AUTH, "content-type": "application/json" },
-      body: JSON.stringify({ action: "state" }),
+      body: JSON.stringify({ action: "snap" }),
     });
-    expect(res.status).toBe(409);
+    expect(mutate.status).toBe(409);
+    // Read-only and disk-only actions are allowed during a generation; they
+    // are enqueued for the engine and acknowledge with `queued: true` so the
+    // HTTP call doesn't block on the active prefill/decode.
+    const read = await fetch(`${gateway.url}/control/cache`, {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({ action: "prune" }),
+    });
+    expect(read.status).toBe(200);
+    const readBody = (await read.json()) as { queued?: boolean };
+    expect(readBody.queued).toBe(true);
+    expect(engine.cacheCalls.some((call) => call.action === "prune")).toBe(true);
     release?.();
     await (await chat).text();
+  });
+
+  it("serializes concurrent completions through the single engine slot", async () => {
+    const order: string[] = [];
+    let releaseFirst: (() => void) | undefined;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let started = 0;
+    const engine = new FakeEngine(async (reqId, _params, handlers) => {
+      started++;
+      order.push(`start:${started}`);
+      if (started === 1) await firstGate;
+      handlers.onToken?.({ op: "tok", req_id: reqId, text: "ok", is_prefill_done: true });
+      handlers.onDone?.({ op: "done", req_id: reqId, reason: "stop", tokens: 1 });
+    });
+    const gateway = await startGateway(engine);
+    const one = postChat(gateway, chatBody({ stream: false }));
+    await Bun.sleep(20);
+    const two = postChat(gateway, chatBody({ stream: false }));
+    await Bun.sleep(40);
+    // The second request must be queued, not dispatched.
+    expect(started).toBe(1);
+    expect(gateway.queue.depth).toBe(1);
+    expect(gateway.queue.busy).toBe(true);
+    releaseFirst?.();
+    await (await one).text();
+    await (await two).text();
+    expect(started).toBe(2);
+    expect(gateway.queue.depth).toBe(0);
+    expect(gateway.queue.busy).toBe(false);
+  });
+
+  it("returns 429 queue_full at the configured depth and cancels queued items", async () => {
+    let releaseFirst: (() => void) | undefined;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let started = 0;
+    const engine = new FakeEngine(async (reqId, _params, handlers) => {
+      started++;
+      if (started === 1) await firstGate;
+      handlers.onToken?.({ op: "tok", req_id: reqId, text: "ok", is_prefill_done: true });
+      handlers.onDone?.({ op: "done", req_id: reqId, reason: "stop", tokens: 1 });
+    });
+    const gateway = await startGateway(engine, { queueDepth: 1 });
+    const one = postChat(gateway, chatBody({ stream: false }));
+    await Bun.sleep(20);
+    const two = postChat(gateway, chatBody({ stream: false }));
+    await Bun.sleep(20);
+    expect(gateway.queue.depth).toBe(1);
+    const third = await postChat(gateway, chatBody({ stream: false }));
+    expect(third.status).toBe(429);
+    expect(third.headers.get("retry-after")).toBe("5");
+    const body = (await third.json()) as { error?: { code?: string } };
+    expect(body.error?.code).toBe("queue_full");
+
+    // A queued request can be dropped without ever reaching the engine.
+    const queued = gateway.queue.snapshot().find((item) => item["status"] === "queued");
+    expect(queued).toBeDefined();
+    const cancel = await fetch(`${gateway.url}/control/queue/cancel`, {
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+      body: JSON.stringify({ id: queued!["id"] }),
+    });
+    expect(cancel.status).toBe(200);
+    expect(((await cancel.json()) as { cancelled: boolean }).cancelled).toBe(true);
+    const twoResponse = await two;
+    expect(twoResponse.status).toBe(499);
+    expect(gateway.queue.depth).toBe(0);
+    releaseFirst?.();
+    await (await one).text();
+    expect(started).toBe(1);
   });
 
   it("streams merged telemetry frames at ~10 Hz and reflects requests", async () => {

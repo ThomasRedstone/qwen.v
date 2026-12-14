@@ -66,6 +66,10 @@ export interface EngineClientOptions {
   onMeta?: (meta: EngineMeta) => void;
   /** Unsolicited (auto-capture) and ack cache states for telemetry. */
   onCacheState?: (frame: CacheStateFrame) => void;
+  /** Fail a request that produces no engine frame within this many ms (0 disables). */
+  firstFrameMs?: number;
+  /** Force-release a cancelled request if the engine never acknowledges it (0 disables). */
+  cancelGraceMs?: number;
 }
 
 interface CacheWaiter {
@@ -89,6 +93,8 @@ export class EngineClient implements InferenceEngine {
   private readonly onStatus: ((connected: boolean, meta: EngineMeta | null) => void) | undefined;
   private readonly onMeta: ((meta: EngineMeta) => void) | undefined;
   private readonly onCacheState: ((frame: CacheStateFrame) => void) | undefined;
+  private readonly firstFrameMs: number;
+  private readonly cancelGraceMs: number;
 
   private socket: Bun.Socket<undefined> | null = null;
   private decoder = new TextDecoder();
@@ -96,6 +102,9 @@ export class EngineClient implements InferenceEngine {
   private metaValue: EngineMeta | null = null;
   private waiters: Waiter[] = [];
   private inflight = new Map<string, GenerateHandlers>();
+  private frameTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private cancelTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private writeChain: Promise<void> = Promise.resolve();
   private cacheWaiters = new Map<string, CacheWaiter>();
   private connecting: Promise<void> | null = null;
   private closedByUser = false;
@@ -111,6 +120,8 @@ export class EngineClient implements InferenceEngine {
     this.onStatus = options.onStatus;
     this.onMeta = options.onMeta;
     this.onCacheState = options.onCacheState;
+    this.firstFrameMs = options.firstFrameMs ?? 60000;
+    this.cancelGraceMs = options.cancelGraceMs ?? 5000;
   }
 
   get meta(): EngineMeta | null {
@@ -183,17 +194,77 @@ export class EngineClient implements InferenceEngine {
     };
     this.inflight.set(reqId, handlers);
     this.write(frame, reqId, handlers);
+    if (this.inflight.has(reqId)) this.armFirstFrameTimer(reqId);
+  }
+
+  /** Fail a request that the engine never starts answering (silent stalls). */
+  private armFirstFrameTimer(reqId: string): void {
+    this.clearFrameTimer(reqId);
+    if (this.firstFrameMs <= 0) return;
+    const timer = setTimeout(() => {
+      this.frameTimers.delete(reqId);
+      const handlers = this.inflight.get(reqId);
+      if (handlers === undefined) return;
+      this.inflight.delete(reqId);
+      handlers.onError?.({
+        op: "err",
+        req_id: reqId,
+        code: "engine_stalled",
+        message: `engine produced no output within ${this.firstFrameMs} ms`,
+        fatal: true,
+      });
+    }, this.firstFrameMs);
+    (timer as { unref?: () => void }).unref?.();
+    this.frameTimers.set(reqId, timer);
+  }
+
+  private clearFrameTimer(reqId: string | undefined): void {
+    if (reqId === undefined || reqId === "") return;
+    const timer = this.frameTimers.get(reqId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.frameTimers.delete(reqId);
+    }
   }
 
   cancel(reqId: string): void {
     if (this.socket === null) return;
     if (!this.inflight.has(reqId)) return;
-    this.inflight.delete(reqId);
-    try {
-      this.socket.write(`${JSON.stringify({ op: "cancel", req_id: reqId })}\n`);
-    } catch {
-      // The socket is already gone; the engine will drop the generation when
-      // it notices the connection close.
+    // Keep the inflight handler: the engine emits done/err after unwinding, and
+    // the gateway releases its single slot on that terminal (not before, which
+    // would push the next request into a still-busy engine).
+    this.clearFrameTimer(reqId);
+    this.armCancelGrace(reqId);
+    // Queue behind any in-progress generate write so the frames never interleave.
+    this.enqueueRaw(`${JSON.stringify({ op: "cancel", req_id: reqId })}\n`);
+  }
+
+  private armCancelGrace(reqId: string): void {
+    this.clearCancelTimer(reqId);
+    if (this.cancelGraceMs <= 0) return;
+    const timer = setTimeout(() => {
+      this.cancelTimers.delete(reqId);
+      const handlers = this.inflight.get(reqId);
+      if (handlers === undefined) return;
+      this.inflight.delete(reqId);
+      handlers.onError?.({
+        op: "err",
+        req_id: reqId,
+        code: "engine_cancel_timeout",
+        message: `engine did not acknowledge cancel within ${this.cancelGraceMs} ms`,
+        fatal: true,
+      });
+    }, this.cancelGraceMs);
+    (timer as { unref?: () => void }).unref?.();
+    this.cancelTimers.set(reqId, timer);
+  }
+
+  private clearCancelTimer(reqId: string | undefined): void {
+    if (reqId === undefined || reqId === "") return;
+    const timer = this.cancelTimers.get(reqId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.cancelTimers.delete(reqId);
     }
   }
 
@@ -216,16 +287,22 @@ export class EngineClient implements InferenceEngine {
         reject(new HttpError(504, "engine_timeout", `engine did not answer cache ${action}`));
       }, 5000);
       this.cacheWaiters.set(cmdId, { resolve, reject, timer });
-      try {
-        this.socket?.write(`${JSON.stringify(frame)}\n`);
-      } catch (err) {
-        clearTimeout(timer);
-        this.cacheWaiters.delete(cmdId);
-        reject(
-          new HttpError(503, "engine_write_failed", err instanceof Error ? err.message : String(err)),
-        );
-      }
+      this.enqueueRaw(`${JSON.stringify(frame)}\n`);
     });
+  }
+
+  /** Serialize a single control frame behind any in-progress generate write. */
+  private enqueueRaw(line: string): void {
+    this.writeChain = this.writeChain
+      .then(async () => {
+        const socket = this.socket;
+        if (socket === null) throw new Error("engine is not connected");
+        socket.write(line);
+        await Bun.sleep(0);
+      })
+      .catch(() => {
+        // The cache waiter times out; cancel is best-effort.
+      });
   }
 
   close(): void {
@@ -297,19 +374,51 @@ export class EngineClient implements InferenceEngine {
   }
 
   private write(frame: GenerateFrame, reqId: string, handlers: GenerateHandlers): void {
+    let line: string;
     try {
-      const line = `${JSON.stringify(frame)}\n`;
-      this.socket?.write(line);
+      line = `${JSON.stringify(frame)}\n`;
     } catch (err) {
-      this.inflight.delete(reqId);
-      handlers.onError?.({
-        op: "err",
-        req_id: reqId,
-        code: "engine_write_failed",
-        message: err instanceof Error ? err.message : String(err),
-        fatal: true,
-      });
+      this.failWrite(reqId, handlers, err);
+      return;
     }
+    // A single large Socket.write (hundreds of KiB) to a Unix socket overruns
+    // Bun's send buffer and can leave the engine waiting for a newline forever.
+    // Stream the frame in bounded chunks, yielding between them so the socket
+    // drains, and serialize writes so concurrent requests cannot interleave.
+    this.writeChain = this.writeChain
+      .then(async () => {
+        const chunk = 16 * 1024;
+        let off = 0;
+        while (off < line.length) {
+          let end = Math.min(line.length, off + chunk);
+          if (end < line.length) {
+            const c = line.charCodeAt(end - 1);
+            if (c >= 0xd800 && c <= 0xdbff) end -= 1; // keep surrogate pairs intact
+          }
+          const socket = this.socket;
+          if (socket === null) throw new Error("engine is not connected");
+          socket.write(line.slice(off, end));
+          off = end;
+          // A real yield (not just a microtask) lets the kernel drain the send
+          // buffer before the next chunk, so Bun never has to buffer the whole
+          // frame (which is what stalls large writes).
+          await Bun.sleep(1);
+        }
+      })
+      .catch((err: unknown) => {
+        this.failWrite(reqId, handlers, err);
+      });
+  }
+
+  private failWrite(reqId: string, handlers: GenerateHandlers, err: unknown): void {
+    this.inflight.delete(reqId);
+    handlers.onError?.({
+      op: "err",
+      req_id: reqId,
+      code: "engine_write_failed",
+      message: err instanceof Error ? err.message : String(err),
+      fatal: true,
+    });
   }
 
   private consume(data: Uint8Array | Buffer | string): void {
@@ -356,18 +465,23 @@ export class EngineClient implements InferenceEngine {
         return;
       }
       case "prefix": {
+        this.clearFrameTimer(value.req_id);
         this.inflight.get(value.req_id)?.onPrefix?.(value);
         return;
       }
       case "tok": {
+        this.clearFrameTimer(value.req_id);
         this.inflight.get(value.req_id)?.onToken?.(value);
         return;
       }
       case "progress": {
+        this.clearFrameTimer(value.req_id);
         this.inflight.get(value.req_id)?.onProgress?.(value);
         return;
       }
       case "done": {
+        this.clearFrameTimer(value.req_id);
+        this.clearCancelTimer(value.req_id);
         const handlers = this.inflight.get(value.req_id);
         this.inflight.delete(value.req_id);
         handlers?.onDone?.(value);
@@ -384,12 +498,17 @@ export class EngineClient implements InferenceEngine {
         return;
       }
       case "err": {
-        if (value.req_id !== undefined) {
-          const handlers = this.inflight.get(value.req_id);
-          if (value.fatal !== false) this.inflight.delete(value.req_id);
+        // An empty req_id is a connection-level error (e.g. the engine could not
+        // decode the generate frame); fail every in-flight request instead of
+        // dropping it and leaving the HUD stuck in PREFILL forever.
+        const rid = typeof value.req_id === "string" ? value.req_id : "";
+        if (rid !== "") {
+          this.clearFrameTimer(rid);
+          this.clearCancelTimer(rid);
+          const handlers = this.inflight.get(rid);
+          if (value.fatal !== false) this.inflight.delete(rid);
           handlers?.onError?.(value);
         } else {
-          // Connection-level error: fail everything.
           this.failInflight(value.code, value.message);
         }
         return;
@@ -403,6 +522,10 @@ export class EngineClient implements InferenceEngine {
   }
 
   private failInflight(code: string, message: string): void {
+    for (const timer of this.frameTimers.values()) clearTimeout(timer);
+    this.frameTimers.clear();
+    for (const timer of this.cancelTimers.values()) clearTimeout(timer);
+    this.cancelTimers.clear();
     const pending = [...this.inflight.entries()];
     this.inflight.clear();
     for (const [reqId, handlers] of pending) {

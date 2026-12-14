@@ -167,6 +167,8 @@ export interface PrefixFrame {
   hit: number;
   restored: boolean;
   reset: boolean;
+  /** Match tier: "exact" | "ram" | "disk" | "cold" (older engines omit it). */
+  source?: string;
   snap_at: number;
   diverge: boolean;
   diverge_at: number;

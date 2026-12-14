@@ -4,12 +4,18 @@ export class HttpError extends Error {
   readonly code: string;
   readonly type: string;
   readonly param?: string;
+  readonly headers?: Record<string, string>;
 
   constructor(
     status: number,
     code: string,
     message: string,
-    options: { type?: string; param?: string; cause?: unknown } = {},
+    options: {
+      type?: string;
+      param?: string;
+      cause?: unknown;
+      headers?: Record<string, string>;
+    } = {},
   ) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause });
     this.name = "HttpError";
@@ -17,6 +23,7 @@ export class HttpError extends Error {
     this.code = code;
     this.type = options.type ?? defaultType(status);
     this.param = options.param;
+    this.headers = options.headers;
   }
 
   toJSON(): Record<string, unknown> {

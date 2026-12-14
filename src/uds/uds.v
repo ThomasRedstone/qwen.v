@@ -133,6 +133,7 @@ pub:
 	hit            int
 	restored       bool
 	reset          bool
+	source         string
 	snap_at        int
 	diverge        bool
 	diverge_at     int
@@ -569,7 +570,7 @@ fn (mut s Server) write_frame(f Frame) {
 				snaps += '{"slot":${sn.slot},"pos":${sn.pos},"system":${sn.system},"pinned":${sn.pinned},"bytes":${sn.bytes}}'
 			}
 			snaps += ']'
-			'{"op":"prefix","req_id":"${json_escape(f.req_id)}","prompt":${f.prefix.prompt},"cached":${f.prefix.cached},"lcp":${f.prefix.lcp},"start":${f.prefix.start},"hit":${f.prefix.hit},"restored":${f.prefix.restored},"reset":${f.prefix.reset},"snap_at":${f.prefix.snap_at},"diverge":${f.prefix.diverge},"diverge_at":${f.prefix.diverge_at},"cached_tok":${f.prefix.cached_tok},"new_tok":${f.prefix.new_tok},"snapshot_bytes":${f.prefix.snapshot_bytes},"slot_count":${f.prefix.slot_count},"budget_bytes":${f.prefix.budget_bytes},"snapshots":${snaps}}\n'
+			'{"op":"prefix","req_id":"${json_escape(f.req_id)}","prompt":${f.prefix.prompt},"cached":${f.prefix.cached},"lcp":${f.prefix.lcp},"start":${f.prefix.start},"hit":${f.prefix.hit},"restored":${f.prefix.restored},"reset":${f.prefix.reset},"source":"${json_escape(f.prefix.source)}","snap_at":${f.prefix.snap_at},"diverge":${f.prefix.diverge},"diverge_at":${f.prefix.diverge_at},"cached_tok":${f.prefix.cached_tok},"new_tok":${f.prefix.new_tok},"snapshot_bytes":${f.prefix.snapshot_bytes},"slot_count":${f.prefix.slot_count},"budget_bytes":${f.prefix.budget_bytes},"snapshots":${snaps}}\n'
 		}
 		.cache {
 			mut snaps := '['

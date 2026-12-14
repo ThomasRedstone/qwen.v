@@ -95,6 +95,8 @@ export interface GatewayConfig {
   debug?: boolean;
   /** Engine lifecycle control; `false` disables it (env: QWEN4_CONTROL=0). */
   control?: EngineControl | false;
+  /** Max requests waiting behind the single engine slot (env: QWEN4_QUEUE_DEPTH=6). */
+  queueDepth?: number;
 }
 
 export interface Gateway {
@@ -106,12 +108,125 @@ export interface Gateway {
   hw: HwMetrics | null;
   debug: DebugLog;
   control: EngineControl | null;
+  queue: SlotQueue;
   stop(): Promise<void>;
 }
 
 interface ChatCompletionId {
   id: string;
   created: number;
+}
+
+export type QueueStatus = "queued" | "active" | "cancelling";
+
+interface QueueItem {
+  id: string;
+  enqueuedAt: number;
+  promptTokens: number;
+  label: string;
+  status: QueueStatus;
+  cancel?: (err: HttpError) => void;
+}
+
+interface QueueWaiter {
+  item: QueueItem;
+  resolve: () => void;
+  reject: (err: HttpError) => void;
+}
+
+/** A single engine slot with a bounded FIFO of waiting requests. */
+export class SlotQueue {
+  private activeItem: QueueItem | null = null;
+  private readonly waiting: QueueWaiter[] = [];
+
+  constructor(private readonly maxDepth: number) {}
+
+  get depth(): number {
+    return this.waiting.length;
+  }
+
+  get busy(): boolean {
+    return this.activeItem !== null;
+  }
+
+  get activeId(): string | null {
+    return this.activeItem?.id ?? null;
+  }
+
+  snapshot(): Array<Record<string, unknown>> {
+    const now = Date.now();
+    const items = this.activeItem === null
+      ? this.waiting.map((w) => w.item)
+      : [this.activeItem, ...this.waiting.map((w) => w.item)];
+    return items.map((item) => ({
+      id: item.id,
+      enqueued_at: item.enqueuedAt,
+      prompt_tokens: item.promptTokens,
+      label: item.label,
+      status: item.status,
+      wait_ms: Math.max(0, now - item.enqueuedAt),
+    }));
+  }
+
+  /**
+   * Acquire the engine slot. Returns null when the queue is full (caller -> 429).
+   * `wait` resolves once this item becomes active; `cancel` removes a still-
+   * waiting item and rejects its wait.
+   */
+  acquire(item: QueueItem): { wait: Promise<void>; cancel: (err: HttpError) => void } | null {
+    if (this.activeItem === null) {
+      item.status = "active";
+      this.activeItem = item;
+      return { wait: Promise.resolve(), cancel: () => {} };
+    }
+    if (this.waiting.length >= this.maxDepth) return null;
+
+    let resolveFn!: () => void;
+    let rejectFn!: (err: HttpError) => void;
+    const wait = new Promise<void>((resolve, reject) => {
+      resolveFn = resolve;
+      rejectFn = reject;
+    });
+    const waiter: QueueWaiter = { item, resolve: resolveFn, reject: rejectFn };
+    const cancel = (err: HttpError): void => {
+      const index = this.waiting.indexOf(waiter);
+      if (index < 0) return;
+      this.waiting.splice(index, 1);
+      item.status = "cancelling";
+      rejectFn(err);
+    };
+    item.status = "queued";
+    item.cancel = cancel;
+    this.waiting.push(waiter);
+    return { wait, cancel };
+  }
+
+  /** Cancel a queued (not yet dispatched) request by id. */
+  cancelQueued(id: string): boolean {
+    const waiter = this.waiting.find((w) => w.item.id === id);
+    if (waiter === undefined) return false;
+    waiter.item.cancel?.(new HttpError(499, "client_cancelled", "queued request cancelled"));
+    return true;
+  }
+
+  /** Mark the active request as cancelling while the engine unwinds. */
+  markCancelling(id: string): void {
+    if (this.activeItem !== null && this.activeItem.id === id) this.activeItem.status = "cancelling";
+  }
+
+  /** Release the slot; promote the next waiting request, or go idle. */
+  release(): void {
+    this.activeItem = null;
+    while (this.waiting.length > 0) {
+      const waiter = this.waiting.shift()!;
+      if (waiter.item.status === "cancelling") continue;
+      waiter.item.status = "active";
+      waiter.item.cancel = undefined;
+      this.activeItem = waiter.item;
+      waiter.resolve();
+      return;
+    }
+  }
 }
 
 function json(body: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
@@ -123,7 +238,8 @@ function json(body: unknown, status = 200, extraHeaders: Record<string, string> 
 
 function jsonError(err: unknown, extraHeaders: Record<string, string> = {}): Response {
   const { status, body } = errorBody(err);
-  return json(body, status, extraHeaders);
+  const headers = err instanceof HttpError ? { ...(err.headers ?? {}), ...extraHeaders } : extraHeaders;
+  return json(body, status, headers);
 }
 
 function safeEqual(a: string, b: string): boolean {
@@ -170,6 +286,14 @@ function warningsHeader(warnings: string[]): Record<string, string> {
 
 function engineErrorStatus(code: string): number {
   return ENGINE_ERROR_STATUS[code] ?? 502;
+}
+
+/** Short client tag for the queue/telemetry (e.g. "zed", "curl"). */
+function clientLabel(req: Request): string {
+  const ua = req.headers.get("user-agent") ?? "";
+  if (/zed/i.test(ua)) return "zed";
+  if (/curl/i.test(ua)) return "curl";
+  return ua === "" ? "http" : ua.slice(0, 24);
 }
 
 function finishReasonFor(done: DoneFrame, toolCalls: ParsedToolCall[]): string {
@@ -219,6 +343,9 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
   // those escapes after parsing. Both sides use the same merged token set.
   const controlTokens = mergeControlTokens(tokenizer?.addedTokens);
   const hub = new TelemetryHub();
+  const slots = new SlotQueue(
+    config.queueDepth ?? Number(process.env["QWEN4_QUEUE_DEPTH"] ?? 6),
+  );
   const debugMaxBytes = Number(process.env["QWEN4_DEBUG_MAX_BYTES"] ?? "");
   const debug = new DebugLog(
     config.debug ??
@@ -255,6 +382,8 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
         }
       },
       onCacheState: (frame) => hub.cacheState(frame),
+      firstFrameMs: Number(process.env["QWEN4_ENGINE_FIRST_FRAME_MS"] ?? 60000),
+      cancelGraceMs: Number(process.env["QWEN4_CANCEL_GRACE_MS"] ?? 5000),
     });
   if (ownsEngine) {
     void (engine as EngineClient).connect().catch((err: unknown) => {
@@ -342,6 +471,7 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
       totals: view.totals,
       spark: view.spark,
       cache: view.cache,
+      queue: slots.snapshot(),
       debug: { enabled: debug.enabled, count: debug.count },
       control: controlView(),
       hw: (hw?.snapshot() ?? null) as HwSnapshot | null,
@@ -422,14 +552,70 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
     const reqId = `req_${crypto.randomUUID().replaceAll("-", "")}`;
     const headers = warningsHeader(prepared.warnings);
 
+    // Single engine slot: queue instead of racing requests into the engine.
+    // The watchdog arms only when generate() is actually dispatched (below).
+    const job: QueueItem = {
+      id: reqId,
+      enqueuedAt: Date.now(),
+      promptTokens,
+      label: clientLabel(req),
+      status: "queued",
+    };
+    const granted = slots.acquire(job);
+    if (granted === null) {
+      throw new HttpError(429, "queue_full", `engine is busy; queue is full (${slots.depth} waiting)`, {
+        headers: { "retry-after": "5" },
+      });
+    }
+    const queuedAbort = (): void => {
+      granted.cancel(new HttpError(499, "client_cancelled", "client aborted while queued"));
+    };
+    if (req.signal.aborted) {
+      queuedAbort();
+    }
+    req.signal.addEventListener("abort", queuedAbort, { once: true });
+    try {
+      await granted.wait;
+    } catch (err) {
+      req.signal.removeEventListener("abort", queuedAbort);
+      throw err;
+    }
+    req.signal.removeEventListener("abort", queuedAbort);
+
+    let released = false;
+    const release = (): void => {
+      if (released) return;
+      released = true;
+      slots.release();
+    };
+    if (req.signal.aborted) {
+      release();
+      throw new HttpError(499, "client_cancelled", "client aborted");
+    }
+
     hub.begin(reqId, {
       model: prepared.model,
       promptTokens,
       maxTokens: prepared.max_tokens,
     });
 
-    if (prepared.stream) {
-      return streamCompletion(
+    try {
+      if (prepared.stream) {
+        return streamCompletion(
+          engine,
+          prepared,
+          promptIds,
+          promptTokens,
+          snapshotAt,
+          completion,
+          reqId,
+          req.signal,
+          headers,
+          entry,
+          release,
+        );
+      }
+      return await collectCompletion(
         engine,
         prepared,
         promptIds,
@@ -439,20 +625,12 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
         reqId,
         req.signal,
         headers,
-        entry,
+        release,
       );
+    } catch (err) {
+      release();
+      throw err;
     }
-    return await collectCompletion(
-      engine,
-      prepared,
-      promptIds,
-      promptTokens,
-      snapshotAt,
-      completion,
-      reqId,
-      req.signal,
-      headers,
-    );
   }
 
   function streamCompletion(
@@ -466,6 +644,7 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
     signal: AbortSignal,
     extraHeaders: Record<string, string>,
     entry: DebugEntry | null,
+    release: () => void,
   ): Response {
     const encoder = new TextEncoder();
     const parser = new Qwen4StreamParser({
@@ -580,6 +759,8 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
         };
 
         const finish = (done: DoneFrame): void => {
+          // Release on the engine terminal even if the client already aborted.
+          release();
           if (finished) return;
           finished = true;
           emit(parser.finish());
@@ -612,9 +793,11 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
           }
           writeRaw("data: [DONE]\n\n");
           close();
+          release();
         };
 
         const fail = (frame: ErrorFrame): void => {
+          release();
           if (finished) return;
           finished = true;
           flushReasoning();
@@ -637,9 +820,11 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
         const abort = (): void => {
           if (finished) return;
           finished = true;
+          slots.markCancelling(reqId);
           activeEngine.cancel(reqId);
           hub.fail(reqId, "client_cancelled");
           close();
+          // Do not release here: wait for the engine's terminal frame.
         };
         if (signal.aborted) {
           abort();
@@ -663,6 +848,7 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
             },
             {
               onToken: (frame) => {
+                if (finished) return;
                 completionTokens += frame.n_tokens ?? 1;
                 hub.token(reqId, {
                   n: frame.n_tokens ?? 1,
@@ -673,8 +859,12 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
                 });
                 emit(parser.feed(frame.text));
               },
-              onProgress: (frame) => hub.progress(reqId, frame.done, frame.total),
-              onPrefix: (frame) => hub.prefix(reqId, frame),
+              onProgress: (frame) => {
+                if (!finished) hub.progress(reqId, frame.done, frame.total);
+              },
+              onPrefix: (frame) => {
+                if (!finished) hub.prefix(reqId, frame);
+              },
               onDone: (frame) => finish(frame),
               onError: (frame) => fail(frame),
             },
@@ -697,6 +887,7 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
       cancel() {
         if (!finished) {
           finished = true;
+          slots.markCancelling(reqId);
           activeEngine.cancel(reqId);
           hub.fail(reqId, "client_cancelled");
         }
@@ -729,6 +920,7 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
     reqId: string,
     signal: AbortSignal,
     extraHeaders: Record<string, string>,
+    release: () => void,
   ): Promise<Response> {
     const parser = new Qwen4StreamParser({
       thinking: prepared.thinking,
@@ -775,6 +967,7 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
       };
 
       const onAbort = (): void => {
+        slots.markCancelling(reqId);
         activeEngine.cancel(reqId);
         hub.fail(reqId, "client_cancelled");
         settle({
@@ -812,6 +1005,7 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
         },
         {
           onToken: (frame) => {
+            if (settled) return;
             completionTokens += frame.n_tokens ?? 1;
             hub.token(reqId, {
               n: frame.n_tokens ?? 1,
@@ -822,9 +1016,15 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
             });
             absorb(parser.feed(frame.text));
           },
-          onProgress: (frame) => hub.progress(reqId, frame.done, frame.total),
-          onPrefix: (frame) => hub.prefix(reqId, frame),
+          onProgress: (frame) => {
+            if (!settled) hub.progress(reqId, frame.done, frame.total);
+          },
+          onPrefix: (frame) => {
+            if (!settled) hub.prefix(reqId, frame);
+          },
           onDone: (done) => {
+            release();
+            if (settled) return;
             absorb(parser.finish());
             reasoning = unescapeControlTokensIn(reasoning, controlTokens);
             content = unescapeControlTokensIn(content, controlTokens);
@@ -847,6 +1047,8 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
               });
           },
           onError: (frame) => {
+            release();
+            if (settled) return;
             hub.fail(reqId, frame.code);
             settle({
               ok: false,
@@ -1082,6 +1284,23 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
           return respond(json(state));
         }
 
+        if (url.pathname === "/control/queue" && req.method === "GET") {
+          return respond(json({ depth: slots.depth, busy: slots.busy, items: slots.snapshot() }));
+        }
+
+        if (url.pathname === "/control/queue/cancel" && req.method === "POST") {
+          let id = "";
+          try {
+            const body = (await req.json()) as { id?: unknown } | null;
+            if (body !== null && typeof body.id === "string") id = body.id;
+          } catch {
+            // fall through to invalid_request below
+          }
+          if (id === "") throw new HttpError(400, "invalid_request", "id is required");
+          const cancelled = slots.cancelQueued(id);
+          return respond(json({ ok: cancelled, cancelled, id }));
+        }
+
         if (url.pathname === "/control/cache" && req.method === "POST") {
           let action = "";
           let slot: number | undefined;
@@ -1123,11 +1342,32 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
               `action must be one of ${[...CACHE_ACTIONS].join(", ")}`,
             );
           }
-          if (hub.activeCount > 0) {
+          // Read-only and disk-only (`.qkv`) actions are safe during a
+          // generation; RAM-slot and live-state mutations are not.
+          const diskOnly =
+            action === "state" ||
+            action === "prune" ||
+            action === "purge" ||
+            action === "policy" ||
+            ((action === "pin" || action === "unpin" || action === "drop") && id !== undefined);
+          const busy = slots.busy || slots.depth > 0 || hub.activeCount > 0;
+          if (!diskOnly && busy) {
             throw new HttpError(
               409,
               "engine_busy",
-              "snapshot control is idle-only; wait for the current request to finish",
+              "this cache action mutates live/RAM state; wait for the queue to drain",
+            );
+          }
+          if (busy) {
+            // The engine services control commands only between requests, so a
+            // disk-only action can be enqueued without blocking this HTTP call on
+            // a long generation. Its ack updates the hub when it finally runs.
+            void engine.cache(action as CacheAction, slot, id, policy).catch(() => {});
+            const cached = hub.cacheView();
+            return respond(
+              json(cached === null
+                ? { op: "cache_state", ok: true, action, queued: true }
+                : { ...cached, queued: true }),
             );
           }
           const state = await engine.cache(action as CacheAction, slot, id, policy);
@@ -1242,6 +1482,7 @@ export async function createGateway(config: GatewayConfig = {}): Promise<Gateway
     hw,
     debug,
     control,
+    queue: slots,
     async stop() {
       clearInterval(telemetryInterval);
       hw?.stop();

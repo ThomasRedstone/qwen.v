@@ -1,5 +1,6 @@
 module uds
 
+import json2
 import net.unix
 import os
 import time
@@ -95,6 +96,90 @@ fn test_real_tokenizer_if_present() ! {
 		out2 += b2.feed(d.decode_id(u32(id))).bytestr()
 	}
 	assert out2 == 'héllo 世界 🚀 <think>reason</think>'
+}
+
+fn test_large_generate_frame_decodes() ! {
+	mut ids := []u32{len: 30512}
+	for i in 0 .. ids.len {
+		ids[i] = u32(i * 7 + 1)
+	}
+	frame := WireFrame{
+		op:                'generate'
+		req_id:            'req_large'
+		prompt:            'x'.repeat(120000)
+		prompt_ids:        ids
+		snapshot_at:       3814
+		temperature:       0.7
+		top_p:             0.95
+		top_k:             20
+		max_tokens:        2048
+		stop:              ['<|im_end|>']
+		preserve_thinking: true
+		protocol:          1
+	}
+	enc := json2.encode(frame)
+	assert enc.len > 300_000
+	back := json2.decode[WireFrame](enc)!
+	assert back.req_id == 'req_large'
+	assert back.prompt_ids.len == 30512
+	assert back.prompt.len == 120000
+	assert back.max_tokens == 2048
+	assert back.prompt_ids[30511] == ids[30511]
+}
+
+fn test_large_generate_frame_over_socket() ! {
+	write_test_tokenizer()!
+	defer {
+		os.rm(test_tokenizer) or {}
+		os.rm(test_socket) or {}
+	}
+	mut s := new_server(Config{
+		socket_path:    test_socket
+		tokenizer_path: test_tokenizer
+		meta:           Meta{
+			model_id:       'qwen4-test'
+			quant:          'Q4_0'
+			max_ctx:        32768
+			engine_version: 'test'
+		}
+	})!
+	defer {
+		s.stop()
+	}
+	time.sleep(50 * time.millisecond)
+	mut c := unix.connect_stream(test_socket)!
+	defer {
+		c.close() or {}
+	}
+	_ := read_line(mut c)
+
+	mut ids := []u32{len: 30512}
+	for i in 0 .. ids.len {
+		ids[i] = u32(i * 3 + 2)
+	}
+	frame := WireFrame{
+		op:                'generate'
+		req_id:            'req_big'
+		prompt:            'y'.repeat(120000)
+		prompt_ids:        ids
+		snapshot_at:       3814
+		temperature:       0.7
+		top_p:             0.95
+		top_k:             20
+		max_tokens:        2048
+		stop:              ['<|im_end|>']
+		preserve_thinking: true
+		protocol:          1
+	}
+	enc := json2.encode(frame)
+	assert enc.len > 250_000
+	c.write_string(enc + '\n')!
+
+	event := s.next_event() or { panic('no request event') }
+	assert event.kind == .request
+	assert event.req.req_id == 'req_big'
+	assert event.req.prompt_ids.len == 30512
+	assert event.req.prompt_ids[30511] == ids[30511]
 }
 
 fn test_cache_command_roundtrip() ! {

@@ -12,6 +12,7 @@
 module main
 
 import math
+import os
 import prefix
 import uds
 
@@ -82,6 +83,9 @@ pub mut:
 	index   prefix.Index
 	cached  []u32
 	snaps   [prefix.max_snapshots]PrefixSnapshot
+	// Skip snapshots below this many tokens so tiny auxiliary requests (e.g.
+	// thread titles) don't churn the two RAM slots or write junk .qkv files.
+	min_snap_tokens int
 	// Disk warm tier (see kv_disk.v).
 	disk_dir             string
 	disk_fp              string
@@ -105,6 +109,8 @@ mut:
 	lcp      int
 	restored bool
 	reset    bool
+	// Match tier: 'exact' | 'ram' | 'disk' | 'cold'.
+	source   string
 }
 
 /// Structured version of the `prefix:` log line, sent to the gateway before
@@ -144,6 +150,7 @@ fn prefix_info(c &PrefixCache, plan PrefixPlan, prompt_len int, snap_at int,
 		snapshot_count: count
 		slot_count:     prefix.max_snapshots
 		budget_bytes:   snapshot_region_bytes(c.sizes) * u64(prefix.max_snapshots)
+		source:         plan.source
 	}
 }
 
@@ -214,6 +221,10 @@ fn (mut c PrefixCache) init(capacity int, sizes PrefixSizes) ! {
 	}
 	c.sizes = sizes
 	c.cached = []u32{cap: capacity}
+	c.min_snap_tokens = (os.getenv_opt('QWEN4_KV_MIN_SNAP_TOKENS') or { '2048' }).int()
+	if c.min_snap_tokens < 0 {
+		c.min_snap_tokens = 0
+	}
 	c.enabled = true
 	total := snapshot_region_bytes(sizes)
 	println('prefix cache: lazy ${prefix.max_snapshots} slots, up to ${total * u64(prefix.max_snapshots) / 1048576} MiB')
@@ -374,7 +385,8 @@ fn (mut m Model) clear_prefix_cache() {
 	}
 }
 
-/// Capture the current live token sequence (idle only).
+/// Capture the current live token sequence (idle only). Manual capture bypasses
+/// the tiny-request threshold so an explicit SAVE always produces a snapshot.
 fn (mut m Model) cache_snapshot_current() ! {
 	if m.prefix.cached.len == 0 || m.pos != m.prefix.cached.len {
 		return error('no live prefix to snapshot (pos=${m.pos}, cached=${m.prefix.cached.len})')
@@ -382,7 +394,7 @@ fn (mut m Model) cache_snapshot_current() ! {
 	if prefix_snapshot_has(&m.prefix, m.pos, false, m.prefix.cached) {
 		return
 	}
-	m.take_prefix_snapshot(m.pos, false, m.prefix.cached)!
+	m.take_prefix_snapshot_manual(m.pos, false, m.prefix.cached)!
 }
 
 /// Restore a snapshot into live state and make its token prefix the live cache.
@@ -467,9 +479,22 @@ fn prefix_snapshot_has(c &PrefixCache, pos int, system bool, tokens []u32) bool 
 	return false
 }
 
-/// Capture every recurrent byte that cannot be reconstructed by re-prefilling.
+// Automatic capture: skip tiny requests so auxiliary calls don't churn slots.
 fn (mut m Model) take_prefix_snapshot(pos int, system bool, tokens []u32) ! {
+	m.take_prefix_snapshot_internal(pos, system, tokens, false)!
+}
+
+// Explicit capture (HUD SAVE SNAPSHOT): always honor the request.
+fn (mut m Model) take_prefix_snapshot_manual(pos int, system bool, tokens []u32) ! {
+	m.take_prefix_snapshot_internal(pos, system, tokens, true)!
+}
+
+/// Capture every recurrent byte that cannot be reconstructed by re-prefilling.
+fn (mut m Model) take_prefix_snapshot_internal(pos int, system bool, tokens []u32, force bool) ! {
 	if !m.prefix.enabled || pos <= 0 || pos > m.arena.plan.ctx {
+		return
+	}
+	if !force && m.prefix.min_snap_tokens > 0 && pos < m.prefix.min_snap_tokens {
 		return
 	}
 	if tokens.len < pos {
@@ -567,6 +592,7 @@ fn (mut m Model) prepare_prefix(new_ids []u32) !PrefixPlan {
 	if cache_current && lcp == m.prefix.cached.len && new_ids.len > m.prefix.cached.len {
 		plan.start = m.prefix.cached.len
 		plan.hit = plan.start
+		plan.source = 'exact'
 		return plan
 	}
 
@@ -583,6 +609,7 @@ fn (mut m Model) prepare_prefix(new_ids []u32) !PrefixPlan {
 		plan.start = m.prefix.snaps[slot].pos
 		plan.hit = plan.start
 		plan.restored = true
+		plan.source = 'ram'
 		return plan
 	}
 	// No RAM snapshot matched: try the warm tier. A hit here is the difference
@@ -597,12 +624,17 @@ fn (mut m Model) prepare_prefix(new_ids []u32) !PrefixPlan {
 			plan.hit = pos
 			plan.lcp = pos
 			plan.restored = true
+			plan.source = 'disk'
 			return plan
 		}
+	}
+	if m.prefix.disk_enabled && m.prefix.disk_entries.len > 0 {
+		println('prefix: disk no match (${m.prefix.disk_diagnose(new_ids)})')
 	}
 
 	m.reset_session()!
 	plan.reset = true
+	plan.source = 'cold'
 	return plan
 }
 
