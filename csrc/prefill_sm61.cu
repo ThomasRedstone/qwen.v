@@ -24,16 +24,16 @@
 #include "common_sm61.cuh"
 #include "api.h"
 
-#define PF_M_TILE 4        /* tokens per warp in the batched gemms */
-#define PF_M_TILE_Q3K 8    /* tokens per warp for the Q3_K gemm (max tile) */
+#define PF_M_TILE 8        /* tokens per warp in the batched gemms */
+#define PF_M_TILE_Q3K 16   /* tokens per warp for the Q3_K gemm (max tile) */
 #define PF_Q8K_BYTES 292u  /* float d + 256 i8 + 16 i16 */
 
-// ---- Q4_0 SoA dot with a caller-preloaded int4 (reused across M_TILE tokens) --
-// Body identical to q4_dot32_soa() in common_sm61.cuh; splitting the load out
-// lets one LDG.128 feed 4 tokens instead of 4 loads of the same address.
-__device__ __forceinline__ int q4_dot32_soa_v(const int4 v, const int8_t *q8) {
+// Unpack one 32-weight Q4_0 int4 block into the 8 int32 words consumed by
+// __dp4a. The unpack is identical to q4_dot32_soa() in common_sm61.cuh, but
+// hoisted out of the token loop so it runs once per block instead of once per
+// token.
+__device__ __forceinline__ void q4_unpack_soa(const int4 v, int wv[8]) {
     const uint32_t bb[4] = {(uint32_t)v.x, (uint32_t)v.y, (uint32_t)v.z, (uint32_t)v.w};
-    int s = 0;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         int w = 0;
@@ -45,13 +45,12 @@ __device__ __forceinline__ int q4_dot32_soa_v(const int4 v, const int8_t *q8) {
             const int nib = (idx < 16) ? (byte & 0x0F) : (byte >> 4);
             w |= ((nib - 8) & 0xFF) << (8 * k);
         }
-        s = __dp4a(w, q8_word(q8, i * 4), s);
+        wv[i] = w;
     }
-    return s;
 }
 
 // grid = (ceil(n_out / warps_per_block), ceil(n_tok / PF_M_TILE)), block = 256.
-extern "C" __global__ void __launch_bounds__(256, 2)
+extern "C" __global__ void __launch_bounds__(256, 3)
 qwen4_gemm_q4_0_soa(const uint8_t *__restrict__ w,
                     const int8_t *__restrict__ q8,
                     const float *__restrict__ d8,
@@ -69,18 +68,25 @@ qwen4_gemm_q4_0_soa(const uint8_t *__restrict__ w,
     const uint16_t *dp_r =
         reinterpret_cast<const uint16_t *>(w + (size_t)n_out * qs_row) + (size_t)r * nb;
 
-    float acc[PF_M_TILE] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[PF_M_TILE];
+#pragma unroll
+    for (int m = 0; m < PF_M_TILE; ++m) acc[m] = 0.0f;
 
     for (int b = lane; b < nb; b += 32) {
         const int4 v = __ldg(reinterpret_cast<const int4 *>(qs_r + (size_t)b * 16));
         const float wd = q4_scale_soa(dp_r + b);
+        int wv[8];
+        q4_unpack_soa(v, wv);
 #pragma unroll
         for (int m = 0; m < PF_M_TILE; ++m) {
             const int t = t0 + m;
             if (t >= n_tok) continue;
             const int8_t *qb = q8 + (size_t)t * n_in + (b << 5);
             const float xd = d8[(size_t)t * nb + b];
-            acc[m] += (float)q4_dot32_soa_v(v, qb) * wd * xd;
+            int s = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) s = __dp4a(wv[i], q8_word(qb, i * 4), s);
+            acc[m] += (float)s * wd * xd;
         }
     }
 #pragma unroll
@@ -213,7 +219,7 @@ __device__ __forceinline__ int q3k_scale_pick(uint32_t a0, uint32_t a1, uint32_t
 //
 // Each warp stages the 110-byte block_q3_K for its row into a 112-byte shared
 // tile *once* per super-block and then reuses the unpacked weights across every
-// token in the tile (up to 8). A lane owns 4 weights in sub-block s0 = lane>>2
+// token in the tile (up to 16). A lane owns 4 weights in sub-block s0 = lane>>2
 // and the 4 aligned weights in s1 = s0 + 8; both halves share the same qs byte
 // window (32B apart) and the same hmask bytes (bits c and c+4). Consecutive
 // 4-weight groups land as one int32, so `dp4a` consumes them directly; the
@@ -221,7 +227,7 @@ __device__ __forceinline__ int q3k_scale_pick(uint32_t a0, uint32_t a1, uint32_t
 //
 // in_idx : gather row into xq8k (NULL == identity).
 // scatter: 0 -> y[t*n_out + r] = acc;  1 -> y[out_idx[t]*n_out + r] += out_w[t]*acc.
-extern "C" __global__ void __launch_bounds__(256, 2)
+extern "C" __global__ void __launch_bounds__(256, 3)
 qwen4_gemm_q3k(const uint8_t *__restrict__ w,      // [n_out][nb] block_q3_K (110 B)
                const uint8_t *__restrict__ xq8k,   // [rows][nb] block_q8_K (292 B)
                const int *__restrict__ in_idx,     // [n_tok] or NULL
@@ -237,6 +243,7 @@ qwen4_gemm_q3k(const uint8_t *__restrict__ w,      // [n_out][nb] block_q3_K (11
     const int t0 = blockIdx.y * PF_M_TILE_Q3K;
 
     __shared__ __align__(16) uint8_t smem[8][8][112]; // [warp][super-block][112 B]
+    __shared__ uint32_t srow[8][PF_M_TILE_Q3K];       // [warp][token] gather rows
     uint8_t (*wsm)[112] = smem[warp];
 
     const uint8_t *wrow = w + (size_t)r * nb * 110;
@@ -253,6 +260,13 @@ qwen4_gemm_q3k(const uint8_t *__restrict__ w,      // [n_out][nb] block_q3_K (11
 
     int tcount = n_tok - t0;
     if (tcount > PF_M_TILE_Q3K) tcount = PF_M_TILE_Q3K;
+
+    // Row indices stay in shared memory (0 registers): hoisting BM 64-bit
+    // xq_row pointers into registers would spill at BM=16 on sm_61.
+    if (tcount > 1 && lane < tcount) {
+        const int tok = t0 + lane;
+        srow[warp][lane] = (uint32_t)(in_idx ? in_idx[tok] : tok);
+    }
 
     float fsum[PF_M_TILE_Q3K];
 #pragma unroll
@@ -306,6 +320,7 @@ qwen4_gemm_q3k(const uint8_t *__restrict__ w,      // [n_out][nb] block_q3_K (11
         return;
     }
 
+    const size_t row_stride = (size_t)nb * PF_Q8K_BYTES;
     for (int k = 0; k < nb; ++k) {
         const uint8_t *blk = wsm[k];
         uint32_t sa0, sa1, sa2, sa3;
@@ -324,13 +339,12 @@ qwen4_gemm_q3k(const uint8_t *__restrict__ w,      // [n_out][nb] block_q3_K (11
         // u in [0..7] -> signed (u-4) in [-4..3], no cross-byte borrow.
         const int w0 = (int)(((u0 | 0x80808080u) - 0x04040404u) ^ 0x80808080u);
         const int w1 = (int)(((u1 | 0x80808080u) - 0x04040404u) ^ 0x80808080u);
+        const size_t k_off = (size_t)k * PF_Q8K_BYTES;
 
 #pragma unroll
         for (int t = 0; t < PF_M_TILE_Q3K; ++t) {
             if (t < tcount) {
-                const int tok = t0 + t;
-                const int row = in_idx ? in_idx[tok] : tok;
-                const uint8_t *xb = xq8k + ((size_t)row * nb + k) * PF_Q8K_BYTES;
+                const uint8_t *xb = xq8k + (size_t)srow[warp][t] * row_stride + k_off;
                 const float xd = *reinterpret_cast<const float *>(xb);
                 const int8_t *xq = reinterpret_cast<const int8_t *>(xb + 4);
                 const int a0 = *reinterpret_cast<const int *>(xq + xoff);

@@ -829,7 +829,7 @@ static int prefill() {
         CK(cudaMemcpy(dw, W.data(), W.size(), cudaMemcpyHostToDevice));
         CK(cudaMemcpy(dq8, q8.data(), q8.size(), cudaMemcpyHostToDevice));
         CK(cudaMemcpy(dd8, d8.data(), d8.size() * 4, cudaMemcpyHostToDevice));
-        qwen4_gemm_q4_0_soa<<<dim3((NOUT + 7) / 8, (NT + 3) / 4), 256>>>(dw, dq8, dd8, NT, NIN, NOUT, dy);
+        qwen4_gemm_q4_0_soa<<<dim3((NOUT + 7) / 8, (NT + PF_M_TILE - 1) / PF_M_TILE), 256>>>(dw, dq8, dd8, NT, NIN, NOUT, dy);
         CK(cudaDeviceSynchronize());
         std::vector<float> y((size_t)NT * NOUT);
         CK(cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost));
@@ -874,7 +874,7 @@ static int prefill() {
         int *d_in; CK(cudaMalloc(&d_in, NT * 4)); CK(cudaMemcpy(d_in, in_idx.data(), NT * 4, cudaMemcpyHostToDevice));
         const int ROWSOUT = ROWS;
         CK(cudaMalloc(&dY, (size_t)ROWSOUT * NOUT * 4));
-        qwen4_gemm_q3k<<<dim3((NOUT + 7) / 8, (NT + 7) / 8), 256>>>(dW, dX, d_in, nullptr, nullptr, NT, NIN, NOUT, dY, 0);
+        qwen4_gemm_q3k<<<dim3((NOUT + 7) / 8, (NT + PF_M_TILE_Q3K - 1) / PF_M_TILE_Q3K), 256>>>(dW, dX, d_in, nullptr, nullptr, NT, NIN, NOUT, dY, 0);
         CK(cudaDeviceSynchronize());
         std::vector<float> y((size_t)NT * NOUT); CK(cudaMemcpy(y.data(), dY, y.size() * 4, cudaMemcpyDeviceToHost));
         std::vector<double> ref(y.size());
@@ -895,7 +895,7 @@ static int prefill() {
         CK(cudaMemcpy(d_o, out_idx.data(), NT * 4, cudaMemcpyHostToDevice));
         CK(cudaMemcpy(d_w, ow.data(), NT * 4, cudaMemcpyHostToDevice));
         CK(cudaMemset(dY, 0, (size_t)ROWSOUT * NOUT * 4));
-        qwen4_gemm_q3k<<<dim3((NOUT + 7) / 8, (NT + 7) / 8), 256>>>(dW, dX, nullptr, d_o, d_w, NT, NIN, NOUT, dY, 1);
+        qwen4_gemm_q3k<<<dim3((NOUT + 7) / 8, (NT + PF_M_TILE_Q3K - 1) / PF_M_TILE_Q3K), 256>>>(dW, dX, nullptr, d_o, d_w, NT, NIN, NOUT, dY, 1);
         CK(cudaDeviceSynchronize());
         std::vector<float> ys((size_t)ROWSOUT * NOUT); CK(cudaMemcpy(ys.data(), dY, ys.size() * 4, cudaMemcpyDeviceToHost));
         std::vector<double> refs(ys.size(), 0.0);
@@ -1356,7 +1356,8 @@ static void q3kbench() {
            "m_tok", "gate_us", "up_us", "swiglu_us", "down_us", "chain_us", "GB/s");
     for (int mi = 0; mi < 4; ++mi) {
         const int M = MTS[mi];
-        const dim3 gg((DFF + 7) / 8, (M + 7) / 8), dg((D + 7) / 8, (M + 7) / 8);
+        const dim3 gg((DFF + 7) / 8, (M + PF_M_TILE_Q3K - 1) / PF_M_TILE_Q3K),
+                   dg((D + 7) / 8, (M + PF_M_TILE_Q3K - 1) / PF_M_TILE_Q3K);
         const dim3 sg(DFF / 256, M);
         for (int rep = 0; rep < 5; ++rep) {  /* warm-up */
             qwen4_gemm_q3k<<<gg, 256>>>(dW, dX, d_in, nullptr, nullptr, M, D, DFF, dG, 0);

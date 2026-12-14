@@ -2052,7 +2052,7 @@ const pf_dbytes = u64(d_model * 4)
 
 @[inline]
 fn (m &Model) pf_gemm(w u64, q8 u64, d8 u64, ntok int, n_in int, n_out int, y u64) ! {
-	m.kt.qwen4_gemm_q4_0_soa(m.drv, u32(cdiv(n_out, 8)), u32(cdiv(ntok, 4)), 1, 256, 1, 1, 0,
+	m.kt.qwen4_gemm_q4_0_soa(m.drv, u32(cdiv(n_out, 8)), u32(cdiv(ntok, 8)), 1, 256, 1, 1, 0,
 		m.compute, w, q8, d8, ntok, n_in, n_out, y)!
 }
 
@@ -2537,7 +2537,7 @@ fn (mut m Model) pf_moe_gpu_fill(l int, n int, layer_exp u64, packets_host voidp
 // launch shape must match the decode path so prefill stays bit-comparable.
 fn (mut m Model) pf_expert_gemms(wb u64, gu u64, cnt int, tokp u64, wp u64) ! {
 	pv := m.arena.prefill
-	gy := u32(cdiv(cnt, 8))
+	gy := u32(cdiv(cnt, 16))
 	m.kt.qwen4_gemm_q3k(m.drv, u32(cdiv(d_ff, 8)), gy, 1, 256, 1, 1, 0, m.compute, wb,
 		pv.x_q8k, tokp, u64(0), u64(0), cnt, d_model, d_ff, pv.gate_out, 0)!
 	m.kt.qwen4_gemm_q3k(m.drv, u32(cdiv(d_ff, 8)), gy, 1, 256, 1, 1, 0, m.compute, wb + gu,
