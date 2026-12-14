@@ -394,4 +394,71 @@ QW4_KERNEL void qwen4_zero_f32(float *y, int n);
  * loads cannot be elided; the store is data-dependent and never taken. */
 QW4_KERNEL void qwen4_stream_bw(const void *p, int n4, unsigned *sink);
 
+/* ---- B6c prefill micro-chunk batching ---------------------------------- */
+
+// HyperConnection batch variants (bit-identical to the per-token kernels).
+QW4_KERNEL void qwen4_hc_norm_quant_batch(const float *x, const float *w,
+                                          float *y, int8_t *q, float *d,
+                                          int n_tok, int n_groups, int group,
+                                          float eps);
+QW4_KERNEL void qwen4_hc_down_batch(const uint8_t *w, const int8_t *q8,
+                                    const float *d8, int n_in, int n_out,
+                                    int n_tok, float *bn);
+QW4_KERNEL void qwen4_hc_inject_batch(const uint8_t *w, const int8_t *q8,
+                                      const float *d8, float *inj, int n,
+                                      int streams, int n_tok);
+QW4_KERNEL void qwen4_hc_up_batch(const uint8_t *w, const int8_t *q8,
+                                  const float *d8, int n_in, int n_out,
+                                  int n_tok, float *y);
+QW4_KERNEL void qwen4_hc_reduce_batch(const float *u, const float *xn,
+                                      float *mixed, int d, int streams,
+                                      int n_tok);
+QW4_KERNEL void qwen4_hc_post_batch(float *h, const float *inj,
+                                    const float *y, int d, int streams,
+                                    int n_tok);
+
+// GDN batch variants: conv/l2norm/gates + tiled recurrence + norm/gate.
+QW4_KERNEL void qwen4_conv_step_batch(float *ring, const float *w,
+                                      const float *x, float *y, int n_tok,
+                                      int nch, int k);
+QW4_KERNEL void qwen4_gdn_l2norm_batch(float *qkv, int keydim, int n_tok,
+                                       int qkv_stride, int n_heads,
+                                       int head_dim, float eps);
+QW4_KERNEL void qwen4_gdn_gates_batch(const float *a, const float *b,
+                                      const float *a_log,
+                                      const float *dt_bias, float *decay,
+                                      float *beta, int n_tok, int n);
+QW4_KERNEL void qwen4_gdn_step_batch_v2(float *S, const float *q,
+                                        const float *k, const float *v,
+                                        int t_stride, const float *decay,
+                                        const float *beta, float *out,
+                                        int bn);
+QW4_KERNEL void qwen4_gdn_norm_gate_batch(float *o, const float *z,
+                                          const float *norm_w, int bn,
+                                          float eps);
+
+// Router batch variants.
+QW4_KERNEL void qwen4_router_quant_pkt_batch(const float *x,
+                                             uint8_t *packets, int n_tok);
+QW4_KERNEL void qwen4_router_score_batch(const uint8_t *packets,
+                                         const uint8_t *w_router,
+                                         float *logits, int n_tok);
+QW4_KERNEL void qwen4_router_top8_batch(const float *logits,
+                                        uint8_t *packets, int n_tok);
+
+// PLE batch variants + generic batched grouped RMSNorm.
+QW4_KERNEL void qwen4_rmsnorm_grouped_batch(const float *x, const float *w,
+                                            float *y, int n_groups, int group,
+                                            float eps, int n_tok,
+                                            int x_stride, int y_stride);
+QW4_KERNEL void qwen4_ple_gate_batch(const float *key, const float *query,
+                                     const float *value, float *gated, int d,
+                                     int n_tok, int key_stride, int val_stride);
+QW4_KERNEL void qwen4_ple_conv_batch(const float *x, const float *w,
+                                     float *state, float *y, int n_tok,
+                                     int channels);
+QW4_KERNEL void qwen4_ple_unpack_q8_batch(const uint8_t *packets, int8_t *q8,
+                                          float *d8, int n_tok, int pkt_bytes,
+                                          int n);
+
 #endif /* QWEN4_API_H */

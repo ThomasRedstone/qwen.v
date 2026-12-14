@@ -184,3 +184,149 @@ qwen4_router_top8(const float *__restrict__ logits, MoeDispatchPacket *__restric
             pkt->weight[k] = __expf(lg[pkt->expert_id[k]] - mx) / sum;
     }
 }
+
+// ------------------------------------------------------- B6c batched router
+// Three launches cover a whole prefill buffer instead of 2 per token:
+// quantise all packets, score every expert for every token, then top-8 per
+// token. Each body is the exact per-token kernel arithmetic.
+extern "C" __global__ void __launch_bounds__(256, 3)
+qwen4_router_quant_pkt_batch(const float *__restrict__ x,
+                             uint8_t *__restrict__ packets, int n_tok) {
+    const int D = QWEN4_D_MODEL;
+    const int nb = D >> 5;
+    const int tok = blockIdx.x;
+    if (tok >= n_tok) return;
+    const int t = threadIdx.x;
+    __shared__ int8_t q8[QWEN4_D_MODEL];
+    __shared__ float d8[QWEN4_D_MODEL / 32u];
+    __shared__ float s8[QWEN4_D_MODEL / 32u];
+
+    const float *xt = x + (size_t)tok * D;
+    for (int b = t; b < nb; b += blockDim.x) {
+        const float *xb = xt + (size_t)b * 32;
+        float amax = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            const float a = fabsf(xb[j]);
+            if (a > amax) amax = a;
+        }
+        if (amax == 0.0f) {
+            d8[b] = 0.0f; s8[b] = 0.0f;
+            for (int j = 0; j < 32; ++j) q8[(size_t)b * 32 + j] = 0;
+            continue;
+        }
+        const float d = amax / 127.0f;
+        const float id = 127.0f / amax;
+        int isum = 0;
+        for (int j = 0; j < 32; ++j) {
+            int v = __float2int_rn(xb[j] * id);
+            v = v > 127 ? 127 : (v < -128 ? -128 : v);
+            q8[(size_t)b * 32 + j] = (int8_t)v;
+            isum += v;
+        }
+        d8[b] = d;
+        s8[b] = d * (float)isum;
+    }
+    __syncthreads();
+
+    MoeDispatchPacket *pkt = reinterpret_cast<MoeDispatchPacket *>(
+        packets + (size_t)tok * QWEN4_MOE_PACKET_BYTES);
+    for (int i = t; i < D; i += blockDim.x) pkt->x_q8[i] = q8[i];
+    for (int b = t; b < nb; b += blockDim.x) {
+        pkt->d8[b] = d8[b];
+        pkt->s8[b] = s8[b];
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 3)
+qwen4_router_score_batch(const uint8_t *__restrict__ packets,
+                         const uint8_t *__restrict__ w_router,
+                         float *__restrict__ logits, int n_tok) {
+    const int D = QWEN4_D_MODEL;
+    const int nb = D >> 5;
+    const int tok = blockIdx.y;
+    if (tok >= n_tok) return;
+    const int t = threadIdx.x;
+    __shared__ int8_t q8[QWEN4_D_MODEL];
+    __shared__ float d8[QWEN4_D_MODEL / 32u];
+    const MoeDispatchPacket *pkt = reinterpret_cast<const MoeDispatchPacket *>(
+        packets + (size_t)tok * QWEN4_MOE_PACKET_BYTES);
+    for (int i = t; i < D; i += blockDim.x) q8[i] = pkt->x_q8[i];
+    for (int b = t; b < nb; b += blockDim.x) d8[b] = pkt->d8[b];
+    __syncthreads();
+
+    const int warp = t >> 5, lane = t & 31;
+    const int rl = lane & 7;
+    const int rw = lane >> 3;
+    const int row = blockIdx.x * 32 + warp * 4 + rw;
+    const bool valid = row < QWEN4_N_EXPERTS;
+    const int r = valid ? row : 0;
+    const uint8_t *qs = w_router + (size_t)r * (size_t)D;
+    const uint16_t *dp = reinterpret_cast<const uint16_t *>(
+                             w_router + (size_t)QWEN4_N_EXPERTS * (size_t)D) +
+                         (size_t)r * nb;
+    float acc = 0.0f;
+    for (int b = rl; b < nb; b += 8) {
+        const int s = q8_soa_dot32(qs + (size_t)b * 32, q8 + ((size_t)b << 5));
+        acc += (float)s * __half2float(__ushort_as_half(dp[b])) * d8[b];
+    }
+    acc += __shfl_down_sync(0xffffffffu, acc, 4, 8);
+    acc += __shfl_down_sync(0xffffffffu, acc, 2, 8);
+    acc += __shfl_down_sync(0xffffffffu, acc, 1, 8);
+    if (valid && rl == 0) logits[(size_t)tok * QWEN4_N_EXPERTS + row] = acc;
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4)
+qwen4_router_top8_batch(const float *__restrict__ logits,
+                        uint8_t *__restrict__ packets, int n_tok) {
+    const int tok = blockIdx.x;
+    if (tok >= n_tok) return;
+    __shared__ float lg[QWEN4_N_EXPERTS];
+    __shared__ float sv[8];
+    __shared__ int si[8];
+    __shared__ int ids[8];
+    const int t = threadIdx.x;
+    const float *lt = logits + (size_t)tok * QWEN4_N_EXPERTS;
+    MoeDispatchPacket *pkt = reinterpret_cast<MoeDispatchPacket *>(
+        packets + (size_t)tok * QWEN4_MOE_PACKET_BYTES);
+    lg[t] = lt[t];
+    __syncthreads();
+
+    float v = lg[t];
+    int vi = t;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        float bv = v;
+        int bi = vi;
+        warp_max_idx(bv, bi);
+        if ((t & 31) == 0) {
+            sv[t >> 5] = bv;
+            si[t >> 5] = bi;
+        }
+        __syncthreads();
+        if (t == 0) {
+            float best = sv[0];
+            int besti = si[0];
+            for (int w = 1; w < 8; ++w) {
+                if (sv[w] > best || (sv[w] == best && si[w] < besti)) {
+                    best = sv[w];
+                    besti = si[w];
+                }
+            }
+            ids[k] = besti;
+            si[0] = besti;
+        }
+        __syncthreads();
+        if (t == si[0]) v = -INFINITY;
+    }
+    if (t < 8) pkt->expert_id[t] = (uint16_t)ids[t];
+    __syncthreads();
+    if (t == 0) {
+        const float mx = lg[pkt->expert_id[0]];
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) sum += __expf(lg[pkt->expert_id[k]] - mx);
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+            pkt->weight[k] = __expf(lg[pkt->expert_id[k]] - mx) / sum;
+    }
+}

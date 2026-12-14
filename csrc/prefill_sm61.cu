@@ -706,3 +706,166 @@ qwen4_moe_combine(const float *__restrict__ y_shared,
     const float t = meta[1] ? (y_delta[i] + y_gpu[i]) : y_gpu[i];
     out[i] = y_shared[i] + t;
 }
+
+// ---------------------------------------------------------- B6c GDN batching
+//
+// Prefill GDN micro-chunk helpers. Each one is the exact single-token body
+// with a sequential token loop (conv/state) or a token grid dimension, keeping
+// the fp32 expression and reduction order identical.
+extern "C" __global__ void __launch_bounds__(256, 4)
+qwen4_conv_step_batch(float *__restrict__ ring, const float *__restrict__ w,
+                      const float *__restrict__ x, float *__restrict__ y,
+                      int n_tok, int nch, int k) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= nch) return;
+    float *r = ring + (size_t)c * (k - 1);
+    const float *wc = w + (size_t)c * k;
+    for (int tt = 0; tt < n_tok; ++tt) {
+        const float xc = x[(size_t)tt * nch + c];
+        float a = xc * wc[k - 1];
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            if (j < k - 1) a += r[j] * wc[j];
+        }
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            if (j + 1 < k - 1) r[j] = r[j + 1];
+        }
+        r[k - 2] = xc;
+        y[(size_t)tt * nch + c] = a / (1.0f + __expf(-a));
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 2)
+qwen4_gdn_l2norm_batch(float *__restrict__ qkv, int keydim, int n_tok,
+                       int qkv_stride, int n_heads, int head_dim, float eps) {
+    __shared__ float red[8];
+    const int g = blockIdx.x;
+    const int tok = blockIdx.y;
+    if (tok >= n_tok) return;
+    const int t = threadIdx.x;
+    float *qg = qkv + (size_t)tok * qkv_stride + (size_t)g * head_dim;
+    float *kg = qg + keydim;
+    float sq = warp_sum(qg[t] * qg[t]);
+    float sk = warp_sum(kg[t] * kg[t]);
+    if ((t & 31) == 0) {
+        red[t >> 5] = sq;
+        red[4 + (t >> 5)] = sk;
+    }
+    __syncthreads();
+    if (t == 0) {
+        float a = 0.0f, b = 0.0f;
+        for (int i = 0; i < (int)(blockDim.x >> 5); ++i) {
+            a += red[i];
+            b += red[4 + i];
+        }
+        red[0] = rsqrtf(a + eps) * rsqrtf((float)head_dim);
+        red[1] = rsqrtf(b + eps);
+    }
+    __syncthreads();
+    qg[t] = qg[t] * red[0];
+    kg[t] = kg[t] * red[1];
+}
+
+extern "C" __global__ void __launch_bounds__(32, 1)
+qwen4_gdn_gates_batch(const float *__restrict__ a, const float *__restrict__ b,
+                      const float *__restrict__ a_log,
+                      const float *__restrict__ dt_bias,
+                      float *__restrict__ decay, float *__restrict__ beta,
+                      int n_tok, int n) {
+    const int tok = blockIdx.x;
+    if (tok >= n_tok) return;
+    const int h = threadIdx.x;
+    if (h >= n) return;
+    const float av = a[(size_t)tok * n + h];
+    const float bv = b[(size_t)tok * n + h];
+    const float x = av + dt_bias[h];
+    const float sp = x > 20.0f ? x : log1pf(__expf(x));
+    const float g = -__expf(a_log[h]) * sp;
+    decay[(size_t)tok * n + h] = __expf(g);
+    beta[(size_t)tok * n + h] = 1.0f / (1.0f + __expf(-bv));
+}
+
+extern "C" __global__ void __launch_bounds__(256, 3)
+qwen4_gdn_step_batch_v2(float *__restrict__ S,
+                        const float *__restrict__ q,
+                        const float *__restrict__ k,
+                        const float *__restrict__ v,
+                        int t_stride,
+                        const float *__restrict__ decay,
+                        const float *__restrict__ beta,
+                        float *__restrict__ out, int bn) {
+    const int HV = QWEN4_GDN_HV, hd = QWEN4_GDN_HEAD_DIM;
+    const int hv = blockIdx.x;
+    const int tile = blockIdx.y;
+    const int hk = hv >> 1;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row0 = tile * 32 + warp * 4;
+
+    float4 s4[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int row = row0 + r;
+        s4[r] = __ldg(reinterpret_cast<const float4 *>(
+                    S + ((size_t)hv * hd + row) * hd) + lane);
+    }
+
+    for (int tt = 0; tt < bn; ++tt) {
+        const float *qh = q + (size_t)tt * t_stride + (size_t)hk * hd;
+        const float *kh = k + (size_t)tt * t_stride + (size_t)hk * hd;
+        const float *vt = v + (size_t)tt * t_stride + (size_t)hv * hd;
+        const float4 k4 = __ldg(reinterpret_cast<const float4 *>(kh) + lane);
+        const float4 q4 = __ldg(reinterpret_cast<const float4 *>(qh) + lane);
+        const float dec = decay[(size_t)tt * HV + hv];
+        const float bet = beta[(size_t)tt * HV + hv];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int row = row0 + r;
+            const float svr = __ldg(vt + row);
+            s4[r].x *= dec; s4[r].y *= dec; s4[r].z *= dec; s4[r].w *= dec;
+            float vhat = warp_sum_all(s4[r].x * k4.x + s4[r].y * k4.y +
+                                      s4[r].z * k4.z + s4[r].w * k4.w);
+            const float dv = bet * (svr - vhat);
+            s4[r].x += dv * k4.x; s4[r].y += dv * k4.y;
+            s4[r].z += dv * k4.z; s4[r].w += dv * k4.w;
+            const float ov = warp_sum_all(s4[r].x * q4.x + s4[r].y * q4.y +
+                                          s4[r].z * q4.z + s4[r].w * q4.w);
+            if (lane == 0)
+                out[((size_t)tt * HV + hv) * hd + row] = ov;
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int row = row0 + r;
+        reinterpret_cast<float4 *>(S + ((size_t)hv * hd + row) * hd)[lane] = s4[r];
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4)
+qwen4_gdn_norm_gate_batch(float *__restrict__ o, const float *__restrict__ z,
+                          const float *__restrict__ norm_w, int bn, float eps) {
+    const int hv = blockIdx.x;
+    const int tt = blockIdx.y;
+    if (tt >= bn) return;
+    const int hd = QWEN4_GDN_HEAD_DIM;
+    const int t = threadIdx.x;
+    __shared__ float red[8];
+    float *ot = o + ((size_t)tt * QWEN4_GDN_HV + hv) * hd;
+    const float *zt = z + ((size_t)tt * QWEN4_GDN_HV + hv) * hd;
+    float ss = (t < hd) ? ot[t] * ot[t] : 0.0f;
+    ss = warp_sum(ss);
+    if ((t & 31) == 0) red[t >> 5] = ss;
+    __syncthreads();
+    if (t == 0) {
+        float s = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) s += red[i];
+        red[0] = rsqrtf(s / (float)hd + eps);
+    }
+    __syncthreads();
+    if (t < hd)
+        ot[t] = ot[t] * red[0] * norm_w[t] * (1.0f / (1.0f + __expf(-zt[t])));
+}

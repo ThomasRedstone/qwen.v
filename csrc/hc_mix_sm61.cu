@@ -374,3 +374,175 @@ qwen4_hc_reduce_quant(const float *__restrict__ u, const float *__restrict__ xn,
     dq[boff] = db;
     sq[boff] = db * (float)isum;
 }
+
+// ------------------------------------------------------------- B6c batching
+//
+// Prefill micro-chunk variants of the HC chain above. One launch covers all
+// `bn` tokens instead of one launch per token; every kernel keeps the exact
+// fp32 expression and reduction order of its single-token counterpart so
+// prefill stays bit-identical to the per-token decode path.
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+qwen4_hc_norm_quant_batch(const float *__restrict__ x, const float *__restrict__ w,
+                          float *__restrict__ y, int8_t *__restrict__ q,
+                          float *__restrict__ d, int n_tok, int n_groups,
+                          int group, float eps) {
+    __shared__ float red[32];
+    const int tok = blockIdx.y;
+    if (tok >= n_tok) return;
+    const int g = blockIdx.x;
+    const int t = threadIdx.x;
+    const size_t token_elems = (size_t)n_groups * (size_t)group;
+    const float *xg = x + (size_t)tok * token_elems + (size_t)g * group;
+    float *yg = y + (size_t)tok * token_elems + (size_t)g * group;
+    const float *wg = w + (size_t)g * group;
+
+    float ss = 0.0f;
+    for (int i = t; i < group; i += blockDim.x) ss += xg[i] * xg[i];
+    ss = warp_sum(ss);
+    if ((t & 31) == 0) red[t >> 5] = ss;
+    __syncthreads();
+    if (t == 0) {
+        float sum = 0.0f;
+        for (int i = 0; i < (int)(blockDim.x >> 5); ++i) sum += red[i];
+        red[0] = rsqrtf(sum / (float)group + eps);
+    }
+    __syncthreads();
+    const float sc = red[0];
+    for (int i = t; i < group; i += blockDim.x) yg[i] = xg[i] * sc * (1.0f + wg[i]);
+    __syncthreads();
+
+    const int nb = group >> 5;
+    if (t >= nb) return;
+    const int boff = (tok * n_groups + g) * nb + t;
+    const float *xb = yg + (size_t)t * 32;
+    float amax = 0.0f;
+    for (int j = 0; j < 32; ++j) {
+        const float a = fabsf(xb[j]);
+        if (a > amax) amax = a;
+    }
+    if (amax == 0.0f) {
+        d[boff] = 0.0f;
+        for (int j = 0; j < 32; ++j) q[(size_t)boff * 32 + j] = 0;
+        return;
+    }
+    const float db = amax / 127.0f;
+    const float id = 127.0f / amax;
+    for (int j = 0; j < 32; ++j) {
+        int v = __float2int_rn(xb[j] * id);
+        v = v > 127 ? 127 : (v < -128 ? -128 : v);
+        q[(size_t)boff * 32 + j] = (int8_t)v;
+    }
+    d[boff] = db;
+}
+
+extern "C" __global__ void __launch_bounds__(256, 3)
+qwen4_hc_down_batch(const uint8_t *__restrict__ w,
+                    const int8_t *__restrict__ q8,
+                    const float *__restrict__ d8,
+                    int n_in, int n_out, int n_tok,
+                    float *__restrict__ bn) {
+    const int tok = blockIdx.y;
+    if (tok >= n_tok) return;
+    const int t = threadIdx.x;
+    const int rl = (t & 31) & 7;
+    const int rw = (t & 31) >> 3;
+    const int row = blockIdx.x * 32 + (t >> 5) * 4 + rw;
+    const int nb = n_in >> 5;
+    const int r = row < n_out ? row : 0;
+    const uint8_t *rowqs = w + (size_t)r * (size_t)nb * 16;
+    const uint16_t *rowd = reinterpret_cast<const uint16_t *>(
+                               w + (size_t)n_out * (size_t)nb * 16) +
+                           (size_t)r * nb;
+    const int8_t *q8t = q8 + (size_t)tok * n_in;
+    const float *d8t = d8 + (size_t)tok * nb;
+    const float acc = row_reduce8(q4_soa_row_part(rowqs, rowd, q8t, d8t, nb, rl));
+    if (row < n_out && rl == 0)
+        bn[(size_t)tok * n_out + row] = silu(acc / (float)QWEN4_HC_STREAMS);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+qwen4_hc_inject_batch(const uint8_t *__restrict__ w,
+                      const int8_t *__restrict__ q8,
+                      const float *__restrict__ d8,
+                      float *__restrict__ inj,
+                      int n, int streams, int n_tok) {
+    __shared__ float red[32];
+    const int tok = blockIdx.y;
+    if (tok >= n_tok) return;
+    const int s = blockIdx.x;
+    const int nb = n >> 5;
+    const int t = threadIdx.x;
+    const uint8_t *row = w + (size_t)s * (size_t)nb * 16;
+    const uint16_t *rowd = reinterpret_cast<const uint16_t *>(
+                               w + (size_t)streams * (size_t)nb * 16) +
+                           (size_t)s * nb;
+    const int8_t *q8t = q8 + (size_t)tok * n;
+    const float *d8t = d8 + (size_t)tok * nb;
+    float acc = 0.0f;
+    for (int b = t; b < nb; b += blockDim.x)
+        acc += (float)q4_dot32_soa(row + (size_t)b * 16, q8t + ((size_t)b << 5)) *
+               q4_scale_soa(rowd + b) * d8t[b];
+    acc = warp_sum(acc);
+    if ((t & 31) == 0) red[t >> 5] = acc;
+    __syncthreads();
+    if (t == 0) {
+        float sum = 0.0f;
+        for (int i = 0; i < (int)(blockDim.x >> 5); ++i) sum += red[i];
+        inj[(size_t)tok * streams + s] = 2.0f / (1.0f + __expf(-sum / (float)streams));
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 3)
+qwen4_hc_up_batch(const uint8_t *__restrict__ w,
+                  const int8_t *__restrict__ q8,
+                  const float *__restrict__ d8,
+                  int n_in, int n_out, int n_tok,
+                  float *__restrict__ y) {
+    const int tok = blockIdx.y;
+    if (tok >= n_tok) return;
+    const int t = threadIdx.x;
+    const int rl = (t & 31) & 7;
+    const int rw = (t & 31) >> 3;
+    const int row = blockIdx.x * 32 + (t >> 5) * 4 + rw;
+    const int nb = n_in >> 5;
+    const int r = row < n_out ? row : 0;
+    const uint8_t *rowqs = w + (size_t)r * (size_t)nb * 16;
+    const uint16_t *rowd = reinterpret_cast<const uint16_t *>(
+                               w + (size_t)n_out * (size_t)nb * 16) +
+                           (size_t)r * nb;
+    const int8_t *q8t = q8 + (size_t)tok * n_in;
+    const float *d8t = d8 + (size_t)tok * nb;
+    const float acc = row_reduce8(q4_soa_row_part(rowqs, rowd, q8t, d8t, nb, rl));
+    if (row < n_out && rl == 0)
+        y[(size_t)tok * n_out + row] = 1.0f / (1.0f + __expf(-acc));
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4)
+qwen4_hc_reduce_batch(const float *__restrict__ u, const float *__restrict__ xn,
+                      float *__restrict__ mixed, int d, int streams, int n_tok) {
+    const int tok = blockIdx.y;
+    if (tok >= n_tok) return;
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= d) return;
+    const float *ut = u + (size_t)tok * streams * d;
+    const float *xt = xn + (size_t)tok * streams * d;
+    float acc = 0.0f;
+    for (int s = 0; s < streams; ++s) acc += ut[(size_t)s * d + j] * xt[(size_t)s * d + j];
+    mixed[(size_t)tok * d + j] = acc / (float)streams;
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4)
+qwen4_hc_post_batch(float *__restrict__ h, const float *__restrict__ inj,
+                    const float *__restrict__ y, int d, int streams, int n_tok) {
+    const int tok = blockIdx.y;
+    if (tok >= n_tok) return;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = d * streams;
+    if (i >= total) return;
+    const int s = i / d;
+    float *ht = h + (size_t)tok * total;
+    const float *it = inj + (size_t)tok * streams;
+    const float *yt = y + (size_t)tok * d;
+    ht[i] += it[s] * yt[i - s * d];
+}

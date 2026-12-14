@@ -102,6 +102,35 @@ qwen4_rmsnorm_grouped_f32(const float *__restrict__ x, const float *__restrict__
     for (int i = t; i < group; i += blockDim.x) yg[i] = xg[i] * sc * (1.0f + wg[i]);
 }
 
+// Batched grouped RMSNorm for prefill (one CTA per (group, token)), same
+// arithmetic and reduction order as qwen4_rmsnorm_grouped_f32.
+extern "C" __global__ void __launch_bounds__(256, 2)
+qwen4_rmsnorm_grouped_batch(const float *__restrict__ x, const float *__restrict__ w,
+                            float *__restrict__ y, int n_groups, int group, float eps,
+                            int n_tok, int x_stride, int y_stride) {
+    __shared__ float red[32];
+    const int g = blockIdx.x;
+    const int tok = blockIdx.y;
+    if (tok >= n_tok) return;
+    const int t = threadIdx.x;
+    const float *xg = x + (size_t)tok * x_stride + (size_t)g * group;
+    float *yg = y + (size_t)tok * y_stride + (size_t)g * group;
+    const float *wg = w + (size_t)g * group;
+    float ss = 0.0f;
+    for (int i = t; i < group; i += blockDim.x) ss += xg[i] * xg[i];
+    ss = warp_sum(ss);
+    if ((t & 31) == 0) red[t >> 5] = ss;
+    __syncthreads();
+    if (t == 0) {
+        float s = 0.0f;
+        for (int i = 0; i < (int)(blockDim.x >> 5); ++i) s += red[i];
+        red[0] = rsqrtf(s / (float)group + eps);
+    }
+    __syncthreads();
+    const float sc = red[0];
+    for (int i = t; i < group; i += blockDim.x) yg[i] = xg[i] * sc * (1.0f + wg[i]);
+}
+
 // y[i] *= sigmoid(w . x), with w Q4_0 and x given as Q8_1 (the packet's copy).
 // Qwen4MoeTextSparseMoeBlock gates the shared expert this way before adding it.
 extern "C" __global__ void __launch_bounds__(256, 2)
