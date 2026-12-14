@@ -70,7 +70,7 @@ chips, and inspector to one engine. Shared nodes appear in both.
 | engine | owned nodes | baseline preset | measured baseline |
 | --- | --- | --- | --- |
 | GGUF IQ3_XXS | A1, A3, A4, A5, A6, B3, B4, B5, C1, C3, C4 | GGUF Baseline | 85.2 ms / 11.73 tok/s · PPL 2.276 · 10.26 GB |
-| `.q4e` (Q3_K) | A7, B1, B2, C2, D1, D2 | Current .q4e Baseline | 49.9 ms / 20.05 tok/s · PPL 2.519 · 13.94 GB |
+| `.q4e` (Q3_K) | A7, A8, B1, B2, C2, D1, D2 | Current .q4e Baseline | 49.9 ms / 20.05 tok/s · PPL 2.519 · 13.94 GB |
 | shared | T0, A2 | — | — |
 
 `B1` is **partial**: greedy GPU argmax already ships in both engines; the node covers
@@ -119,7 +119,10 @@ Phase 6a is a NO-GO (pin-ON
 aliasing `d_pin_pool` as scratch. The 2048-token scratch is 170.7 MiB and fits the
 1,856 MiB pin pool (attention is micro-chunked, so it does not scale with ctx), which
 projects **4-6.5x** cold prefill at >=2K ctx with no permanent VRAM cost. Cold prefill is
-currently measured only at 512 tok; 4K/8K/16K are unmeasured. The HUD's host-RSS
+currently measured only at 512 tok; 4K/8K/16K are unmeasured. `A8` (Sparse QSA KV Ring) is
+a **hold** candidate for lossless 64K-128K context via a 16K-32K VRAM KV ring + pinned-RAM
+sparse gather of QSA's fixed 2,048-token indexer pick; it is parked until the in-flight
+`prefix_cache`/`kv_disk` tier lands. The HUD's host-RSS
 denominator is the 30 GB DDR4 installed in the host, not a measured cap.
 
 ## MTP workload mode
@@ -388,6 +391,7 @@ A6 stays a dead end. The rescue lab tracks separate experiments, not path nodes:
 | `R3` | Cost-aware draft length | Conditional | A guardrail, not an upside; useful only after R0/R1 shows a real gain |
 | `R4` | Larger batch verification | Out of scope | Single-user 4 GB rig; no batch to amortize |
 | `R5` | Prompt Lookup Decoding (PLD) | Conditional | Zero-VRAM suffix-match drafter, but it inherits A6's verify amplification (B=4-8 → 3.3-7.2x experts); not unblocked. DtoD DeltaNet rollback (62.8 MiB = 125.6 MiB r+w at 93.8 GB/s ≈ 1.4 ms) is unbuilt |
+| `R6` | Cross-layer CPU deferral | Conditional · lossy | Overlap L's ranks 5-8 CPU misses with L+1's GPU attn/GDN, injecting one layer late; KLD-gated, zero experts dropped. Serialized GPU non-MoE window is ~12.5 ms/token across all layers, so it can hide ~3.8–7.4 ms/token of cpu_moe if KLD passes; not bit-exact |
 
 The break-even table is a calibration, not a prediction. It uses the same CPU/GPU
 cost split as the MTP trap analysis and asks: **if the expert cap still yields this

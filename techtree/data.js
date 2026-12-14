@@ -306,7 +306,7 @@
         "Stale docs: tasks.md now reflects the implemented Phase 1; docs/GGUF_PHASE7.md has the final scorecard (§8) and 7c result (§9).",
         "Cold prefill is measured only at 512 tokens (GGUF 12.3 t/s / 41.77 s; .q4e 37.1 t/s / 13.82 s). There is no 4K/8K/16K measurement (T0's 155 s @2k is a projection); the external 209 t/s @16K claim is unverified."
       ],
-      next: "A7 prefill pf_b sweep (256/512/1024/2048 @ 2K/4K/8K/16K, also closes the cold-prefill gap); A3 GPU dp4a GEMM; P5 partial-IQ3_S pinning; `.q4e` follow-up (sync 16–19 ms with C2). D1 endgame gated on BF16/imatrix."
+      next: "A7 prefill pf_b sweep (256/512/1024/2048 @ 2K/4K/8K/16K, incl. the N-slot staging ring; closes the cold-prefill gap)."
     },
 
     nodes: [
@@ -484,8 +484,29 @@
         effort: 5,
         rating: "Candidate (proj.)",
         verdict: "Candidate, not implemented: widen the .q4e prefill chunk from pf_b=256 to 1024/2048 by aliasing the C2 d_pin_pool as prefill scratch. decodeDelta 0; projected 4-6.5x cold prefill t/s at >=2K ctx. Needs the scratch carve moved off the 32 MiB slab plus a larger pinned host staging.",
-        mechanism: "At pf_b=256, 99.97% of all 256 experts fire every chunk, so ~54 MB/token of Q3_K expert blobs stream over PCIe with an M~8 GEMM tile. PrefillScratchViews is 25.8 MiB at pf_b=256 and scales ~82.8 KiB/token: 87.9 MiB at 1024 and 170.7 MiB at 2048. Attention is micro-chunked at pf_mc=64, so the fixed part stays 5.1 MiB (no pf_b x ctx materialization). The 2048-token scratch (170.7 MiB) fits a 1,856 MiB d_pin_pool (9.2%), so aliasing it only during prefill costs C2 decode zero permanent VRAM. pf_b=2048 cuts the 0%-pinned PCIe expert stream 8x (54.05 -> 6.76 MB/tok) and raises the expert GEMM tile M 8 -> 64. Blockers: the carve currently sits in the 32 MiB scratch slab (src/arena.v carve_prefill_scratch), and arena_pinned_prefill is 4 MiB while 2*expert_stride + pf_b*2624 needs 7.7 MiB at 2048, so pinned host staging must grow (~16 MiB). The external 209 t/s @16K is unverified; 4-6.5x is the defensible projection from this byte/tile math. Tail-aliasing: the 170.7 MiB scratch is 133 tail slots ([1307..1440) of the 1,440-slot, 1,856 MiB d_pin_pool), so aliasing only the tail preserves 1,307 slots (90.8%) of C2 hot experts across prefill -> decode with near-zero cold-start penalty. Gate: sweep pf_b in {256, 512, 1024, 2048} at 2K/4K/8K/16K context, which also closes the cold-prefill measurement gap.",
+        mechanism: "At pf_b=256, 99.97% of all 256 experts fire every chunk, so ~54 MB/token of Q3_K expert blobs stream over PCIe with an M~8 GEMM tile. PrefillScratchViews is 25.8 MiB at pf_b=256 and scales ~82.8 KiB/token: 87.9 MiB at 1024 and 170.7 MiB at 2048. Attention is micro-chunked at pf_mc=64, so the fixed part stays 5.1 MiB (no pf_b x ctx materialization). The 2048-token scratch (170.7 MiB) fits a 1,856 MiB d_pin_pool (9.2%), so aliasing it only during prefill costs C2 decode zero permanent VRAM. pf_b=2048 cuts the 0%-pinned PCIe expert stream 8x (54.05 -> 6.76 MB/tok) and raises the expert GEMM tile M 8 -> 64. Blockers: the carve currently sits in the 32 MiB scratch slab (src/arena.v carve_prefill_scratch), and arena_pinned_prefill is 4 MiB while 2*expert_stride + pf_b*2624 needs 7.7 MiB at 2048, so pinned host staging must grow (~16 MiB). The external 209 t/s @16K is unverified; 4-6.5x is the defensible projection from this byte/tile math. Tail-aliasing: the 170.7 MiB scratch is 133 tail slots ([1307..1440) of the 1,440-slot, 1,856 MiB d_pin_pool), so aliasing only the tail preserves 1,307 slots (90.8%) of C2 hot experts across prefill -> decode with near-zero cold-start penalty. Gate: sweep pf_b in {256, 512, 1024, 2048} at 2K/4K/8K/16K context, which also closes the cold-prefill measurement gap. Occupancy check (src/qwen4_sm61.cubin): qwen4_gemm_q3k is 54 regs, 0 spills, 7,168 B smem, 4 CTAs/SM = 50% occupancy, so prefill is not ALU/occupancy-bound. The ~2.0 GB/s effective PCIe (54 MB/tok over 26.95 ms) vs the ~7 GB/s ceiling points at the 2-slot DMA ring, so widening prefill_exp0/1 to an N=8-16 slot ring (10.3-20.6 MiB in the aliased d_pin_pool tail -> 181-191 MiB total, 89.7-90.2% of C2 intact) and bumping arena_pinned_prefill 4 -> 32 MiB is required alongside pf_b scaling.",
         source: "src/arena.v PrefillScratchViews / carve_prefill_scratch; src/model.v pf_moe_gpu_fill, :2346-2347"
+      },
+      {
+        id: "A8",
+        name: "Sparse QSA KV Ring",
+        short: ["Sparse QSA KV", "Ring + host gather"],
+        branch: "A",
+        tier: 3,
+        kind: "normal",
+        prereqs: ["T0"],
+        decodeDelta: 0,
+        impactShort: "hold · 64K-128K ctx",
+        prefill: "lossless 64K-128K ctx (proj.)",
+        ttft: "—",
+        vramMiB: 0,
+        rssGiB: 0,
+        pplDelta: 0,
+        effort: 8,
+        rating: "Candidate · hold",
+        verdict: "HOLD (coordinate): lossless 64K-128K Q8_0 context on 4 GB via a 16K-32K VRAM KV ring plus a pinned-RAM sparse gather for QSA's fixed indexer_budget=2048 (512 x 4 blocks). Deferred until the concurrent prefix_cache/kv_disk work lands; deliberately not in progress.next.",
+        mechanism: "QSA attends only to the ~2,048-token indexer pick, so older KV can live in pinned host RAM and only the selected blocks are gathered per step (<= ~21.2 MiB, <= ~2.8 ms at ~8 GB/s), keeping the result lossless (same KV values). The arena currently auto-ladders ctx to 32,768 max (plan_kv / QWEN4_KV_CTX) with the whole qsa_kv + qsa_idx_k resident in VRAM, so 64K-128K does not fit today. Needs qsa_idx_k residency planning at long ctx (indexer K also scales with ctx) plus a ring/gather design. Coordinate with the in-flight prefix_cache + kv_disk tier.",
+        source: "src/arena.v plan_kv / qsa_kv / qsa_idx_k; src/consts.v indexer_budget=2048"
       },
 
       {
@@ -903,6 +924,24 @@
             "Measure accepted tokens AND the expert-union multiplier per verify on code/JSON and prose; worthwhile only if C2 hits >=60% on the draft batch.",
           verdict:
             "Conditional rescue, not a path node. Distinct from learned MTP (R0-R3) but the same MoE memory wall applies."
+        },
+        {
+          id: "R6",
+          name: "Cross-layer CPU deferral",
+          status: "lossy",
+          source: "Cross-layer pipelining (external 4 GB fork, unverified)",
+          mechanism:
+            "Overlap layer L's ranks 5-8 CPU misses with layer L+1's GPU Attention/GDN by injecting L's routed residual one layer late into the HC residual stream. KLD-gated; zero experts dropped.",
+          targets:
+            "The serialized GPU non-MoE window (~12.5 ms/token across all 40 layers, not per layer) that currently runs only after each layer's CPU misses finish.",
+          upside:
+            "Hides C2's measured 7.4-7.8 ms/token cpu_moe: ~3.8 ms/token if only ranks 5-8 are deferred (half), up to ~7.4 ms/token if full, whenever KLD stays in budget.",
+          risk:
+            "Not bit-exact: L+1 attention reads a residual missing L's routed term, so the determinism gates no longer hold and output shifts. Needs a KLD budget plus a per-layer dependency rewrite; the HC residual order is load-bearing.",
+          gate:
+            "Measure KLD vs the exact path on code/JSON and prose at half/full deferral; proceed only if KLD stays under budget while the overlap actually hides cpu_moe.",
+          verdict:
+            "Conditional and lossy. A real decode upside if KLD passes, but it trades the repo's bit-identical determinism for overlap."
         }
       ],
       experimentPlan: [
@@ -1103,7 +1142,7 @@
   // presets, traps, and HUD; shared nodes appear in both views.
   const ENGINE_OWNERS = {
     gguf: ["A1", "A3", "A4", "A5", "A6", "B3", "B4", "B5", "C1", "C3", "C4"],
-    q4e: ["A7", "B1", "B2", "C2", "D1", "D2"],
+    q4e: ["A7", "A8", "B1", "B2", "C2", "D1", "D2"],
     shared: ["T0", "A2"]
   };
   for (const node of DATA.nodes) {
