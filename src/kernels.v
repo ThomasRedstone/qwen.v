@@ -44,6 +44,7 @@ pub mut:
 	fn_qwen4_swiglu_quant_q8k voidptr
 	fn_qwen4_moe_gate_up voidptr
 	fn_qwen4_moe_swiglu_quant voidptr
+	fn_qwen4_moe_down_slot voidptr
 	fn_qwen4_moe_combine voidptr
 	fn_qwen4_gdn_step_batch voidptr
 	fn_qwen4_gemv_gguf_q8_0 voidptr
@@ -111,6 +112,7 @@ pub fn (mut kt KernelTable) resolve(drv &CudaDriver) ! {
 	kt.fn_qwen4_swiglu_quant_q8k = drv.get_func('qwen4_swiglu_quant_q8k')!
 	kt.fn_qwen4_moe_gate_up = drv.get_func('qwen4_moe_gate_up')!
 	kt.fn_qwen4_moe_swiglu_quant = drv.get_func('qwen4_moe_swiglu_quant')!
+	kt.fn_qwen4_moe_down_slot = drv.get_func('qwen4_moe_down_slot')!
 	kt.fn_qwen4_moe_combine = drv.get_func('qwen4_moe_combine')!
 	kt.fn_qwen4_gdn_step_batch = drv.get_func('qwen4_gdn_step_batch')!
 	kt.fn_qwen4_gemv_gguf_q8_0 = drv.get_func('qwen4_gemv_gguf_q8_0')!
@@ -895,11 +897,37 @@ pub fn (kt &KernelTable) qwen4_moe_swiglu_quant(drv &CudaDriver, gx u32, gy u32,
 	drv.launch_kernel(kt.fn_qwen4_moe_swiglu_quant, gx, gy, gz, bx, by, bz, smem, stream, unsafe { voidptr(&kernel_params[0]) })!
 }
 
-// qwen4_moe_combine(y_shared, y_delta, ys, meta, out, n)
-pub fn (kt &KernelTable) qwen4_moe_combine(drv &CudaDriver, gx u32, gy u32, gz u32, bx u32, by u32, bz u32, smem u32, stream voidptr, y_shared u64, y_delta u64, ys u64, meta u64, out u64, n i32) ! {
+// qwen4_moe_down_slot(w_pool, meta, mid, y, n_in, n_out, expert_stride, down_off, slot_idx)
+pub fn (kt &KernelTable) qwen4_moe_down_slot(drv &CudaDriver, gx u32, gy u32, gz u32, bx u32, by u32, bz u32, smem u32, stream voidptr, w_pool u64, meta u64, mid u64, y u64, n_in i32, n_out i32, expert_stride i32, down_off i32, slot_idx i32) ! {
+	mut a0 := w_pool
+	mut a1 := meta
+	mut a2 := mid
+	mut a3 := y
+	mut a4 := n_in
+	mut a5 := n_out
+	mut a6 := expert_stride
+	mut a7 := down_off
+	mut a8 := slot_idx
+	mut kernel_params := unsafe { [9]voidptr{} }
+	unsafe {
+		kernel_params[0] = voidptr(&a0)
+		kernel_params[1] = voidptr(&a1)
+		kernel_params[2] = voidptr(&a2)
+		kernel_params[3] = voidptr(&a3)
+		kernel_params[4] = voidptr(&a4)
+		kernel_params[5] = voidptr(&a5)
+		kernel_params[6] = voidptr(&a6)
+		kernel_params[7] = voidptr(&a7)
+		kernel_params[8] = voidptr(&a8)
+	}
+	drv.launch_kernel(kt.fn_qwen4_moe_down_slot, gx, gy, gz, bx, by, bz, smem, stream, unsafe { voidptr(&kernel_params[0]) })!
+}
+
+// qwen4_moe_combine(y_shared, y_delta, y_gpu, meta, out, n)
+pub fn (kt &KernelTable) qwen4_moe_combine(drv &CudaDriver, gx u32, gy u32, gz u32, bx u32, by u32, bz u32, smem u32, stream voidptr, y_shared u64, y_delta u64, y_gpu u64, meta u64, out u64, n i32) ! {
 	mut a0 := y_shared
 	mut a1 := y_delta
-	mut a2 := ys
+	mut a2 := y_gpu
 	mut a3 := meta
 	mut a4 := out
 	mut a5 := n

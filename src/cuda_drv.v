@@ -64,10 +64,25 @@ fn C.cuStreamWaitEvent(stream voidptr, ev voidptr, flags u32) int
 // 24th symbol: pinned staging is ~5.3 MiB and would otherwise leak at teardown.
 fn C.cuMemFreeHost(p voidptr) int
 
+// B2a CUDA graphs: replay the 30 GDN-layer `[hc_pre, gdn, hc_post, hc_pre]`
+// blocks (21 launches each) as seven fixed-grid graph nodes, proving the
+// per-launch win on Pascal before touching QSA/RoPE. These are the seven
+// capture/instantiate/launch/destroy entry points of libcuda's graph API.
+// `cuGraphInstantiate` is a header macro alias for the 3-arg
+// `cuGraphInstantiateWithFlags` (CUDA 12); it is the flags=0 equivalent of the
+// legacy 5-arg `cuGraphInstantiate_v2`, so we bind that name directly.
+fn C.cuStreamBeginCapture(stream voidptr, mode int) int
+fn C.cuStreamEndCapture(stream voidptr, graph &voidptr) int
+fn C.cuGraphInstantiateWithFlags(exec &voidptr, graph voidptr, flags u64) int
+fn C.cuGraphLaunch(exec voidptr, stream voidptr) int
+fn C.cuGraphUpload(exec voidptr, stream voidptr) int
+fn C.cuGraphExecDestroy(exec voidptr) int
+fn C.cuGraphDestroy(graph voidptr) int
+
 // libc, via a header inline (struct rlimit is not visible to V's type checker).
 fn C.qw4_memlock_limit() u64
 
-const cu_driver_symbols = 24
+const cu_driver_symbols = 31
 
 // -------------------------------------------------------------- embedded
 
@@ -280,6 +295,67 @@ pub fn (d &CudaDriver) stream_wait_event(s voidptr, e voidptr) ! {
 	}
 }
 
+// ------------------------------------------------------------- cuda graphs
+//
+// B2a replays a layer's fixed launch block as a single graph. Capture is
+// streaming: ops enqueued on `s` between begin and end become graph nodes (they
+// do not execute), then `graph_launch` runs the recorded block on the stream.
+// The block's pointers are all arena-stable, so a later replay reads whatever
+// the previous eager stage left in scratch -- the captured DAG never changes.
+
+pub fn (d &CudaDriver) stream_begin_capture(s voidptr) ! {
+	// CU_STREAM_CAPTURE_MODE_GLOBAL: the block only uses `s`, so a global scope
+	// is equivalent to thread-local here and avoids a per-thread API surface.
+	rc := C.cuStreamBeginCapture(s, 0)
+	if rc != cu_success {
+		return error('cuStreamBeginCapture rc=${rc}')
+	}
+}
+
+pub fn (d &CudaDriver) stream_end_capture(s voidptr) !voidptr {
+	mut g := voidptr(0)
+	rc := C.cuStreamEndCapture(s, &g)
+	if rc != cu_success {
+		return error('cuStreamEndCapture rc=${rc}')
+	}
+	return g
+}
+
+pub fn (d &CudaDriver) graph_instantiate(g voidptr) !voidptr {
+	mut e := voidptr(0)
+	rc := C.cuGraphInstantiateWithFlags(&e, g, u64(0))
+	if rc != cu_success {
+		return error('cuGraphInstantiateWithFlags rc=${rc}')
+	}
+	return e
+}
+
+pub fn (d &CudaDriver) graph_upload(e voidptr, s voidptr) ! {
+	rc := C.cuGraphUpload(e, s)
+	if rc != cu_success {
+		return error('cuGraphUpload rc=${rc}')
+	}
+}
+
+pub fn (d &CudaDriver) graph_launch(e voidptr, s voidptr) ! {
+	rc := C.cuGraphLaunch(e, s)
+	if rc != cu_success {
+		return error('cuGraphLaunch rc=${rc}')
+	}
+}
+
+pub fn (d &CudaDriver) graph_exec_destroy(e voidptr) {
+	if e != voidptr(0) {
+		C.cuGraphExecDestroy(e)
+	}
+}
+
+pub fn (d &CudaDriver) graph_destroy(g voidptr) {
+	if g != voidptr(0) {
+		C.cuGraphDestroy(g)
+	}
+}
+
 // The module and the primary context are process-lifetime objects; pinned
 // memory belongs to the arena and must be released with host_free().
 pub fn (mut d CudaDriver) close() {
@@ -437,8 +513,8 @@ fn cmd_selftest() {
 		println('FAIL: ptx does not use dp4a')
 		ok = false
 	}
-	if cu_driver_symbols != 24 {
-		println('FAIL: expected a closed 24-symbol libcuda surface')
+	if cu_driver_symbols != 31 {
+		println('FAIL: expected a closed 31-symbol libcuda surface')
 		ok = false
 	}
 

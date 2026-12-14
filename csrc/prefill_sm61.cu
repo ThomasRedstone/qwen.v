@@ -678,6 +678,77 @@ qwen4_moe_swiglu_quant(const float *__restrict__ gu, uint8_t *__restrict__ mid,
     }
 }
 
+// qwen4_moe_down_slot: grid = (ceil(n_out/8), 1), block = 256. The slot index is
+// a kernel argument (not a grid coordinate) so the eight nodes a graph captures
+// never change; inactive slots return immediately.
+extern "C" __global__ void __launch_bounds__(256, 2)
+qwen4_moe_down_slot(const uint8_t *__restrict__ w_pool,
+                    const int *__restrict__ meta,
+                    const uint8_t *__restrict__ mid,
+                    float *__restrict__ y,
+                    int n_in, int n_out, int expert_stride, int down_off,
+                    int slot_idx) {
+    if (slot_idx >= meta[0]) return;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int r = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (r >= n_out) return;
+    const int nb = n_in >> 8;
+
+    __shared__ __align__(16) uint8_t smem[8][8][112];
+    uint8_t (*wsm)[112] = smem[warp];
+
+    const uint8_t *w = w_pool + (size_t)meta[2 + slot_idx] * expert_stride + down_off;
+    const uint8_t *wrow = w + (size_t)r * nb * 110;
+    const uint8_t *xq8k = mid + (size_t)slot_idx * nb * PF_Q8K_BYTES;
+
+    const int s0 = lane >> 2;
+    const int p = (lane & 3) << 2;
+    const int half = s0 & 1;
+    const int shift = ((s0 >> 1) & 3) * 2;
+    const int cbit = s0 >> 1;
+    const int qs_off = 32 + half * 16 + p;
+    const int hm_off = half * 16 + p;
+    const int xoff = (s0 >> 1) * 32 + half * 16 + p;
+
+    for (int k = 0; k < nb; ++k) {
+        const uint16_t *s16 = reinterpret_cast<const uint16_t *>(wrow + (size_t)k * 110);
+        uint16_t *d16 = reinterpret_cast<uint16_t *>(wsm[k]);
+        d16[lane] = s16[lane];
+        if (lane < 23) d16[lane + 32] = s16[lane + 32];
+    }
+    __syncwarp();
+
+    float f = 0.0f;
+    for (int k = 0; k < nb; ++k) {
+        const uint8_t *blk = wsm[k];
+        uint32_t sa0, sa1, sa2, sa3;
+        q3k_scale_words(blk, sa0, sa1, sa2, sa3);
+        const int sc0 = q3k_scale_pick(sa0, sa1, sa2, sa3, s0);
+        const int sc1 = q3k_scale_pick(sa0, sa1, sa2, sa3, s0 + 8);
+        const uint32_t q0 = *reinterpret_cast<const uint32_t *>(blk + qs_off);
+        const uint32_t q1 = *reinterpret_cast<const uint32_t *>(blk + qs_off + 32);
+        const uint32_t h = *reinterpret_cast<const uint32_t *>(blk + hm_off);
+        const uint32_t u0 = ((q0 >> shift) & 0x03030303u) | (((h >> cbit) & 0x01010101u) << 2);
+        const uint32_t u1 =
+            ((q1 >> shift) & 0x03030303u) | (((h >> (cbit + 4)) & 0x01010101u) << 2);
+        const int w0 = (int)(((u0 | 0x80808080u) - 0x04040404u) ^ 0x80808080u);
+        const int w1 = (int)(((u1 | 0x80808080u) - 0x04040404u) ^ 0x80808080u);
+        const uint8_t *xb = xq8k + (size_t)k * PF_Q8K_BYTES;
+        const float xd = *reinterpret_cast<const float *>(xb);
+        const int8_t *xq = reinterpret_cast<const int8_t *>(xb + 4);
+        const int a0 = *reinterpret_cast<const int *>(xq + xoff);
+        const int a1 = *reinterpret_cast<const int *>(xq + xoff + 128);
+        const int pk = sc0 * __dp4a(w0, a0, 0) + sc1 * __dp4a(w1, a1, 0);
+        f += (float)pk * q3k_d(blk) * xd;
+    }
+    f = warp_sum(f);
+    if (lane == 0) {
+        const float *wt = reinterpret_cast<const float *>(meta + 10);
+        y[r] += wt[slot_idx] * f; /* token-0 scatter accumulate, as before */
+    }
+}
+
 // qwen4_moe_combine: grid = (ceil(n/256), 1), block = 256. y_gpu already holds
 // the ordered per-expert weighted accumulation (the down GEMV is still issued
 // once per slot, in slot order, so the fp32 sum is unchanged).

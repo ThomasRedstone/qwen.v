@@ -328,7 +328,13 @@ pub mut:
 	d_dec_gu       u64 // [2][8][d_ff] f32 (gate, up)
 	d_dec_mid_q8k  u64 // [8][d_ff/256] block_q8_K
 	d_dec_y_gpu    u64 // [d_model] f32, ordered per-expert accumulate
-	d_dec_idx0     u64 // i32 0: down-scatter token index
+	// B2a CUDA graphs (QWEN4_CUDA_GRAPHS=1): one captured graph per GDN layer
+	// covering the pos-independent `[hc_pre, gdn, hc_post, hc_pre]` block. The
+	// graph is captured lazily on the first decode token and replayed after.
+	graphs_on bool
+	g_graph   []voidptr // cudaGraph_t per layer (0 = none)
+	g_exec    []voidptr // cudaGraphExec_t per layer (0 = none)
+	g_ready   []bool
 }
 
 pub fn model_init(drv &CudaDriver, arena &Arena, engram &EngramIo, has_engram bool, rope_theta f64, threads int) !Model {
@@ -355,6 +361,15 @@ pub fn model_init(drv &CudaDriver, arena &Arena, engram &EngramIo, has_engram bo
 	m.pf_ev_comp[0] = drv.event_create()!
 	m.pf_ev_comp[1] = drv.event_create()!
 
+	// B2a: lazy per-GDN-layer graph capture, opt-in via the environment so the
+	// default decode path (and every existing gate) is byte-for-byte unchanged.
+	m.graphs_on = os.getenv('QWEN4_CUDA_GRAPHS') == '1'
+	if m.graphs_on {
+		m.g_graph = []voidptr{len: n_layers, init: voidptr(0)}
+		m.g_exec = []voidptr{len: n_layers, init: voidptr(0)}
+		m.g_ready = []bool{len: n_layers}
+	}
+
 	nqsa := u64(n_blocks * qsa_per_block)
 	m.kv_layer_stride = arena.plan.kv_bytes / nqsa
 	m.kv_half_bytes = m.kv_layer_stride / 2
@@ -370,6 +385,12 @@ pub fn model_init(drv &CudaDriver, arena &Arena, engram &EngramIo, has_engram bo
 }
 
 pub fn (mut m Model) destroy() {
+	if m.graphs_on {
+		for l in 0 .. n_layers {
+			m.drv.graph_exec_destroy(m.g_exec[l])
+			m.drv.graph_destroy(m.g_graph[l])
+		}
+	}
 	m.prefix.free()
 	if m.cpu_pool != voidptr(0) {
 		C.avx2_moe_pool_destroy(m.cpu_pool)
@@ -1055,11 +1076,6 @@ pub fn (mut m Model) setup_pinning(core string) ! {
 	tail = (tail + u64(top_k * 2 * 292) + 255) & ~u64(255)
 	m.d_dec_y_gpu = tail
 	tail = (tail + u64(d_model) * 4 + 255) & ~u64(255)
-	m.d_dec_idx0 = tail
-	tail = (tail + 256 + 255) & ~u64(255)
-	// d_dec_idx0 = 0 once at boot (the down-scatter token index).
-	zero := i32(0)
-	m.drv.memcpy_htod(m.d_dec_idx0, unsafe { voidptr(&zero) }, 4)!
 	// Assign slots and upload each pinned expert once.
 	order := pin_assign(hist)
 	t0 := C.qw4_now_us()
@@ -1313,6 +1329,22 @@ fn (mut m Model) run_gdn(l int, x_in u64) ! {
 	m.quant(sc.gdn_o, value_dim)!
 	m.gemv(soff(layer, dense_gdn_out[l]), sc.q8_buf, sc.d8_buf, value_dim, d_model, sc.x_out)!
 	m.prof_gdn_out_us += m.mark(t_out)!
+}
+
+// The pos-independent decode block for a GDN layer: HC pre-mix -> GDN -> HC
+// post -> HC pre-mix. It contains no host sync, no cross-stream op, and only
+// arena-stable pointers, so it is exactly what B2a captures as one graph node
+// set. QSA layers stay eager: their RoPE and KV/indexer offsets depend on
+// `pos`, so their launch block is not replay-safe.
+fn (mut m Model) gdn_pre_block(l int) ! {
+	sc := m.arena.scratch
+	layer := m.arena.d_dense
+	m.hc_pre(soff(layer, dense_hc_attn_norm[l]), soff(layer, dense_hc_attn_down[l]),
+		soff(layer, dense_hc_attn_up[l]), soff(layer, dense_hc_attn_inject[l]), sc.x_in)!
+	m.run_gdn(l, sc.x_in)!
+	m.hc_post(sc.x_out)!
+	m.hc_pre(soff(layer, dense_hc_mlp_norm[l]), soff(layer, dense_hc_mlp_down[l]),
+		soff(layer, dense_hc_mlp_up[l]), soff(layer, dense_hc_mlp_inject[l]), sc.x_in)!
 }
 
 // --------------------------------------------------------------- QSA layer
@@ -1744,7 +1776,6 @@ fn (mut m Model) run_moe(l int, x_in u64) ! {
 	m.kt.qwen4_quant_q8k_from_pkt(m.drv, u32(d_model / 256), 1, 1, 256, 1, 1, 0, m.compute,
 		sc.moe_pkt, m.d_dec_x_q8k, 1, d_model)!
 	gu := u64(d_ff) * u64(d_model / 256) * 110
-	exp := u64(a.expert_stride)
 	m.kt.qwen4_zero_f32(m.drv, u32(cdiv(d_model, 256)), 1, 1, 256, 1, 1, 0, m.compute,
 		m.d_dec_y_gpu, d_model)!
 	// gate+up for every active slot in one launch (27% more bandwidth than the
@@ -1758,11 +1789,9 @@ fn (mut m Model) run_moe(l int, x_in u64) ! {
 	// grid loses 15% of the DRAM bandwidth, and this keeps the slot-order fp32
 	// accumulate identical to the pre-batching code.
 	for j in 0 .. kk {
-		wb := m.d_pin_pool + u64(gpu_slot[j]) * exp
-		mid_j := m.d_dec_mid_q8k + u64(j) * u64(d_ff / 256) * 292
-		m.kt.qwen4_gemm_q3k(m.drv, u32(cdiv(d_model, 8)), 1, 1, 256, 1, 1, 0, m.compute, wb +
-			2 * gu, mid_j, u64(0), m.d_dec_idx0, m.d_dec_meta + 40 + u64(j) * 4, 1, d_ff,
-			d_model, m.d_dec_y_gpu, 1)!
+		m.kt.qwen4_moe_down_slot(m.drv, u32(cdiv(d_model, 8)), 1, 1, 256, 1, 1, 0, m.compute,
+			m.d_pin_pool, m.d_dec_meta, m.d_dec_mid_q8k, m.d_dec_y_gpu, d_ff, d_model,
+			int(a.expert_stride), int(2 * gu), j)!
 	}
 
 	// 2) CPU misses run concurrently (the GPU kernels above are still executing).
@@ -1971,34 +2000,54 @@ pub fn (mut m Model) forward_token(token_id u32, temperature f32) !u32 {
 		}
 
 		// attention block
-		t_hc := C.qw4_now_us()
-		m.hc_pre(soff(layer, dense_hc_attn_norm[l]), soff(layer, dense_hc_attn_down[l]),
-			soff(layer, dense_hc_attn_up[l]), soff(layer, dense_hc_attn_inject[l]), sc.x_in)!
-		m.prof_hc_pre_us += m.mark(t_hc)!
 		is_qsa := (l & 3) == 3
-		t_attn := C.qw4_now_us()
-		if !is_qsa {
-			m.run_gdn(l, sc.x_in)!
-		} else {
-			m.run_qsa(l, sc.x_in)!
-		}
-		if m.profile {
-			m.drv.stream_sync(m.compute)!
-			if is_qsa {
-				m.prof_qsa_us += C.qw4_now_us() - t_attn
+		if !is_qsa && m.graphs_on && !m.profile {
+			// B2a: replay the whole [hc_pre, gdn, hc_post, hc_pre] block as one
+			// graph. Captured lazily on the first decode token; every later token
+			// reuses the same node set (all pointers are arena-stable and the
+			// kernels read whatever the previous eager stage left in scratch).
+			if !m.g_ready[l] {
+				m.drv.stream_begin_capture(m.compute)!
+				m.gdn_pre_block(l)!
+				g := m.drv.stream_end_capture(m.compute)!
+				e := m.drv.graph_instantiate(g)!
+				m.drv.graph_upload(e, m.compute)!
+				m.g_graph[l] = g
+				m.g_exec[l] = e
+				m.g_ready[l] = true
+				m.drv.graph_launch(e, m.compute)!
 			} else {
-				m.prof_gdn_us += C.qw4_now_us() - t_attn
+				m.drv.graph_launch(m.g_exec[l], m.compute)!
 			}
-		}
-		t_post := C.qw4_now_us()
-		m.hc_post(sc.x_out)!
-		m.prof_hc_post_us += m.mark(t_post)!
+		} else {
+			t_hc := C.qw4_now_us()
+			m.hc_pre(soff(layer, dense_hc_attn_norm[l]), soff(layer, dense_hc_attn_down[l]),
+				soff(layer, dense_hc_attn_up[l]), soff(layer, dense_hc_attn_inject[l]), sc.x_in)!
+			m.prof_hc_pre_us += m.mark(t_hc)!
+			t_attn := C.qw4_now_us()
+			if !is_qsa {
+				m.run_gdn(l, sc.x_in)!
+			} else {
+				m.run_qsa(l, sc.x_in)!
+			}
+			if m.profile {
+				m.drv.stream_sync(m.compute)!
+				if is_qsa {
+					m.prof_qsa_us += C.qw4_now_us() - t_attn
+				} else {
+					m.prof_gdn_us += C.qw4_now_us() - t_attn
+				}
+			}
+			t_post := C.qw4_now_us()
+			m.hc_post(sc.x_out)!
+			m.prof_hc_post_us += m.mark(t_post)!
 
-		// mlp block
-		t_hc2 := C.qw4_now_us()
-		m.hc_pre(soff(layer, dense_hc_mlp_norm[l]), soff(layer, dense_hc_mlp_down[l]),
-			soff(layer, dense_hc_mlp_up[l]), soff(layer, dense_hc_mlp_inject[l]), sc.x_in)!
-		m.prof_hc_pre_us += m.mark(t_hc2)!
+			// mlp block
+			t_hc2 := C.qw4_now_us()
+			m.hc_pre(soff(layer, dense_hc_mlp_norm[l]), soff(layer, dense_hc_mlp_down[l]),
+				soff(layer, dense_hc_mlp_up[l]), soff(layer, dense_hc_mlp_inject[l]), sc.x_in)!
+			m.prof_hc_pre_us += m.mark(t_hc2)!
+		}
 		m.run_moe(l, sc.x_in)!
 		t_post2 := C.qw4_now_us()
 		m.hc_post(sc.x_out)!
