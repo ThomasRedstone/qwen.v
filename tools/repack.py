@@ -51,6 +51,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import q3kformat  # noqa: E402
 import q4format  # noqa: E402
+import d1_quant  # noqa: E402
 import streader  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
@@ -338,6 +339,21 @@ def pack_q4_soa(rows: np.ndarray) -> np.ndarray:
     return np.concatenate((qs, ds))
 
 
+def pack_q4_soa_split_weighted(rows: np.ndarray, imp: np.ndarray | None) -> tuple[np.ndarray, np.ndarray]:
+    """Weighted Q4_0 `(n_out, n_in)` row slice as separate qs and d streams."""
+    rows = np.ascontiguousarray(rows, dtype=np.float32)
+    if rows.ndim != 2:
+        raise ValueError("pack_q4_soa_split_weighted expects a 2-D row slice")
+    n_out, n_in = rows.shape
+    nb = n_in // q4format.BLOCK
+    if n_in % q4format.BLOCK or n_out == 0:
+        raise ValueError(f"Q4_0 row width {n_in} is not a whole block")
+    aos = d1_quant.q4_weighted(rows, imp).reshape(n_out, nb, q4format.BLOCK_BYTES)
+    qs = np.ascontiguousarray(aos[:, :, 2:]).reshape(-1)
+    ds = np.ascontiguousarray(aos[:, :, :2]).reshape(-1)
+    return qs, ds
+
+
 _DENSE_FIELDS = (
     "hc_attn_norm", "hc_attn_down", "hc_attn_up", "hc_attn_inject",
     "gdn_qkv", "gdn_z", "gdn_b", "gdn_a", "gdn_conv", "gdn_out",
@@ -623,7 +639,8 @@ def _rows_cols(shape: tuple[int, ...]) -> tuple[int, int]:
 
 
 def place_matrix(f, off: int, n_rows: int, n_cols: int, dtype: str, soa: bool,
-                 rows_fn, chunk: int = 8192) -> None:
+                 rows_fn, chunk: int = 8192, imp: np.ndarray | None = None,
+                 weighted: bool = False) -> None:
     """Stream `rows_fn(r0, n) -> (n, n_cols) float32` into one tensor.
 
     Q4_0 tensors in a GPU section (`soa=True`) are split into a nibble stream
@@ -657,14 +674,17 @@ def place_matrix(f, off: int, n_rows: int, n_cols: int, dtype: str, soa: bool,
             if rows.shape != (n, n_cols):
                 raise ValueError(f"row fn returned {rows.shape}, want {(n, n_cols)}")
             if soa:
-                qs, ds = pack_q4_soa_split(rows)
+                qs, ds = (pack_q4_soa_split_weighted(rows, imp) if weighted
+                          else pack_q4_soa_split(rows))
                 f.seek(off + r0 * nb * 16)
                 f.write(qs.tobytes())
                 f.seek(off + nqs + r0 * nb * 2)
                 f.write(ds.tobytes())
             else:
+                blocks = (d1_quant.q4_weighted(rows, imp) if weighted
+                          else q4format.quantize(rows.reshape(-1)))
                 f.seek(off + r0 * nb * q4format.BLOCK_BYTES)
-                f.write(q4format.quantize(rows.reshape(-1)).tobytes())
+                f.write(blocks.tobytes())
         return
     if dtype == "q3k":
         if n_cols % q3kformat.QK_K:
@@ -683,8 +703,10 @@ def place_matrix(f, off: int, n_rows: int, n_cols: int, dtype: str, soa: bool,
             rows = np.ascontiguousarray(rows_fn(r0, n), dtype=np.float32)
             if rows.shape != (n, n_cols):
                 raise ValueError(f"row fn returned {rows.shape}, want {(n, n_cols)}")
+            blocks = (d1_quant.q3k_weighted(rows, imp) if weighted
+                      else q3kformat.quantize(rows.reshape(-1)))
             f.seek(off + r0 * nb * q3kformat.BLOCK_BYTES)
-            f.write(q3kformat.quantize(rows.reshape(-1)).tobytes())
+            f.write(blocks.tobytes())
         return
     if dtype == "q8":
         nb = n_cols // q4format.BLOCK
@@ -742,8 +764,10 @@ class _Progress:
 
 
 def _place(f, off: int, n_rows: int, n_cols: int, dtype: str, soa: bool,
-           rows_fn, prog: "_Progress | None" = None, chunk: int = 8192) -> None:
-    place_matrix(f, off, n_rows, n_cols, dtype, soa, rows_fn, chunk=chunk)
+           rows_fn, prog: "_Progress | None" = None, chunk: int = 8192,
+           imp: np.ndarray | None = None, weighted: bool = False) -> None:
+    place_matrix(f, off, n_rows, n_cols, dtype, soa, rows_fn, chunk=chunk, imp=imp,
+                 weighted=weighted)
     if prog is not None:
         prog.add(_tensor_bytes(n_rows * n_cols, dtype))
 
@@ -1288,10 +1312,34 @@ def _check_hf_headers(m: dict, headers: dict[str, tuple[dict, int]],
     return layout
 
 
+def _imatrix_pick(imatrix, keys, n_in: int) -> np.ndarray | None:
+    """First present imatrix vector whose length matches the tensor's input."""
+    if not imatrix:
+        return None
+    for k in keys:
+        v = imatrix.get(k)
+        if v is not None and np.ndim(v) == 1 and v.shape[0] == n_in:
+            return np.asarray(v, np.float32)
+    return None
+
+
+# dense field -> imatrix role key prefix (see the collector). Fields not listed
+# (norms, router, narrow widths) stay unweighted/plain-MSE.
+_DENSE_IMATRIX_ROLE = {
+    "gdn_qkv": "attn_in", "gdn_z": "attn_in", "gdn_b": "attn_in", "gdn_a": "attn_in",
+    "qsa_q": "attn_in", "qsa_k": "attn_in", "qsa_v": "attn_in", "qsa_idx_qk": "attn_in",
+    "gdn_out": "ssm_out", "qsa_o": "attn_output",
+    "hc_attn_down": "hc_down", "hc_mlp_down": "hc_down",
+    "hc_attn_up": "hc_up", "hc_mlp_up": "hc_up",
+}
+_SHARED_IMATRIX_ROLE = {"gate": "moe_in", "up": "moe_in", "down": "shared_down"}
+
+
 def _pack_hf_shard(f_core, f_eng, reader, names: list[str], m: dict, d: dict,
                    sec: dict, plan: dict, prog_core, prog_eng, chunk: int, *,
                    fn: str, weight_map: dict[str, str], headers: dict,
-                   repo: str, local_dir: Path | None) -> None:
+                   repo: str, local_dir: Path | None,
+                   imatrix: dict | None = None, weighted: bool = False) -> None:
     """Pack every artifact tensor that lives in one safetensors shard."""
     e = m["n_experts"]
     per = 2 * m["d_ff"]
@@ -1320,40 +1368,53 @@ def _pack_hf_shard(f_core, f_eng, reader, names: list[str], m: dict, d: dict,
                 offs, _ = dense_layout(m)
                 r, c, dt, soa = _spec_of_dense(m, layer, field)
                 off = sec["dense"][0] + offs[(layer, field)]
+                role = _DENSE_IMATRIX_ROLE.get(field)
+                imp = _imatrix_pick(imatrix, [f"{role}.{layer}"], c) if role else None
                 if field == "qsa_q":
                     mat = reader.read_rows(name, 0, r)[qproj_row_order(m)]
                     fnr = lambda r0, n, mat=mat: mat[r0:r0 + n]
                 else:
                     fnr = lambda r0, n: reader.read_rows(name, r0, n)
-                _place(f_core, off, r, c, dt, soa, fnr, prog=prog_core, chunk=chunk)
+                _place(f_core, off, r, c, dt, soa, fnr, prog=prog_core, chunk=chunk,
+                       imp=imp, weighted=weighted)
             elif kind == "shared":
                 sh = shared_layout(m)
                 r, c, dt, soa = _spec_of_shared(m, field)
                 off = sec["shared"][0] + layer * sh["stride"] + sh[field]
+                role = _SHARED_IMATRIX_ROLE.get(field)
+                imp = _imatrix_pick(imatrix, [f"{role}.{layer}"], c) if role else None
                 _place(f_core, off, r, c, dt, soa,
-                       lambda r0, n: reader.read_rows(name, r0, n), prog=prog_core, chunk=chunk)
+                       lambda r0, n: reader.read_rows(name, r0, n), prog=prog_core, chunk=chunk,
+                       imp=imp, weighted=weighted)
             elif kind == "lmhead":
+                imp = _imatrix_pick(imatrix, ["lm_head"], m["d_model"])
                 _place(f_core, sec["lmhead"][0], m["vocab"], m["d_model"], "q4", True,
-                       lambda r0, n: reader.read_rows(name, r0, n), prog=prog_core, chunk=chunk)
+                       lambda r0, n: reader.read_rows(name, r0, n), prog=prog_core, chunk=chunk,
+                       imp=imp, weighted=weighted)
             elif kind == "embed":
+                # Token embedding: no imatrix, but plain-MSE-optimal when weighted.
                 _place(f_core, sec["embed"][0], m["vocab"], m["d_model"], "q4", False,
-                       lambda r0, n: reader.read_rows(name, r0, n), prog=prog_core, chunk=chunk)
+                       lambda r0, n: reader.read_rows(name, r0, n), prog=prog_core, chunk=chunk,
+                       imp=None, weighted=weighted)
             continue
         if name.endswith(".mlp.experts.gate_up_proj"):
             layer = int(name.split(".layers.")[1].split(".")[0])
+            imp = _imatrix_pick(imatrix, [f"routed_gate_up.{layer}"], m["d_model"])
             for x in range(e):
                 base = sec["experts"][0] + (layer * e + x) * d["expert_stride"]
                 _place(f_core, base, per, m["d_model"], dtype, False,
                        lambda r0, n, x=x: reader.read_rows(name, x * per + r0, n, m["d_model"]),
-                       prog=prog_core, chunk=chunk)
+                       prog=prog_core, chunk=chunk, imp=imp, weighted=weighted)
             continue
         if name.endswith(".mlp.experts.down_proj"):
             layer = int(name.split(".layers.")[1].split(".")[0])
             for x in range(e):
                 base = sec["experts"][0] + (layer * e + x) * d["expert_stride"] + dn_off
+                imp = _imatrix_pick(imatrix,
+                                    [f"routed_down.{layer}.{x}", f"routed_down.{layer}"], m["d_ff"])
                 _place(f_core, base, m["d_model"], m["d_ff"], dtype, False,
                        lambda r0, n, x=x: reader.read_rows(name, x * m["d_model"] + r0, n, m["d_ff"]),
-                       prog=prog_core, chunk=chunk)
+                       prog=prog_core, chunk=chunk, imp=imp, weighted=weighted)
             continue
         m2 = re.match(r"model\.language_model\.layers\.(\d+)\.mlp\.experts\.(\d+)\."
                       r"(gate|up|down)_proj\.weight$", name)
@@ -1362,14 +1423,17 @@ def _pack_hf_shard(f_core, f_eng, reader, names: list[str], m: dict, d: dict,
             base = sec["experts"][0] + (layer * e + x) * d["expert_stride"]
             if kind == "down":
                 off, nr, nc = dn_off, m["d_model"], m["d_ff"]
+                imp = _imatrix_pick(imatrix,
+                                    [f"routed_down.{layer}.{x}", f"routed_down.{layer}"], m["d_ff"])
             else:
                 off = 0 if kind == "gate" else gu_half
                 nr, nc = m["d_ff"], m["d_model"]
+                imp = _imatrix_pick(imatrix, [f"routed_gate_up.{layer}"], m["d_model"])
             _place(f_core, base + off, nr, nc, dtype, False,
                    lambda r0, n, name=name: reader.read_rows(name, r0, n),
-                   prog=prog_core, chunk=chunk)
+                   prog=prog_core, chunk=chunk, imp=imp, weighted=weighted)
             continue
-        if "ngram_embedding.shard_" in name and name.endswith(".weight"):
+        if f_eng is not None and "ngram_embedding.shard_" in name and name.endswith(".weight"):
             p = int(name.split("shard_")[1].split(".")[0])
             rows = m["engram_rows_per_part"]
             bpr = d["engram_bytes_per_row"]
@@ -1403,9 +1467,23 @@ def _hf_plan(m: dict) -> dict[str, tuple[str, int, str]]:
     return plan
 
 
+def _load_imatrix(imatrix) -> dict | None:
+    """Accept a dict or an .npz path of per-role f32 importance vectors."""
+    if imatrix is None:
+        return None
+    if isinstance(imatrix, dict):
+        return imatrix
+    p = Path(imatrix)
+    if not p.exists():
+        raise FormatError(f"imatrix not found: {p}")
+    with np.load(p, allow_pickle=False) as z:
+        return {k: np.asarray(z[k], np.float32) for k in z.files}
+
+
 def pack_hf(repo: str, outdir: str | Path, scale: str = "full", *,
             expert_quant: str = "q4", chunk_rows: int = 8192,
-            keep_shards: bool = False, shard_limit: int | None = None) -> dict:
+            keep_shards: bool = False, shard_limit: int | None = None,
+            core_only: bool = False, imatrix=None) -> dict:
     """Pack straight from a HF repo (or a local shard directory) one shard at a time.
 
     Downloads config.json + the index + each safetensors header first and
@@ -1416,6 +1494,8 @@ def pack_hf(repo: str, outdir: str | Path, scale: str = "full", *,
     """
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
+    imatrix = _load_imatrix(imatrix)
+    weighted = imatrix is not None
     local = Path(repo)
     local_dir = local if local.is_dir() else None
     src_dir = outdir / "_hf_src"
@@ -1468,6 +1548,8 @@ def pack_hf(repo: str, outdir: str | Path, scale: str = "full", *,
     plan = _hf_plan(m)
     by_shard: dict[str, list[str]] = {}
     for name, fn in weight_map.items():
+        if core_only and "ngram_embedding" in name:
+            continue  # core-only never writes the engram -> skip its shards
         if name in plan or _is_artifact_tensor_name(name):
             by_shard.setdefault(fn, []).append(name)
     needed = set(by_shard)
@@ -1488,7 +1570,9 @@ def pack_hf(repo: str, outdir: str | Path, scale: str = "full", *,
     # ---- disk guard (artifacts + the largest shard + slack) ----
     if local_dir is None:
         shard_guess = max(1 << 30, d["total_bytes"] // max(1, len(files)) + (1 << 30))
-        need = d["total_bytes"] + d["engram_bytes"] + shard_guess + (2 << 30)
+        need = d["total_bytes"] + shard_guess + (2 << 30)
+        if not core_only:
+            need += d["engram_bytes"]
         free = shutil.disk_usage(outdir).free
         if free < need:
             raise FormatError(
@@ -1526,11 +1610,12 @@ def pack_hf(repo: str, outdir: str | Path, scale: str = "full", *,
     fresh = (not resume_ok or not core.exists()
              or core.stat().st_size != d["total_bytes"])
     f_core = open(core, "r+b" if not fresh else "wb")
-    f_eng = open(eng, "r+b" if not fresh else "wb")
+    f_eng = None if core_only else open(eng, "r+b" if not fresh else "wb")
     try:
         if fresh:
             f_core.truncate(d["total_bytes"])
-            f_eng.truncate(d["engram_bytes"])
+            if f_eng is not None:
+                f_eng.truncate(d["engram_bytes"])
         f_core.seek(0)
         f_core.write(_pack_header(_build_header(m, d, sec, 0, rope_theta)))
 
@@ -1538,7 +1623,7 @@ def pack_hf(repo: str, outdir: str | Path, scale: str = "full", *,
               f"experts {expert_layout}, core {d['total_bytes'] / 2**30:.2f} GiB, "
               f"engram {d['engram_bytes'] / 2**30:.2f} GiB", flush=True)
         prog_core = _Progress(d["total_bytes"] - HEADER_BYTES, "core")
-        prog_eng = _Progress(d["engram_bytes"], "engram")
+        prog_eng = None if core_only else _Progress(d["engram_bytes"], "engram")
         bs = weight_block_size(src_dir)
 
         for i, fn in enumerate(files):
@@ -1553,13 +1638,14 @@ def pack_hf(repo: str, outdir: str | Path, scale: str = "full", *,
                 _pack_hf_shard(f_core, f_eng, reader, by_shard.get(fn, []), m, d, sec,
                                plan, prog_core, prog_eng, chunk_rows, fn=fn,
                                weight_map=weight_map, headers=headers, repo=repo,
-                               local_dir=local_dir)
+                               local_dir=local_dir, imatrix=imatrix, weighted=weighted)
             finally:
                 reader.close()
             f_core.flush()
-            f_eng.flush()
             os.fsync(f_core.fileno())
-            os.fsync(f_eng.fileno())
+            if f_eng is not None:
+                f_eng.flush()
+                os.fsync(f_eng.fileno())
             if local_dir is None and not keep_shards:
                 path.unlink(missing_ok=True)
             done.add(fn)
@@ -1570,11 +1656,13 @@ def pack_hf(repo: str, outdir: str | Path, scale: str = "full", *,
             if shard_limit is not None and len(done) >= shard_limit:
                 print(f"  stopped after {len(done)} shard(s) (test hook)", flush=True)
                 prog_core.finish()
-                prog_eng.finish()
+                if prog_eng is not None:
+                    prog_eng.finish()
                 return {"partial": True, "done": len(done)}
     finally:
         f_core.close()
-        f_eng.close()
+        if f_eng is not None:
+            f_eng.close()
 
     # Final header (rope_theta/CRC) once every shard is in place.
     with open(core, "r+b") as f:
@@ -1584,8 +1672,9 @@ def pack_hf(repo: str, outdir: str | Path, scale: str = "full", *,
         os.fsync(f.fileno())
 
     prog_core.finish()
-    prog_eng.finish()
-    problems = verify(outdir)
+    if prog_eng is not None:
+        prog_eng.finish()
+    problems = verify(outdir, core_only=core_only)
     if problems:
         raise FormatError("packed artifact failed verification: " + "; ".join(problems))
     manifest = _manifest(m, d, sec, scale, sparse=False, no_core=False,
@@ -1867,7 +1956,7 @@ def _model_for_header(h: dict) -> dict | None:
     return None
 
 
-def verify(outdir: str | Path) -> list[str]:
+def verify(outdir: str | Path, core_only: bool = False) -> list[str]:
     outdir = Path(outdir)
     problems: list[str] = []
     core = outdir / "qwen4_core.q4e"
@@ -1931,6 +2020,8 @@ def verify(outdir: str | Path) -> list[str]:
                     )
 
     eng = outdir / "qwen4_engram.bin"
+    if core_only:
+        return problems
     if not eng.exists():
         problems.append(f"missing {eng.name}")
     elif h is None:
@@ -2199,6 +2290,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--expert-quant", default="q4", choices=("q4", "q3k"))
     ap.add_argument("--keep-shards", action="store_true",
                     help="with --pack-hf: keep downloaded shards")
+    ap.add_argument("--core-only", action="store_true",
+                    help="with --pack-hf: skip writing the engram file")
+    ap.add_argument("--imatrix", default=None,
+                    help="with --pack-hf: .npz of per-role f32 importance vectors")
     ap.add_argument("--cache", default="build/hf_meta", help="metadata cache for --check-hf")
     ap.add_argument("--rope-theta", type=float, default=0.0,
                     help="synthetic artifacts only; --pack reads config.json")
@@ -2269,7 +2364,8 @@ def main(argv: list[str] | None = None) -> int:
         try:
             man = pack_hf(args.pack_hf, out, args.scale or "full",
                           expert_quant=args.expert_quant, chunk_rows=args.chunk_rows,
-                          keep_shards=args.keep_shards)
+                          keep_shards=args.keep_shards, core_only=args.core_only,
+                          imatrix=args.imatrix)
         except (FormatError, streader.SafetensorsError, OSError) as e:
             print(f"FAIL {e}")
             return 2
