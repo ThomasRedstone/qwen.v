@@ -70,7 +70,7 @@ chips, and inspector to one engine. Shared nodes appear in both.
 | engine | owned nodes | baseline preset | measured baseline |
 | --- | --- | --- | --- |
 | GGUF IQ3_XXS | A1, A3, A4, A5, A6, B3, B4, B5, C1, C3, C4 | GGUF Baseline | 85.2 ms / 11.73 tok/s · PPL 2.276 · 10.26 GB |
-| `.q4e` (Q3_K) | A7, A8, B1, B2, C2, D1, D2 | Current .q4e Baseline | 49.9 ms / 20.05 tok/s · PPL 2.519 · 13.94 GB |
+| `.q4e` (Q3_K) | A7, A8, B1, B2, B6, B7, C2, D1, D2 | Current .q4e Baseline | 49.9 ms / 20.05 tok/s · PPL 2.519 · 13.94 GB |
 | shared | T0, A2 | — | — |
 
 `B1` is **partial**: greedy GPU argmax already ships in both engines; the node covers
@@ -116,12 +116,14 @@ unchanged. `B5` is measured too: **−3.45 ms/tok** (7a −1.99, 7b −1.47), qu
 ~13.8–14.2 tok/s. `C4`/7c is measured and **neutral** on real decode (−4.4 % only when
 cache-resident); `C1` is retired as a dead end. `A4`/`A5` chunked prefill are withdrawn:
 Phase 6a is a NO-GO (pin-ON
-~22% slower; pin-OFF within noise), so there is no uncached-prefill win yet. `A7` is a new
-**candidate** (not implemented): widen the `.q4e` prefill chunk to `pf_b=1024/2048` by
-aliasing `d_pin_pool` as scratch. The 2048-token scratch is 170.7 MiB and fits the
-1,856 MiB pin pool (attention is micro-chunked, so it does not scale with ctx), which
-projects **4-6.5x** cold prefill at >=2K ctx with no permanent VRAM cost. Cold prefill is
-currently measured only at 512 tok; 4K/8K/16K are unmeasured. `A8` (Sparse QSA KV Ring) is
+~22% slower; pin-OFF within noise), so there is no uncached-prefill win yet. `A7` landed
+(`5b19ac8`): `pf_b=2048` with the prefill overlay tail-aliased into `d_pin_pool`
+`[1307..1440)` (90.8% of C2 preserved, pin==1440 at 32K ctx). Measured cold prefill
+**1.04x @2K (37.8 t/s)**, **1.47x @4K (34.3)**, **1.35x @8K (29.9)**, **1.18x @16K (25.3)**,
+bit-exact, decode-after-prefill unchanged (16.44 vs 16.50 t/s). The 4-6.5x projection did
+not hold: non-moe (hc+attn+ple) is 13.5/19.2/23.4 ms/tok, a ~2x hard ceiling; reaching
+150-200 t/s (4-6x) needs `B6` (batched QSA indexer+attention prefill) and `B7`
+(register-tiled sm_61 __dp4a MMQ). `A8` (Sparse QSA KV Ring) is
 a **candidate** for lossless 64K-128K context via a 16K-32K VRAM KV ring + pinned-RAM
 sparse gather of QSA's fixed 2,048-token indexer pick; the `prefix_cache`/`kv_disk` tier
 has landed, so the coordination hold is cleared, but A8 itself is still unimplemented. The HUD's host-RSS

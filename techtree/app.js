@@ -42,6 +42,8 @@
     B3: { x: 340, y: 280, w: 144, h: 52 },
     B4: { x: 520, y: 280, w: 140, h: 52 },
     B5: { x: 160, y: 280, w: 144, h: 52 },
+    B6: { x: 16, y: 372, w: 140, h: 52 },
+    B7: { x: 16, y: 436, w: 140, h: 52 },
     C1: { x: 160, y: 372, w: 144, h: 52 },
     C2: { x: 340, y: 372, w: 144, h: 52 },
     C3: { x: 340, y: 436, w: 144, h: 52 },
@@ -301,6 +303,11 @@
       }
       if (toId === "A8") {
         // A8 is stacked above A7 in the far-left margin; use the outer gutter.
+        const gy = t.y + t.h / 2;
+        return `M ${f.x} ${fy} L 6 ${fy} L 6 ${gy} L ${t.x - 6} ${gy}`;
+      }
+      if (toId === "B6" || toId === "B7") {
+        // Prefill-kernel candidates sit in the far-left margin; outer gutter.
         const gy = t.y + t.h / 2;
         return `M ${f.x} ${fy} L 6 ${fy} L 6 ${gy} L ${t.x - 6} ${gy}`;
       }

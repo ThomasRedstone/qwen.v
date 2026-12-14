@@ -306,7 +306,7 @@
         "Stale docs: tasks.md now reflects the implemented Phase 1; docs/GGUF_PHASE7.md has the final scorecard (§8) and 7c result (§9).",
         "Cold prefill is measured only at 512 tokens (GGUF 12.3 t/s / 41.77 s; .q4e 37.1 t/s / 13.82 s). There is no 4K/8K/16K measurement (T0's 155 s @2k is a projection); the external 209 t/s @16K claim is unverified."
       ],
-      next: "A7 prefill pf_b sweep (256/512/1024/2048 @ 2K/4K/8K/16K, incl. the N-slot staging ring; closes the cold-prefill gap)."
+      next: "B6 Batched QSA Indexer + Sparse Attention Prefill; B7 Register-Tiled sm_61 __dp4a MMQ (both on top of A7)."
     },
 
     nodes: [
@@ -475,17 +475,17 @@
         kind: "normal",
         prereqs: ["T0"],
         decodeDelta: 0,
-        impactShort: "prefill 4-6.5x (proj.)",
-        prefill: "4-6.5x cold @ >=2K ctx (proj.)",
+        impactShort: "prefill 1.04-1.47x (measured)",
+        prefill: "1.04x@2K · 1.47x@4K · 1.35x@8K · 1.18x@16K",
         ttft: "—",
         vramMiB: 0,
         rssGiB: 0,
         pplDelta: 0,
         effort: 5,
-        rating: "Candidate (proj.)",
-        verdict: "Candidate, not implemented: widen the .q4e prefill chunk from pf_b=256 to 1024/2048 by aliasing the C2 d_pin_pool as prefill scratch. decodeDelta 0; projected 4-6.5x cold prefill t/s at >=2K ctx. Needs the scratch carve moved off the 32 MiB slab plus a larger pinned host staging.",
-        mechanism: "At pf_b=256, 99.97% of all 256 experts fire every chunk, so ~54 MB/token of Q3_K expert blobs stream over PCIe with an M~8 GEMM tile. PrefillScratchViews is 25.8 MiB at pf_b=256 and scales ~82.8 KiB/token: 87.9 MiB at 1024 and 170.7 MiB at 2048. Attention is micro-chunked at pf_mc=64, so the fixed part stays 5.1 MiB (no pf_b x ctx materialization). The 2048-token scratch (170.7 MiB) fits a 1,856 MiB d_pin_pool (9.2%), so aliasing it only during prefill costs C2 decode zero permanent VRAM. pf_b=2048 cuts the 0%-pinned PCIe expert stream 8x (54.05 -> 6.76 MB/tok) and raises the expert GEMM tile M 8 -> 64. Blockers: the carve currently sits in the 32 MiB scratch slab (src/arena.v carve_prefill_scratch), and arena_pinned_prefill is 4 MiB while 2*expert_stride + pf_b*2624 needs 7.7 MiB at 2048, so pinned host staging must grow (~16 MiB). The external 209 t/s @16K is unverified; 4-6.5x is the defensible projection from this byte/tile math. Tail-aliasing: the 170.7 MiB scratch is 133 tail slots ([1307..1440) of the 1,440-slot, 1,856 MiB d_pin_pool), so aliasing only the tail preserves 1,307 slots (90.8%) of C2 hot experts across prefill -> decode with near-zero cold-start penalty. Gate: sweep pf_b in {256, 512, 1024, 2048} at 2K/4K/8K/16K context, which also closes the cold-prefill measurement gap. Occupancy check (src/qwen4_sm61.cubin): qwen4_gemm_q3k is 54 regs, 0 spills, 7,168 B smem, 4 CTAs/SM = 50% occupancy, so prefill is not ALU/occupancy-bound. The ~2.0 GB/s effective PCIe (54 MB/tok over 26.95 ms) vs the ~7 GB/s ceiling points at the 2-slot DMA ring, so widening prefill_exp0/1 to an N=8-16 slot ring (10.3-20.6 MiB in the aliased d_pin_pool tail -> 181-191 MiB total, 89.7-90.2% of C2 intact) and bumping arena_pinned_prefill 4 -> 32 MiB is required alongside pf_b scaling.",
-        source: "src/arena.v PrefillScratchViews / carve_prefill_scratch; src/model.v pf_moe_gpu_fill, :2346-2347"
+        rating: "Done · measured",
+        verdict: "Landed (5b19ac8): pf_b=2048 with the prefill overlay tail-aliased into d_pin_pool [1307..1440) (90.8% C2 preserved, pin==1440 at 32K ctx). Measured cold prefill 2K 37.8 t/s (1.04x), 4K 34.3 (1.47x), 8K 29.9 (1.35x), 16K 25.3 (1.18x); bit-exact; decode after prefill unchanged (16.44 vs 16.50 tok/s). Hard ~2x ceiling from hc+attn+ple.",
+        mechanism: "At pf_b=256, 99.97% of all 256 experts fire every chunk, so ~54 MB/token of Q3_K expert blobs stream over PCIe with an M~8 GEMM tile. PrefillScratchViews is 25.8 MiB at pf_b=256 and scales ~82.8 KiB/token: 87.9 MiB at 1024 and 170.7 MiB at 2048. Attention is micro-chunked at pf_mc=64, so the fixed part stays 5.1 MiB (no pf_b x ctx materialization). The 2048-token scratch (170.7 MiB) fits a 1,856 MiB d_pin_pool (9.2%), so aliasing it only during prefill costs C2 decode zero permanent VRAM. pf_b=2048 cuts the 0%-pinned PCIe expert stream 8x (54.05 -> 6.76 MB/tok) and raises the expert GEMM tile M 8 -> 64. Blockers: the carve currently sits in the 32 MiB scratch slab (src/arena.v carve_prefill_scratch), and arena_pinned_prefill is 4 MiB while 2*expert_stride + pf_b*2624 needs 7.7 MiB at 2048, so pinned host staging must grow (~16 MiB). The 4-6.5x projection did NOT hold: measured 1.04x@2K (37.8 t/s), 1.47x@4K (34.3), 1.35x@8K (29.9), 1.18x@16K (25.3), bit-exact. Non-moe (hc+attn+ple) is 13.5/19.2/23.4 ms/tok at 2K/8K/16K, a ~2x hard ceiling; gemm_q3k stays 12.9-16.1 ms/tok (~155 GFLOP/s). Tail-aliasing: the 170.7 MiB scratch is 133 tail slots ([1307..1440) of the 1,440-slot, 1,856 MiB d_pin_pool), so aliasing only the tail preserves 1,307 slots (90.8%) of C2 hot experts across prefill -> decode with near-zero cold-start penalty. Gate: sweep pf_b in {256, 512, 1024, 2048} at 2K/4K/8K/16K context, which also closes the cold-prefill measurement gap. Occupancy check (src/qwen4_sm61.cubin): qwen4_gemm_q3k is 54 regs, 0 spills, 7,168 B smem, 4 CTAs/SM = 50% occupancy, so prefill is not ALU/occupancy-bound. An N=8 DMA ring was implemented and measured NEUTRAL at pf_b=256 (moe 15.78->15.62 ms/tok, t/s 36.15->36.25) and reverted to the 2-slot ping-pong; arena_pinned_prefill stays 32 MiB for the pf_b=2048 packet staging.",
+        source: "5b19ac8 · src/arena.v · src/model.v prefill_prepare/prefill_release"
       },
       {
         id: "A8",
@@ -620,6 +620,48 @@
         mechanism:
           "7a (9cf2027): qwen4_gemv_gguf_q8_0_wide, 1 row/warp, 4 rows per 128-thread CTA, 65 CTAs single wave; [8192,260] 39.6→70.2 GB/s (−1.99 ms), 38 regs, 0 spills, cos=1.0000000. 7b (2a1c22a): qwen4_hc_norm_quant/down_split/sig_reduce fuse rmsnorm+quant, sigmoid+silu+quant, and sigmoid+hc_reduce; 646→325 non-GEMV launches (−1.47 ms mean A/B), 56/52/28 regs, 0 spills. Combined −3.45 ms/tok (13.2–13.5 → ~13.8–14.2 tok/s quiet); hc 9.40→~6–7 ms. The ple 7.5→0.55 ms profile drop is queued-work sync attribution, not a PLE change.",
         source: "9cf2027 · 2a1c22a · docs/GGUF_PHASE7.md §5–§6"
+      },
+      {
+        id: "B6",
+        name: "Batched QSA Indexer + Sparse Attention Prefill",
+        short: ["Batched QSA Prefill", "Indexer + Attn"],
+        branch: "B",
+        tier: 3,
+        kind: "normal",
+        prereqs: ["T0"],
+        decodeDelta: 0,
+        impactShort: "prefill attn O(ctx) removed (proj.)",
+        prefill: "target 150-200 t/s with B7",
+        ttft: "—",
+        vramMiB: 0,
+        rssGiB: 0,
+        pplDelta: 0,
+        effort: 6,
+        rating: "Candidate (proj.)",
+        verdict: "Candidate: amortize qsa_idx_k and Q8_0 KV loads across pf_mc=64 to eliminate the +9.9 ms/tok O(ctx) growth (non-moe 13.5 ms/tok @2K -> 23.4 @16K). One of the two kernels needed to reach 150-200 t/s (4-6x) on top of A7.",
+        mechanism: "Prefill attention grows with ctx because each of the pf_mc=64 micro-chunk tokens reloads the indexer keys and sparse KV. Batch the indexer score + sparse attention over the micro-chunk so qsa_idx_k and Q8_0 KV are read once per block group; target removing the +9.9 ms/tok 2K->16K non-moe growth (13.5 -> 23.4 ms/tok). Not implemented; decodeDelta 0 (prefill-only).",
+        source: "A7 measurement (non-moe 13.5/19.2/23.4 ms/tok); src/consts.v indexer_budget=2048"
+      },
+      {
+        id: "B7",
+        name: "Register-Tiled sm_61 __dp4a MMQ",
+        short: ["Register-Tiled MMQ", "gemm_q3k + soa"],
+        branch: "B",
+        tier: 3,
+        kind: "normal",
+        prereqs: ["T0"],
+        decodeDelta: 0,
+        impactShort: "prefill moe 14.3->~2.5 (proj.)",
+        prefill: "target 150-200 t/s with B6",
+        ttft: "—",
+        vramMiB: 0,
+        rssGiB: 0,
+        pplDelta: 0,
+        effort: 10,
+        rating: "Candidate (proj.)",
+        verdict: "Candidate: raise M=64 MoE (gemm_q3k) and dense/shared (gemm_q4_0_soa) GEMM utilization from ~155-230 GFLOP/s (<3% of GP107 __dp4a peak) toward 1-2 TOPS; projected moe 14.3->~2.5 ms/tok. One of the two kernels needed for 150-200 t/s (4-6x) on top of A7.",
+        mechanism: "Register-tiled __dp4a MMQ for sm_61: tile the M=64 expert GEMM and dense/shared GEMMs across warps/registers to cut redundant weight loads and raise ALU utilization from ~155-230 GFLOP/s toward 1-2 TOPS. Targets the 12.9-16.1 ms/tok gemm_q3k term (14.3 @8K) -> ~2.5 ms/tok. Not implemented; decodeDelta 0 (prefill-only).",
+        source: "A7 measurement (gemm_q3k 12.9-16.1 ms/tok @ ~155 GFLOP/s); src/qwen4_sm61.cubin res-usage"
       },
 
       {
@@ -1157,7 +1199,7 @@
   // presets, traps, and HUD; shared nodes appear in both views.
   const ENGINE_OWNERS = {
     gguf: ["A1", "A3", "A4", "A5", "A6", "B3", "B4", "B5", "C1", "C3", "C4"],
-    q4e: ["A7", "A8", "B1", "B2", "C2", "D1", "D2"],
+    q4e: ["A7", "A8", "B1", "B2", "B6", "B7", "C2", "D1", "D2"],
     shared: ["T0", "A2"]
   };
   for (const node of DATA.nodes) {
