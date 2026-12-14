@@ -460,6 +460,22 @@ fn cmd_selftest() {
 		println('plan(1200 MiB): refused, as intended')
 	}
 
+	mut idx_layout_ok := true
+	for ctx in [4096, 8192, 16384, 32768] {
+		layout_ok := selftest_idx_scores_layout(ctx) or {
+			println('FAIL: idx_scores layout check ctx ${ctx}: ${err}')
+			false
+		}
+		if !layout_ok {
+			println('FAIL: idx_scores overlaps persistent state at ctx ${ctx}')
+			idx_layout_ok = false
+			ok = false
+		}
+	}
+	if idx_layout_ok {
+		println('idx_scores layout: ctx 32768 = ${idx_scores_bytes(32768)} B, no overlap')
+	}
+
 	status := if ok { 'PASS' } else { 'FAIL' }
 	println('SELFTEST ${status}')
 	if !ok {

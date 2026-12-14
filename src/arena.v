@@ -32,6 +32,12 @@ fn align_u64(v u64, a u64) u64 {
 	return (v + a - 1) & ~(a - 1)
 }
 
+// qwen4_qsa_index writes one score per indexer group, so the buffer must cover
+// ceil(ctx / indexer_ratio) floats (32 KiB at ctx=32768).
+fn idx_scores_bytes(ctx int) u64 {
+	return u64((ctx + indexer_ratio - 1) / indexer_ratio) * 4
+}
+
 // ------------------------------------------------------------- pure layout
 
 pub struct ArenaRegion {
@@ -120,7 +126,7 @@ pub mut:
 	q8_buf        u64 // [8192] int8 activation codes (shared GEMV input)
 	d8_buf        u64 // [256] f32 block scales
 	s8_buf        u64 // [256] f32 block sums
-	idx_scores    u64 // [indexer_budget] f32
+	idx_scores    u64 // [ctx / indexer_ratio] f32
 	idx_n_active  u64 // [64] B int
 	idx_roll_sum  u64 // [n_qsa][128] f32, persists across tokens
 	prefill_exp0  u64
@@ -139,7 +145,7 @@ fn (mut c ViewCursor) take(n u64) u64 {
 	return p
 }
 
-fn carve_scratch(base u64) !(ScratchViews, u64) {
+fn carve_scratch(base u64, ctx int) !(ScratchViews, u64) {
 	mut c := ViewCursor{off: base}
 	mut v := ScratchViews{}
 	d := u64(d_model) * 4
@@ -184,7 +190,7 @@ fn carve_scratch(base u64) !(ScratchViews, u64) {
 	v.q8_buf = c.take(u64(d_model) * 4) // 8192 B: activation codes up to n=8192
 	v.d8_buf = c.take(u64(hc_streams * d_model / 32) * 4) // 256 scales (n up to 8192)
 	v.s8_buf = c.take(u64(hc_streams * d_model / 32) * 4)
-	v.idx_scores = c.take(u64(indexer_budget) * 4)
+	v.idx_scores = c.take(idx_scores_bytes(ctx))
 	v.idx_n_active = c.take(64)
 	v.idx_roll_sum = c.take(u64(n_blocks * qsa_per_block) * u64(indexer_head_dim) * 4)
 	v.prefill_exp0 = c.take(u64(expert_bytes))
@@ -262,7 +268,7 @@ pub mut:
 	sorted_w    u64 // [pf_b*top_k] f32  CSR bucket weights
 }
 
-fn carve_prefill_scratch(base u64, b_tokens u64) !(PrefillScratchViews, u64) {
+fn carve_prefill_scratch(base u64, b_tokens u64, ctx int) !(PrefillScratchViews, u64) {
 	mut c := ViewCursor{off: base}
 	mut v := PrefillScratchViews{}
 	d := u64(d_model) * 4
@@ -302,7 +308,7 @@ fn carve_prefill_scratch(base u64, b_tokens u64) !(PrefillScratchViews, u64) {
 	v.idx_qk = c.take(mc * u64((indexer_heads + 1) * indexer_head_dim) * 4)
 	v.active_groups = c.take(u64(indexer_budget / indexer_ratio) * 2)
 	v.split_kv_out = c.take(u64(qsa_hq) * 8 * (u64(qsa_head_dim) + 2) * 4)
-	v.idx_scores = c.take(u64(indexer_budget) * 4)
+	v.idx_scores = c.take(idx_scores_bytes(ctx))
 	v.idx_n_active = c.take(64)
 	v.rope = c.take(4 * 32 * 4)
 
@@ -324,6 +330,21 @@ fn carve_prefill_scratch(base u64, b_tokens u64) !(PrefillScratchViews, u64) {
 	v.sorted_w = c.take(b * u64(top_k) * 4)
 
 	return v, c.off - base
+}
+
+// Regression guard for the P0 decode overflow: scores[ngroups] must not spill
+// into idx_n_active / idx_roll_sum (decode) or idx_n_active / rope (prefill).
+fn selftest_idx_scores_layout(ctx int) !bool {
+	need := idx_scores_bytes(ctx)
+	sv, _ := carve_scratch(0, ctx)!
+	if sv.idx_scores + need > sv.idx_roll_sum {
+		return false
+	}
+	pv, _ := carve_prefill_scratch(0, u64(pf_b), ctx)!
+	if pv.idx_scores + need > pv.idx_n_active {
+		return false
+	}
+	return true
 }
 
 // ------------------------------------------------------------------- host
@@ -488,7 +509,7 @@ pub fn arena_init(mut drv CudaDriver, experts_len u64, hdr_expert_bytes u64,
 			else { return error('unknown arena region ${r.name}') }
 		}
 	}
-	sviews, sused := carve_scratch(a.d_scratch)!
+	sviews, sused := carve_scratch(a.d_scratch, plan.ctx)!
 	a.scratch = sviews
 	a.scratch_used = sused
 	// The prefill overlay is carved lazily in Model.prefill_prepare(): at

@@ -2677,11 +2677,11 @@ fn (mut m Model) prefill_prepare() ! {
 	m.pf_clamp = m.n_pinned
 	stride := u64(m.arena.expert_stride)
 	if m.n_pinned > 0 && stride > 0 {
-		_, need := carve_prefill_scratch(0, u64(pf_b))!
+		_, need := carve_prefill_scratch(0, u64(pf_b), m.arena.plan.ctx)!
 		tail_slots := int((need + stride - 1) / stride)
 		clamp := m.n_pinned - tail_slots
 		if clamp > 0 {
-			pv, used := carve_prefill_scratch(m.d_pin_pool + u64(clamp) * stride, u64(pf_b))!
+			pv, used := carve_prefill_scratch(m.d_pin_pool + u64(clamp) * stride, u64(pf_b), m.arena.plan.ctx)!
 			if used <= u64(tail_slots) * stride {
 				m.arena.prefill = pv
 				m.pf_b_cur = int(pf_b)
@@ -2695,13 +2695,13 @@ fn (mut m Model) prefill_prepare() ! {
 	rem := u64(scratch_bytes) - (pf_base - m.arena.d_scratch)
 	mut b := 256
 	for cand in [int(pf_b), 1024, 512, 256] {
-		_, need := carve_prefill_scratch(0, u64(cand))!
+		_, need := carve_prefill_scratch(0, u64(cand), m.arena.plan.ctx)!
 		if need <= rem {
 			b = cand
 			break
 		}
 	}
-	pv, _ := carve_prefill_scratch(pf_base, u64(b))!
+	pv, _ := carve_prefill_scratch(pf_base, u64(b), m.arena.plan.ctx)!
 	m.arena.prefill = pv
 	m.pf_b_cur = b
 	m.pf_clamp = m.n_pinned

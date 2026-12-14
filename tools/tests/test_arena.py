@@ -59,6 +59,13 @@ def test_ladder_tiers_and_abort(vbin):
     assert "slab 1518919680 B" in out, out
 
 
+def test_idx_scores_never_overlaps_idx_roll_sum(vbin):
+    """The indexer writes ceil(ctx/ratio) score floats, not indexer_budget."""
+    r = subprocess.run([str(vbin), "--selftest"], capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "idx_scores layout: ctx 32768 = 32768 B, no overlap" in r.stdout, r.stdout
+
+
 def test_host_ram_guard_reports_numbers(vbin):
     r = subprocess.run([str(vbin), "--host-check"], capture_output=True,
                        text=True, timeout=120)
