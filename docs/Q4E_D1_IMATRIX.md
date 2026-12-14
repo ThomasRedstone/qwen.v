@@ -115,17 +115,20 @@ tools/d1_quant.c` and loaded through `ctypes`. It does the per-block weighted
 scale search + 1-pass coordinate refinement with fp16-rounded scales and emits
 raw `Q4_0`/`Q3_K` block bytes in the exact v1 layout.
 
-| step | C/OpenMP helper | (NumPy reference, tests only) |
-|---|---|---|
-| dequant FP8 → f32 (streamed) | I/O bound, shared | — |
-| `Q4_0` weighted (~2.85 B params, 89 M blocks) | ~10–20 s | minutes |
-| `Q3_K` weighted (~32.2 B params, 126 M super-blocks) | ~1.5–3 min | tens of min |
-| **quant math total** | **~2–4 min** | ~25–45 min (temp traffic) |
-| download 60 GB + write 14.39 GiB | network-bound, dominant | same |
+| step | measured (this host, 12 HW threads) |
+|---|---|
+| dequant FP8 → f32 (streamed) | I/O bound, shared |
+| `Q4_0` weighted (~2.85 B params, 89 M blocks) | ~0.8 min |
+| `Q3_K` weighted (~32.2 B params, 126 M super-blocks) | ~14 min |
+| **quant math total** | **~15 min** |
+| download 60 GB + write 14.39 GiB | network-bound, dominant |
 
-NumPy is used **only** as a small reference in `tools/tests/` to prove the C
-path matches and strictly beats RTN on weighted MSE. The C helper is chosen
-upfront to avoid tens of minutes of NumPy temp traffic on every rebuild.
+Measured `tools/tests/test_d1_quant.py::test_q3k_throughput`: ~38 M params/s,
+so 32.2 B routed params ≈ 14 min (the 19-candidate ±coordinate search is the
+cost, not I/O). This is above the initial 2–4 min guess but still small next to
+the 60 GB download; trimming `Q3_GRID` to ~9 candidates roughly halves it at a
+small quality cost if that trade is wanted. NumPy is used **only** as the test
+reference (it byte-matches the C helper on the same grids).
 
 ## 3. `--core-only` streaming flag for `tools/repack.py`
 
