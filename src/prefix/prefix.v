@@ -15,6 +15,9 @@ pub mut:
 	valid  bool
 	system bool
 	pinned bool
+	// Hash of the request's system/tools token span. Slot 0 keeps the primary
+	// shape; a different shape may not downgrade or evict it.
+	shape u32
 }
 
 pub struct Index {
@@ -55,18 +58,29 @@ pub fn (idx &Index) has(pos int, system bool) bool {
 /// every turn slot is occupied, the *smallest* prefix is evicted, and a smaller
 /// new snapshot is skipped: keeping the longest prefix saves the most future
 /// prefill (auxiliary short requests must not evict a long conversation).
-pub fn (mut idx Index) add(pos int, system bool) int {
+///
+/// `shape` identifies the request's system/tools span. Slot 0 (the system
+/// snapshot) only accepts the same shape, or a strictly larger different shape
+/// when it is not pinned; a shorter/different shape cannot displace it. This
+/// keeps a large main-agent prompt from being replaced by a request that only
+/// shares a short opening (e.g. a summarization call with a different system).
+pub fn (mut idx Index) add(pos int, system bool, shape u32) int {
 	if system {
+		s0 := idx.slots[0]
+		if s0.valid && s0.shape != shape && (s0.pinned || pos <= s0.pos) {
+			return -1
+		}
 		idx.slots[0] = Snapshot{
 			pos:    pos
 			valid:  true
 			system: true
-			pinned: idx.slots[0].pinned
+			pinned: s0.pinned
+			shape:  shape
 		}
 		return 0
 	}
 	for i in 1 .. max_snapshots {
-		if idx.slots[i].valid && idx.slots[i].pos == pos {
+		if idx.slots[i].valid && idx.slots[i].pos == pos && idx.slots[i].shape == shape {
 			return i
 		}
 	}
@@ -77,6 +91,7 @@ pub fn (mut idx Index) add(pos int, system bool) int {
 				valid:  true
 				system: false
 				pinned: false
+				shape:  shape
 			}
 			return i
 		}
@@ -105,6 +120,7 @@ pub fn (mut idx Index) add(pos int, system bool) int {
 		valid:  true
 		system: false
 		pinned: false
+		shape:  shape
 	}
 	return min_slot
 }

@@ -2441,13 +2441,16 @@ fn (mut rt GgufRuntime) take_prefix_snapshot_internal(pos int, system bool, toke
 	if !rt.prefix.enabled || pos <= 0 || pos > rt.ctx_cap {
 		return
 	}
+	if !force && !system && rt.prefix.other_shape {
+		return
+	}
 	if !force && rt.prefix.min_snap_tokens > 0 && pos < rt.prefix.min_snap_tokens {
 		return
 	}
 	if tokens.len < pos {
 		return
 	}
-	slot := rt.prefix.index.add(pos, system)
+	slot := rt.prefix.index.add(pos, system, rt.prefix.req_shape)
 	if slot < 0 {
 		// Keeping a longer turn snapshot saves more future prefill.
 		return

@@ -11,10 +11,28 @@
 module main
 
 import os
+import prefix
 import uds
 
 fn uds_elapsed_ms(t0 u64) int {
 	return int((C.qw4_now_us() - t0) / 1000)
+}
+
+// FNV-1a over the request's system/tools span. Requests that share this shape
+// can reuse each other's snapshots; a different shape (e.g. a summarization
+// call with a shorter system prompt) must not evict the primary's snapshots.
+fn request_shape(ids []u32, snap_at int) u32 {
+	if snap_at <= 0 || snap_at > ids.len {
+		return 0
+	}
+	return disk_prefix_hash(ids, snap_at)
+}
+
+// True when this request's system/tools span differs from the primary (slot 0)
+// shape. When the primary shape is unknown (shape 0) nothing is gated.
+fn shape_is_other(index prefix.Index, shape u32) bool {
+	primary := index.slots[0]
+	return primary.valid && primary.shape != 0 && shape != 0 && shape != primary.shape
 }
 
 // On a cold reset, log a decoded window around the first diverging token so a
@@ -74,6 +92,9 @@ fn (mut m Model) run_uds_request(mut server uds.Server, req uds.GenerateRequest)
 	// restore the highest snapshot <= lcp; an exact continuation keeps the live
 	// state and skips the cached prefix entirely.
 	plan := m.prepare_prefix(req.prompt_ids)!
+	shape := request_shape(req.prompt_ids, req.snapshot_at)
+	m.prefix.req_shape = shape
+	m.prefix.other_shape = shape_is_other(m.prefix.index, shape)
 	hit_pct := int(f64(plan.hit) * 100.0 / f64(req.prompt_ids.len))
 	mut diverge := ''
 	mut mismatch := ''
@@ -433,6 +454,9 @@ fn run_uds_gguf_request(mut server uds.Server, mut rt GgufRuntime, req uds.Gener
 	}
 	t0 := C.qw4_now_us()
 	prompt_len := req.prompt_ids.len
+	shape := request_shape(req.prompt_ids, req.snapshot_at)
+	rt.prefix.req_shape = shape
+	rt.prefix.other_shape = shape_is_other(rt.prefix.index, shape)
 	hit_pct := if prompt_len > 0 { plan.hit * 100 / prompt_len } else { 0 }
 	mut diverge := ''
 	mut mismatch := ''

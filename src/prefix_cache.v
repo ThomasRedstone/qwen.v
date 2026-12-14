@@ -86,6 +86,12 @@ pub mut:
 	// Skip snapshots below this many tokens so tiny auxiliary requests (e.g.
 	// thread titles) don't churn the two RAM slots or write junk .qkv files.
 	min_snap_tokens int
+	// Per-request system/tools shape and whether it differs from the primary
+	// (slot 0) shape. Other-shape requests still prefill but must not snapshot a
+	// turn: their KV state belongs to a different prompt, and capturing it would
+	// evict the main conversation's turn snapshot and write a junk .qkv.
+	req_shape   u32
+	other_shape bool
 	// Disk warm tier (see kv_disk.v).
 	disk_dir             string
 	disk_fp              string
@@ -494,6 +500,9 @@ fn (mut m Model) take_prefix_snapshot_internal(pos int, system bool, tokens []u3
 	if !m.prefix.enabled || pos <= 0 || pos > m.arena.plan.ctx {
 		return
 	}
+	if !force && !system && m.prefix.other_shape {
+		return
+	}
 	if !force && m.prefix.min_snap_tokens > 0 && pos < m.prefix.min_snap_tokens {
 		return
 	}
@@ -503,7 +512,7 @@ fn (mut m Model) take_prefix_snapshot_internal(pos int, system bool, tokens []u3
 	if m.ple_pending {
 		return error('cannot snapshot with a pending engram prefetch')
 	}
-	slot := m.prefix.index.add(pos, system)
+	slot := m.prefix.index.add(pos, system, m.prefix.req_shape)
 	if slot < 0 {
 		// Keeping a longer turn snapshot saves more future prefill.
 		return

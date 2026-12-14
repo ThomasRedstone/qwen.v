@@ -729,6 +729,7 @@ fn (mut m Model) restore_disk_entry(idx int) !int {
 		valid:  true
 		system: entry.system
 		pinned: false
+		shape:  if entry.system { disk_prefix_hash(entry.tokens, entry.pos) } else { u32(0) }
 	}
 	m.restore_prefix_snapshot(slot)!
 	m.prefix.cached.clear()
@@ -752,6 +753,7 @@ fn (mut rt GgufRuntime) restore_disk_entry(idx int) !int {
 		valid:  true
 		system: entry.system
 		pinned: false
+		shape:  if entry.system { disk_prefix_hash(entry.tokens, entry.pos) } else { u32(0) }
 	}
 	rt.restore_prefix_snapshot(slot)!
 	rt.prefix.cached.clear()
