@@ -185,6 +185,8 @@ fn read_core_header(path string) !CoreHeader {
 
 // --------------------------------------------------------------- model
 
+type PrefillProgressFn = fn (voidptr, int, int)
+
 pub struct Model {
 pub mut:
 	drv        &CudaDriver
@@ -221,6 +223,13 @@ pub mut:
 	ple_slots   [16]int
 	ple_pending bool
 	ple_submit_us u64
+	// Optional prefill progress hook (serve_uds uses this to emit HUD progress
+	// at layer granularity without shrinking the pf_b chunk).
+	pf_prog_active bool
+	pf_prog_cb     PrefillProgressFn = unsafe { nil }
+	pf_prog_ctx    voidptr
+	pf_prog_base   int
+	pf_prog_total  int
 	// B8a async prefill PLE prefetch: one worker fills the next chunk's pinned
 	// host buffer while the GPU runs the current chunk.
 	ple_pf_th      thread int
@@ -2976,6 +2985,10 @@ fn (mut m Model) prefill_sub(ids []u32, off int, n int, pos0 int, is_final bool,
 		t_hc3 := C.qw4_now_us()
 		m.pf_hc_post_batch(pv.h_streams, pv.inj2, pv.x_out, n)!
 		m.pf_stat_hc_us += C.qw4_now_us() - t_hc3
+		if m.pf_prog_active && m.pf_prog_total > 0 {
+			done := pos0 + (n * (l + 1)) / n_layers - m.pf_prog_base
+			m.pf_prog_cb(m.pf_prog_ctx, done, m.pf_prog_total)
+		}
 	}
 
 	// Join any next-chunk prefetch so no worker outlives this call's buffers.

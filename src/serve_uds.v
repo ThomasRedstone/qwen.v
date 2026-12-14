@@ -53,31 +53,59 @@ fn mismatch_window(mut server uds.Server, cached []u32, fresh []u32, at int) str
 	return ' mismatch@${at} cached[${lo}..${hi_c}]="${c_text}" new[${lo}..${hi_n}]="${n_text}"'
 }
 
-// Prefill in pf_b batches, emitting a `progress` frame after each so the HUD can
-// show a live prefill rate. `base` is where the cache resumed (tokens before it
-// were skipped); `total` is the number of tokens actually being prefilled.
+struct PrefillProgCtx {
+mut:
+	server &uds.Server
+	req_id string
+}
+
+fn prefill_progress_cb(ctx voidptr, done int, total int) {
+	mut c := unsafe { &PrefillProgCtx(ctx) }
+	c.server.send_progress(c.req_id, done, total)
+}
+
+// Prefill in pf_b batches (only snapshot_at splits a prompt), emitting HUD
+// progress at layer granularity from inside prefill_sub. `base` is where the
+// cache resumed (tokens before it were skipped); `total` is the number of tokens
+// actually being prefilled.
 fn (mut m Model) prefill_with_progress(mut server uds.Server, req_id string, ids []u32,
 	start_pos int, base int, total int, sample bool, temp f32) !u32 {
+	m.prefill_prepare()!
 	m.pf_stat_hc_us = 0
 	m.pf_stat_attn_us = 0
 	m.pf_stat_moe_us = 0
 	m.pf_stat_ple_us = 0
 	m.pf_stat_head_us = 0
+	mut pctx := PrefillProgCtx{
+		server: &server
+		req_id: req_id
+	}
+	m.pf_prog_ctx = voidptr(&pctx)
+	m.pf_prog_cb = prefill_progress_cb
+	m.pf_prog_base = base
+	m.pf_prog_total = total
+	m.pf_prog_active = true
+	cap := if m.pf_b_cur > 0 { m.pf_b_cur } else { pf_b }
 	mut i := 0
 	mut next := u32(0)
 	for i < ids.len {
 		if server.cancelled() {
+			m.pf_prog_active = false
+			m.prefill_release()
 			return error('cancelled')
 		}
-		n := if ids.len - i < pf_b { ids.len - i } else { pf_b }
+		n := if ids.len - i < cap { ids.len - i } else { cap }
 		is_final := sample && (i + n >= ids.len)
-		next = m.prefill_sub(ids, i, n, start_pos + i, is_final, temp)!
-		i += n
-		if total > 0 {
-			server.send_progress(req_id, start_pos + i - base, total)
+		next = m.prefill_sub(ids, i, n, start_pos + i, is_final, temp) or {
+			m.pf_prog_active = false
+			m.prefill_release()
+			return err
 		}
+		i += n
 	}
+	m.pf_prog_active = false
 	m.pos = start_pos + ids.len
+	m.prefill_release()
 	return next
 }
 
@@ -409,8 +437,8 @@ fn run_uds_session(core string, tokenizer_path string, threads int, socket_path 
 }
 
 // GGUF prefill is one token at a time, so report progress in small batches.
-// The .q4e path uses pf_b (256); at ~10 tok/s that would leave the HUD at 0%
-// for ~25 s between frames. 16 keeps the bar moving without flooding the socket.
+// The .q4e path emits layer-granularity progress from prefill_sub while still
+// using full pf_b (2048) chunks.
 const gguf_pf_progress = 16
 
 // Forward prompt tokens while emitting `progress` frames for the HUD. `base` is

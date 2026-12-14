@@ -20,7 +20,7 @@ CU_SRCS := csrc/kernels_all.cu csrc/gemv_sm61.cu csrc/hc_mix_sm61.cu \
 
 .PHONY: all preflight consts kernels gate0 gate0-params cubin driver test-engram bench-gemv clean test-parity-build test-hc-ple test-gdn test-qsa test-moe test-prefill-kernels test-gguf-kernels probe-vram parity determinism check-ckpt pack pack-hf check-hf synthetic-full tokenizer-bin serve-uds test-uds test-prefix
 
-all: gate0
+all: gate0 driver
 
 preflight:
 	@$(V) version
@@ -65,7 +65,7 @@ bin/qwen4_serve: $(V_SRCS) src/qwen4_sm61.cubin src/qwen4_sm61.ptx $(CSRC_OBJ)
 	$(V) -prod -cc gcc -o $@ src/
 
 # Gate G1.1: libcuda.so.1 only, no libcudart, no stubs rpath.
-driver: bin/qwen4_gp107
+driver: bin/qwen4_gp107 bin/qwen4_serve
 	@./bin/qwen4_gp107 --selftest
 	@readelf -d bin/qwen4_gp107 | grep -q 'libcuda.so.1' && echo "G1.1 libcuda.so.1: ok"
 	@! readelf -d bin/qwen4_gp107 | grep -q 'libcudart' && echo "G1.1 no libcudart: ok"
