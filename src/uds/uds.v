@@ -736,6 +736,15 @@ pub fn (d &Detokenizer) decode_id(id u32) []u8 {
 	return out
 }
 
+/// Best-effort decode of a token run, for compact one-line diagnostics.
+pub fn (mut s Server) decode_ids(ids []u32) string {
+	mut out := []u8{cap: ids.len * 4}
+	for id in ids {
+		out << s.detok.decode_id(id)
+	}
+	return out.bytestr()
+}
+
 pub fn (mut b Utf8Buffer) reset() {
 	b.pending = []u8{}
 }

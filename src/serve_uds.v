@@ -17,6 +17,24 @@ fn uds_elapsed_ms(t0 u64) int {
 	return int((C.qw4_now_us() - t0) / 1000)
 }
 
+// On a cold reset, log a decoded window around the first diverging token so a
+// per-turn prompt change (e.g. Zed's dynamic context) is visible in the log.
+fn mismatch_window(mut server uds.Server, cached []u32, fresh []u32, at int) string {
+	width := 12
+	lo := if at - width > 0 { at - width } else { 0 }
+	hi_c := if at + width + 1 < cached.len { at + width + 1 } else { cached.len }
+	hi_n := if at + width + 1 < fresh.len { at + width + 1 } else { fresh.len }
+	mut c_text := server.decode_ids(cached[lo..hi_c]).replace('\n', '\\n').replace('\r', '\\r').replace('\t', '\\t')
+	mut n_text := server.decode_ids(fresh[lo..hi_n]).replace('\n', '\\n').replace('\r', '\\r').replace('\t', '\\t')
+	if c_text.len > 200 {
+		c_text = c_text[..200] + '...'
+	}
+	if n_text.len > 200 {
+		n_text = n_text[..200] + '...'
+	}
+	return ' mismatch@${at} cached[${lo}..${hi_c}]="${c_text}" new[${lo}..${hi_n}]="${n_text}"'
+}
+
 // Prefill in pf_b batches, emitting a `progress` frame after each so the HUD can
 // show a live prefill rate. `base` is where the cache resumed (tokens before it
 // were skipped); `total` is the number of tokens actually being prefilled.
@@ -58,10 +76,14 @@ fn (mut m Model) run_uds_request(mut server uds.Server, req uds.GenerateRequest)
 	plan := m.prepare_prefix(req.prompt_ids)!
 	hit_pct := int(f64(plan.hit) * 100.0 / f64(req.prompt_ids.len))
 	mut diverge := ''
+	mut mismatch := ''
 	if plan.lcp < m.prefix.cached.len && plan.lcp < req.prompt_ids.len {
 		diverge = ' diverge_at=${plan.lcp} cached_tok=${m.prefix.cached[plan.lcp]} new_tok=${req.prompt_ids[plan.lcp]}'
+		if plan.reset {
+			mismatch = mismatch_window(mut server, m.prefix.cached, req.prompt_ids, plan.lcp)
+		}
 	}
-	println('prefix: prompt=${req.prompt_ids.len} cached=${m.prefix.cached.len} lcp=${plan.lcp} start=${plan.start} hit=${plan.hit}(${hit_pct}%) restored=${plan.restored} reset=${plan.reset} snap_at=${req.snapshot_at}${diverge}')
+	println('prefix: prompt=${req.prompt_ids.len} cached=${m.prefix.cached.len} lcp=${plan.lcp} start=${plan.start} hit=${plan.hit}(${hit_pct}%) restored=${plan.restored} reset=${plan.reset} snap_at=${req.snapshot_at}${diverge}${mismatch}')
 	C.qw4_flush_stdout()
 	server.send_prefix(req.req_id, prefix_info(&m.prefix, plan, req.prompt_ids.len,
 		req.snapshot_at, req.prompt_ids))
@@ -413,10 +435,14 @@ fn run_uds_gguf_request(mut server uds.Server, mut rt GgufRuntime, req uds.Gener
 	prompt_len := req.prompt_ids.len
 	hit_pct := if prompt_len > 0 { plan.hit * 100 / prompt_len } else { 0 }
 	mut diverge := ''
+	mut mismatch := ''
 	if plan.lcp < rt.prefix.cached.len && plan.lcp < prompt_len {
 		diverge = ' diverge_at=${plan.lcp} cached_tok=${rt.prefix.cached[plan.lcp]} new_tok=${req.prompt_ids[plan.lcp]}'
+		if plan.reset {
+			mismatch = mismatch_window(mut server, rt.prefix.cached, req.prompt_ids, plan.lcp)
+		}
 	}
-	println('prefix: prompt=${prompt_len} cached=${rt.prefix.cached.len} lcp=${plan.lcp} start=${plan.start} hit=${plan.hit}(${hit_pct}%) restored=${plan.restored} reset=${plan.reset} snap_at=${req.snapshot_at}${diverge}')
+	println('prefix: prompt=${prompt_len} cached=${rt.prefix.cached.len} lcp=${plan.lcp} start=${plan.start} hit=${plan.hit}(${hit_pct}%) restored=${plan.restored} reset=${plan.reset} snap_at=${req.snapshot_at}${diverge}${mismatch}')
 	C.qw4_flush_stdout()
 	server.send_prefix(req.req_id, prefix_info(&rt.prefix, plan, prompt_len, req.snapshot_at,
 		req.prompt_ids))
