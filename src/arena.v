@@ -26,6 +26,10 @@ const arena_pinned_moe_pkt = u64(4096)
 const arena_pinned_y_delta = u64(8192)
 const arena_pinned_logits = u64(995328) // align_up(248320*4, 4096)
 const arena_pinned_prefill = u64(32) * 1024 * 1024
+// B8a async PLE prefetch: two pf_b-sized Q8_1 gather buffers (2 * 2048 * 2560)
+// plus one chunk's row-id table (2048 * 16 * 8).
+const arena_pinned_ple_batch = u64(2) * 2048 * 2560
+const arena_pinned_ple_rows = u64(2048) * 16 * 8
 // B6b batched RoPE table staging: 32 micro-chunks per pf_b chunk, 64 tokens x
 // 128 f32 (cos/sin at pos and group start) per micro-chunk.
 const arena_rope_batch_bytes = u64(32) * u64(64) * 512
@@ -406,6 +410,8 @@ pub mut:
 	h_rope_batch  voidptr // B6b ring: 32 micro-chunks x 32 KiB
 	h_kv_tmp      voidptr // 8 KiB pinned: DtoH of K/V, quantise, HtoD
 	h_prefill_stg voidptr
+	h_ple_batch   voidptr // B8a double-buffered gathered PLE Q8_1 rows (host)
+	h_ple_rows    voidptr // B8a chunk row-id table for the prefetch worker
 	pinned_bytes  u64
 
 	// pageable host pools (never pinned)
@@ -453,6 +459,7 @@ pub fn arena_init(mut drv CudaDriver, experts_len u64, hdr_expert_bytes u64,
 	pinned := arena_pinned_ring + arena_pinned_moe_pkt + arena_pinned_y_delta
 		+ u64(hc_streams) * u64(d_model) * 4 + arena_pinned_logits + 4096 + 4096 + 4096
 		+ 8192 + arena_pinned_prefill + arena_rope_batch_bytes
+		+ arena_pinned_ple_batch + arena_pinned_ple_rows
 	lim := C.qw4_memlock_limit()
 	if lim != 0 && pinned > lim {
 		return error('pinned staging needs ${pinned} B but RLIMIT_MEMLOCK=${lim}; raise it (ulimit -l)')
@@ -538,6 +545,8 @@ pub fn arena_init(mut drv CudaDriver, experts_len u64, hdr_expert_bytes u64,
 	a.h_rope_batch = drv.host_alloc(arena_rope_batch_bytes, cu_memhostalloc_portable)!
 	a.h_kv_tmp = drv.host_alloc(8192, cu_memhostalloc_portable)!
 	a.h_prefill_stg = drv.host_alloc(arena_pinned_prefill, cu_memhostalloc_portable)!
+	a.h_ple_batch = drv.host_alloc(arena_pinned_ple_batch, cu_memhostalloc_portable)!
+	a.h_ple_rows = drv.host_alloc(arena_pinned_ple_rows, cu_memhostalloc_portable)!
 	return a
 }
 
@@ -557,6 +566,8 @@ pub fn arena_free(mut a Arena, drv &CudaDriver) {
 	drv.host_free(a.h_rope_batch)
 	drv.host_free(a.h_kv_tmp)
 	drv.host_free(a.h_prefill_stg)
+	drv.host_free(a.h_ple_batch)
+	drv.host_free(a.h_ple_rows)
 	unsafe {
 		if a.h_experts != voidptr(0) {
 			C.qw4_munmap_anon(a.h_experts, u64(a.h_experts_len))

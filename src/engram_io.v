@@ -695,6 +695,26 @@ pub fn (mut io EngramIo) gather_q8_1(slots &int, dst voidptr) {
 	}
 }
 
+// Batch-read and gather `n_tokens` PLE rows into `dst` (n_tokens *
+// engram_q8_1_bytes, Q8_1 per token). Same two-token 32-slot pipelining as the
+// synchronous prefill loop; callers may run it on a worker thread provided
+// `io` has no other concurrent user.
+pub fn (mut io EngramIo) gather_ple_batch(rows &i64, n_tokens int, dst voidptr) ! {
+	mut gt := 0
+	for gt < n_tokens {
+		cnt := if n_tokens - gt < 2 { n_tokens - gt } else { 2 }
+		mut slots := [engram_slots]int{}
+		io.begin_rows(unsafe { &rows[gt * ngram_heads] }, cnt * ngram_heads, unsafe {
+			&slots[0] })!
+		io.wait_rows(unsafe { &slots[0] }, cnt * ngram_heads)!
+		for k in 0 .. cnt {
+			io.gather_q8_1(unsafe { &slots[k * ngram_heads] }, ptr_off(dst,
+				i64(gt + k) * i64(engram_q8_1_bytes)))
+		}
+		gt += cnt
+	}
+}
+
 pub fn (mut io EngramIo) close() {
 	io.close_uring()
 	if io.fd >= 0 {

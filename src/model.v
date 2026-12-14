@@ -221,6 +221,15 @@ pub mut:
 	ple_slots   [16]int
 	ple_pending bool
 	ple_submit_us u64
+	// B8a async prefill PLE prefetch: one worker fills the next chunk's pinned
+	// host buffer while the GPU runs the current chunk.
+	ple_pf_th      thread int
+	ple_pf_running bool
+	ple_pf_ready   bool
+	ple_pf_pos     int
+	ple_pf_n       int
+	ple_pf_slot    int
+	ple_pf_tag     u64
 	rng         [4]u64
 	prefix      PrefixCache
 
@@ -375,6 +384,11 @@ pub fn model_init(drv &CudaDriver, arena &Arena, engram &EngramIo, has_engram bo
 }
 
 pub fn (mut m Model) destroy() {
+	if m.ple_pf_running {
+		m.ple_pf_th.wait()
+		m.ple_pf_running = false
+		m.ple_pf_ready = false
+	}
 	m.prefix.free()
 	if m.cpu_pool != voidptr(0) {
 		C.avx2_moe_pool_destroy(m.cpu_pool)
@@ -1840,6 +1854,61 @@ fn ple_rows_for(hist &u32, pos int) [16]i64 {
 	return rows
 }
 
+// B8a: prefetch identity covers the chunk's tokens plus the two preceding
+// tokens (PLE n-gram rows hash the previous 1-2 tokens), so a ready buffer is
+// reused only for the exact same chunk in the same sequence context.
+fn prefill_chunk_tag(ids []u32, off int, n int, pos0 int, hist &u32) u64 {
+	mut h := u64(0xcbf29ce484222325) ^ u64(pos0) ^ (u64(n) << 32)
+	for t in 0 .. n {
+		h = (h ^ u64(ids[off + t])) * u64(0x100000001b3)
+	}
+	if pos0 >= 1 {
+		h = (h ^ u64(unsafe { hist[(pos0 - 1) & 7] })) * u64(0x100000001b3)
+	}
+	if pos0 >= 2 {
+		h = (h ^ u64(unsafe { hist[(pos0 - 2) & 7] })) * u64(0x100000001b3)
+	}
+	return h
+}
+
+fn fill_prefill_ple_rows(rows voidptr, hist &u32, ids []u32, off int, n int, pos0 int) {
+	mut h := [8]u32{}
+	for i in 0 .. 8 {
+		h[i] = unsafe { hist[i] }
+	}
+	p := unsafe { &i64(rows) }
+	for t in 0 .. n {
+		h[(pos0 + t) & 7] = ids[off + t]
+		r := ple_rows_for(&h[0], pos0 + t)
+		for k in 0 .. ngram_heads {
+			unsafe {
+				p[t * ngram_heads + k] = r[k]
+			}
+		}
+	}
+}
+
+fn ple_prefetch_worker(io_p voidptr, rows voidptr, n_tokens int, dst voidptr) int {
+	mut io := unsafe { &EngramIo(io_p) }
+	io.gather_ple_batch(unsafe { &i64(rows) }, n_tokens, dst) or {
+		eprintln('prefill PLE prefetch failed: ${err}')
+		return 1
+	}
+	return 0
+}
+
+fn (mut m Model) ple_prefetch_drain() ! {
+	if m.ple_pf_running {
+		rc := m.ple_pf_th.wait()
+		m.ple_pf_running = false
+		if rc != 0 {
+			m.ple_pf_ready = false
+			return error('prefill PLE prefetch worker failed')
+		}
+		m.ple_pf_ready = true
+	}
+}
+
 fn (mut m Model) ple_inject() ! {
 	sc := m.arena.scratch
 	a := m.arena
@@ -2797,7 +2866,28 @@ fn (mut m Model) prefill_sub(ids []u32, off int, n int, pos0 int, is_final bool,
 	inj_step := u64(hc_streams * 4)
 	l0_rows := m.has_engram
 
-	mut prows := [pf_b * 16]i64{}
+	// B8a: reuse the previous chunk's prefetched buffer if it matches, otherwise
+	// start gathering this chunk's PLE rows on a worker before embedding/layer 0.
+	m.ple_prefetch_drain()!
+	if l0_rows {
+		cur_tag := prefill_chunk_tag(ids, off, n, pos0, &m.tok_hist[0])
+		if !(m.ple_pf_ready && m.ple_pf_pos == pos0 && m.ple_pf_n == n
+			&& m.ple_pf_tag == cur_tag) {
+			m.ple_pf_ready = false
+			fill_prefill_ple_rows(a.h_ple_rows, &m.tok_hist[0], ids, off, n, pos0)
+			m.ple_pf_th = spawn ple_prefetch_worker(voidptr(m.engram), a.h_ple_rows, n,
+				a.h_ple_batch)
+			m.ple_pf_running = true
+			m.ple_pf_ready = false
+			m.ple_pf_pos = pos0
+			m.ple_pf_n = n
+			m.ple_pf_slot = 0
+			m.ple_pf_tag = cur_tag
+		}
+	} else {
+		m.ple_pf_ready = false
+	}
+
 	for t in 0 .. n {
 		id := ids[off + t]
 		m.tok_hist[(pos0 + t) & 7] = id
@@ -2806,35 +2896,43 @@ fn (mut m Model) prefill_sub(ids []u32, off int, n int, pos0 int, is_final bool,
 		m.drv.memcpy_htod_async(pv.h_streams + u64(t) * hcsz, a.h_emb_row, u64(hc_streams * d_model) * 4,
 			m.compute)!
 		m.drv.stream_sync(m.compute)! // a.h_emb_row is reused next iteration
-		// PLE rows must be captured now: tok_hist is an 8-slot ring, so by layer 1
-		// it only holds the last 8 tokens and early positions would read stale ids.
-		if l0_rows {
-			r := ple_rows_for(unsafe { &m.tok_hist[0] }, pos0 + t)
-			for h in 0 .. 16 {
-				prows[t * 16 + h] = r[h]
-			}
-		}
 	}
 
 	for l in 0 .. n_layers {
 		is_qsa := (l & 3) == 3
 		if l == engram_layer && m.has_engram {
 			t_ple := C.qw4_now_us()
-			mut gt := 0
-			for gt < n {
-				cnt := if n - gt < 2 { n - gt } else { 2 }
-				mut slots := [32]int{}
-				m.engram.begin_rows(unsafe { &prows[gt * 16] }, cnt * ngram_heads, unsafe {
-					&slots[0] })!
-				m.engram.wait_rows(unsafe { &slots[0] }, cnt * ngram_heads)!
-				for k in 0 .. cnt {
-					m.engram.gather_q8_1(unsafe { &slots[k * ngram_heads] }, voidptr(u64(a.h_prefill_stg) +
-						u64(gt + k) * u64(engram_q8_1_bytes)))
-				}
-				gt += cnt
+			m.ple_prefetch_drain()!
+			if !m.ple_pf_ready {
+				return error('prefill PLE prefetch missing')
 			}
-			m.drv.memcpy_htod_async(pv.ple_gather, a.h_prefill_stg,
-				u64(n) * u64(engram_q8_1_bytes), m.compute)!
+			slot := m.ple_pf_slot
+			m.ple_pf_ready = false
+			chunk_stride := u64(pf_b) * u64(engram_q8_1_bytes)
+			hbuf := unsafe { voidptr(u64(a.h_ple_batch) + u64(slot) * chunk_stride) }
+			m.drv.memcpy_htod_async(pv.ple_gather, hbuf, u64(n) * u64(engram_q8_1_bytes),
+				m.compute)!
+			// Start the next chunk's gather now so it overlaps the remaining layers
+			// of this chunk (and the next chunk's embedding/layer 0).
+			next_off := off + n
+			if next_off < ids.len {
+				cap := if m.pf_b_cur > 0 { m.pf_b_cur } else { pf_b }
+				next_n := if ids.len - next_off < cap { ids.len - next_off } else { cap }
+				next_pos := pos0 + n
+				fill_prefill_ple_rows(a.h_ple_rows, &m.tok_hist[0], ids, next_off, next_n,
+					next_pos)
+				next_slot := if slot == 0 { 1 } else { 0 }
+				ndst := unsafe { voidptr(u64(a.h_ple_batch) + u64(next_slot) * chunk_stride) }
+				m.ple_pf_th = spawn ple_prefetch_worker(voidptr(m.engram), a.h_ple_rows,
+					next_n, ndst)
+				m.ple_pf_running = true
+				m.ple_pf_ready = false
+				m.ple_pf_pos = next_pos
+				m.ple_pf_n = next_n
+				m.ple_pf_slot = next_slot
+				m.ple_pf_tag = prefill_chunk_tag(ids, next_off, next_n, next_pos,
+					&m.tok_hist[0])
+			}
 			mut pmc := 0
 			for pmc < n {
 				pbn := if n - pmc < pf_mc { n - pmc } else { pf_mc }
@@ -2879,6 +2977,9 @@ fn (mut m Model) prefill_sub(ids []u32, off int, n int, pos0 int, is_final bool,
 		m.pf_hc_post_batch(pv.h_streams, pv.inj2, pv.x_out, n)!
 		m.pf_stat_hc_us += C.qw4_now_us() - t_hc3
 	}
+
+	// Join any next-chunk prefetch so no worker outlives this call's buffers.
+	m.ple_prefetch_drain()!
 
 	if !is_final {
 		return u32(0)
@@ -3826,6 +3927,8 @@ fn (mut m Model) reseed(seed u64) {
 }
 
 fn (mut m Model) reset_session() ! {
+	m.ple_prefetch_drain()!
+	m.ple_pf_ready = false
 	reset_state(m.drv, m.arena)!
 	m.dyn_reset()!
 	m.pos = 0
