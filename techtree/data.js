@@ -77,9 +77,9 @@
     ],
 
     progress: {
-      updated: "2026-12-13",
-      head: "fff7706",
-      gates: "gate0 170/170 · test_gguf 22/22 · G1.1 · gpu_parity PASS · determinism bit-identical · C2 bit-exact",
+      updated: "2026-12-14",
+      head: "407d8e5",
+      gates: "gate0 170/170 · test_gguf 22/22 · G1.1 · gpu_parity PASS · determinism bit-identical · C2 bit-exact · B6a bit-exact",
       headline:
         "C2 dynamic cache landed (.q4e opt-in, +7% decode); static route calibration closed; GPU/CPU/prefill closed.",
       summary:
@@ -252,6 +252,14 @@
           evidence: "fff7706 · docs/PIN_HITRATE.md §C2",
           detail:
             "Deterministic sliding-window LRU into the 1440-slot slab, opt-in (QWEN4_PIN_DYNAMIC=1 in fff7706). Coverage 29.5→62.9% @4k / 28.5→62.7% @32k; cpu_moe 15.7–19.9→7.4–7.8 ms; decode 24.18→25.79 (K=8)/26.03 (K=2) tok/s (+7% mean, code +11–21%); sync_ms 13.5–14.0→16.0–18.9 ms; 0 extra VRAM, ~11 MiB host. Bit-exact: =0 reproduces pre-C2, =1 is deterministic. Gates: 170/170, test_gguf 22/22, G1.1, parity, determinism. Working tree flips default-on (uncommitted)."
+        },
+        {
+          id: "P22",
+          title: "B6a batched QSA indexer + topk512 (done)",
+          status: "done",
+          evidence: "407d8e5 · csrc/qsa_sm61.cu · src/kernels.v · src/model.v",
+          detail:
+            "Landed in 407d8e5: qwen4_qsa_index_score_batch warp-per-token tiled scoring + 32-group SMEM K tile, qwen4_qsa_topk512_batch __ballot_sync compaction, qwen4_qsa_attend_q8_dev device-resident n_active removing ~143k syncs @16K; batch scratch aliased into dead pv.moe_pkt_dev (0 new VRAM, pin = 1440 preserved), per-token fallback when bn>64. Bit-exact parity (gpu_parity qsa N={64,2048,2049,2052,4096,16384}; attend_q8_dev bit-diff 0/4096). Measured 2K 42.9 tok/s [23.28 ms/tok]; 16K 37.8 tok/s [26.45 ms/tok, attn 13.36 → 6.53 ms/tok, −6.83 ms/tok]. Remaining B6 sub-stages: B6c (batched HC/router/GDN/PLE) and B6b (batched QSA attend)."
         }
       ],
       measurements: {
@@ -306,7 +314,7 @@
         "Stale docs: tasks.md now reflects the implemented Phase 1; docs/GGUF_PHASE7.md has the final scorecard (§8) and 7c result (§9).",
         "Cold prefill is measured only at 512 tokens (GGUF 12.3 t/s / 41.77 s; .q4e 37.1 t/s / 13.82 s). There is no 4K/8K/16K measurement (T0's 155 s @2k is a projection); the external 209 t/s @16K claim is unverified."
       ],
-      next: "idx_scores >8K P0 fix → B7 (gemm_q3k + gemm_q4_0_soa v2) → B6a (batched QSA indexer)"
+      next: "B7 (gemm_q3k + gemm_q4_0_soa v2) → B6c (batched HC/router/GDN/PLE) → B6b (batched QSA attend)"
     },
 
     nodes: [
@@ -630,17 +638,17 @@
         kind: "normal",
         prereqs: ["T0"],
         decodeDelta: 0,
-        impactShort: "prefill 35.32→~8.2 ms/tok (proj.)",
-        prefill: "~122 t/s @16K · ~143 t/s @2K with B7 (proj.)",
+        impactShort: "B6a done: 2K 42.9 · 16K 37.8 t/s; B6b/B6c left",
+        prefill: "B6a: 42.9 t/s @2K · 37.8 t/s @16K; ~122 t/s @16K with B7+B6 (proj.)",
         ttft: "135 s @16K with B7 (proj.)",
         vramMiB: 0,
         rssGiB: 0,
         pplDelta: 0,
         effort: 6,
-        rating: "Candidate (proj.)",
-        verdict: "Candidate (.q4e, Branch B GPU kernels, decodeDelta: 0, pin = 1440 preserved): three stages remove the +8.3 ms/tok 2K→16K QSA growth and the non-MoE floor. Together A7 + B7 + B6 projects 35.32→~8.2 ms/tok (~122 t/s @16K, 135 s cold TTFT vs 579 s today; ~143 t/s @2K).",
-        mechanism: "Parent / Lane: Branch B (GPU kernels), broken into three stages (B6a / B6c / B6b). B6a (Batched QSA Indexer): tiled FP32 GEMM across pf_mc=64 queries (64x fewer idx_cache reads) + parallel top-512 compaction + device-resident n_active (eliminating ~143k DtoH syncs @16K). 6.44→~0.3 ms/tok (−6.1 ms/tok @16K). Requires P0 fix sizing idx_scores to ctx/indexer_ratio * 4 = 32 KiB to prevent >8K decode overflow into idx_roll_sum. B6c (Batched Non-MoE Floor): batch HC across pf_mc=64 (1.31M launches/chunk→~2k, 4.87→~1.5 ms/tok), batch router (0.69→~0.15 ms/tok), enable chunked gdn_step_batch (1.69→~0.3 ms/tok, fix 127-reg occupancy), and batch PLE io_uring + GEMMs (0.67→~0.2 ms/tok). Saves ~5.9 ms/tok. B6b (Batched QSA Sparse Attention): query-block tiled sparse attention + batched qsa_append/rope (2.76→~1.0 ms/tok, saving ~1.8 ms/tok). Scratch: aliases dead MoE buffers (moe_pkt_dev / moe_q8) during attention/HC micro-chunks (0 new tail slots, pin = 1440 preserved). Not implemented; decodeDelta 0 (prefill-only).",
-        source: "Prefill diag profile (A7, 00d75e1); src/arena.v; csrc/qsa_sm61.cu"
+        rating: "In progress (B6a done)",
+        verdict: "B6a landed in 407d8e5 (bit-exact, 0 new VRAM, pin = 1440 preserved): qwen4_qsa_index_score_batch warp-per-token + 32-group SMEM K tile, qwen4_qsa_topk512_batch __ballot_sync compaction, qwen4_qsa_attend_q8_dev device-resident n_active removing ~143k syncs @16K; aliased in pv.moe_pkt_dev. Measured 2K 42.9 tok/s [23.28 ms/tok], 16K 37.8 tok/s [26.45 ms/tok, attn 13.36 → 6.53 ms/tok, −6.83 ms/tok]. Remaining sub-stages: B6c (batched HC/router/GDN/PLE) and B6b (batched QSA attend); full-stack projection ~122 t/s @16K with B7.",
+        mechanism: "Parent / Lane: Branch B (.q4e GPU kernels, decodeDelta: 0, pin = 1440 preserved), broken into three stages (B6a / B6c / B6b). B6a (Batched QSA Indexer) DONE (407d8e5): qwen4_qsa_index_score_batch (warp-per-token tiled scoring, lane-strided FMA order + warp_sum tree, 32-group SMEM K tile), qwen4_qsa_topk512_batch (1 CTA/token radix top-byte cutoff + deterministic ascending-g __ballot_sync compaction, writes n_active on device), qwen4_qsa_attend_q8_dev/_q4_dev read n_active from device pointer removing per-token DtoH + cuStreamSynchronize (~143k syncs @16K); batch scratch aliases dead pv.moe_pkt_dev (0 new VRAM), with per-token fallback when bn>64; P0 idx_scores sizing landed in 27690d4. Bit-exact parity (gpu_parity qsa N={64,2048,2049,2052,4096,16384}; attend_q8_dev bit-diff 0/4096). Measured 2K 42.9 tok/s [23.28 ms/tok]; 16K 37.8 tok/s [26.45 vs 31.50 ms/tok, attn 13.36 → 6.53 ms/tok, −6.83 ms/tok]. B6c (Batched Non-MoE Floor) REMAINING: batch HC across pf_mc=64 (1.31M launches/chunk→~2k, 4.87→~1.5 ms/tok), batch router (0.69→~0.15 ms/tok), enable chunked gdn_step_batch (1.69→~0.3 ms/tok, fix 127-reg occupancy), and batch PLE io_uring + GEMMs (0.67→~0.2 ms/tok); saves ~5.9 ms/tok. B6b (Batched QSA Sparse Attention) REMAINING: query-block tiled sparse attention + batched qsa_append/rope (2.76→~1.0 ms/tok, saving ~1.8 ms/tok). Scratch continues to alias dead MoE buffers (moe_pkt_dev / moe_q8) during attention/HC micro-chunks (0 new tail slots, pin = 1440 preserved). B6c and B6b not implemented; decodeDelta 0 (prefill-only).",
+        source: "407d8e5 · 27690d4 · Prefill diag profile (A7, 00d75e1); csrc/qsa_sm61.cu · src/kernels.v · src/model.v"
       },
       {
         id: "B7",

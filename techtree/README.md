@@ -133,9 +133,15 @@ PCIe. Breakdown @16K (35.32 ms/tok): `moe_q3k` 11.35 ms (~177 GFLOP/s), `qsa_ind
 words + 1 scale/lane and Q4_0 8 int32 words/lane once per block, reuse across BM=16 /
 BM=8–16, `row_idx[BM]` in SMEM, ≥3 CTAs/SM, bit-exact; projected −13.2 ms/tok:
 28.3→~45 t/s @16K, 37.8→~73 t/s @2K) and **B6** Batched QSA & Non-MoE Prefill
-(B6a indexer 6.44→~0.3 ms/tok, B6c non-MoE floor saves ~5.9 ms/tok, B6b sparse
-attention + batched `qsa_append`/`qsa_rope` 2.76→~1.0 ms/tok; requires P0 `idx_scores`
-sizing to `ctx/indexer_ratio*4` = 32 KiB; aliases dead MoE buffers, 0 new tail slots).
+(**B6a done** in `407d8e5`: `qwen4_qsa_index_score_batch` warp-per-token + 32-group
+SMEM K tile, `qwen4_qsa_topk512_batch` `__ballot_sync` compaction, and
+`qwen4_qsa_attend_q8_dev` device `n_active` removing ~143k syncs @16K; aliased in
+`pv.moe_pkt_dev` with 0 new VRAM and `pin = 1440` preserved; bit-exact parity;
+measured **2K 42.9 t/s [23.28 ms/tok]**, **16K 37.8 t/s [26.45 ms/tok, attn
+13.36→6.53 ms/tok, −6.83 ms/tok]**. Remaining sub-stages: **B6c** batched
+HC/router/GDN/PLE (non-MoE floor saves ~5.9 ms/tok) and **B6b** batched QSA attend
+(query-block tiled sparse attention + batched `qsa_append`/`qsa_rope` 2.76→~1.0 ms/tok;
+P0 `idx_scores` sizing landed in `27690d4`; aliases dead MoE buffers, 0 new tail slots).
 Together A7 + B7 + B6 projects 35.32→~8.2 ms/tok (~122 t/s @16K, 135 s cold TTFT vs
 579 s today; ~143 t/s @2K). `A8` (Sparse QSA KV Ring) is
 a **candidate** for lossless 64K-128K context via a 16K-32K VRAM KV ring + pinned-RAM
@@ -159,21 +165,23 @@ grouped MoE kernel (`20760eb`), and Phase 6a chunked prefill (`ad79bed`, NO-GO)
 on `main`. The dashboard's **Measurement Progress** panel tracks:
 
 - **Done:** hit-rate instrumentation + held-out report; stale-artifact root cause +
-degenerate-stream guard; canonical `CORE_BIN` + determinism; `QWEN4_HOME` config
-layer and config verification; balanced router-frequency trace (`b3dd507`); **A1**
-(`2f54603`); **A2 prefix cache** (`7ba35b8`); **A2.1 snapshots + EINTR**
-(`8a6ed9c`); **Phase 6a-1 grouped kernel** (`20760eb`); **Phase 6a chunked prefill**
-(`ad79bed`, measured NO-GO); stale `READY` assertion fix (`ad79bed`); **Phase 7a/7b
-GPU decode** (`9cf2027`, `2a1c22a`, −3.45 ms/tok); **Phase 7c CPU IQ* decode**
-(`f6dc4b2`, bit-identical, real decode neutral); final scorecard (`cd42a83`);
-static route calibration closed (`4ef7961`, `9ade1bd`); **C2 dynamic cache**
-(`fff7706`, `.q4e` opt-in, +7 %).
-- **In progress:** none. The working tree has an uncommitted C2 default-on flip
-  (`src/model.v`), not yet counted.
+  degenerate-stream guard; canonical `CORE_BIN` + determinism; `QWEN4_HOME` config
+  layer and config verification; balanced router-frequency trace (`b3dd507`); **A1**
+  (`2f54603`); **A2 prefix cache** (`7ba35b8`); **A2.1 snapshots + EINTR**
+  (`8a6ed9c`); **Phase 6a-1 grouped kernel** (`20760eb`); **Phase 6a chunked prefill**
+  (`ad79bed`, measured NO-GO); stale `READY` assertion fix (`ad79bed`); **Phase 7a/7b
+  GPU decode** (`9cf2027`, `2a1c22a`, −3.45 ms/tok); **Phase 7c CPU IQ* decode**
+  (`f6dc4b2`, bit-identical, real decode neutral); final scorecard (`cd42a83`);
+  static route calibration closed (`4ef7961`, `9ade1bd`); **C2 dynamic cache**
+  (`fff7706`, `.q4e` opt-in, +7 %); **B6a batched QSA indexer + topk512**
+  (`407d8e5`, bit-exact, 0 new VRAM, 2K 42.9 / 16K 37.8 t/s).
+- **In progress:** B6 remaining sub-stages — B6c (batched HC/router/GDN/PLE) and B6b
+  (batched QSA attend). B6a landed in `407d8e5`; the working tree also has an
+  uncommitted C2 default-on flip (`src/model.v`), not yet counted.
 - **Candidate:** partial-`IQ3_S` pinning for the 14 non-full layers; A3 GPU dp4a GEMM;
-  `.q4e` prefill B6 (Batched QSA & Non-MoE) and B7 (Register-Tiled sm_61 `__dp4a` MMQ).
-- **Next:** `idx_scores >8K` P0 fix → B7 (`gemm_q3k` + `gemm_q4_0_soa` v2) → B6a
-  (batched QSA indexer).
+  `.q4e` prefill B7 (Register-Tiled sm_61 `__dp4a` MMQ).
+- **Next:** B7 (`gemm_q3k` + `gemm_q4_0_soa` v2) → B6c (batched HC/router/GDN/PLE) →
+  B6b (batched QSA attend).
 - **Blocked:** the R2/R3 linear RCO build (no BF16 shards, 22 GB free, missing
   kernels); 6b until A3 or a pinned-expert path changes the balance.
 
