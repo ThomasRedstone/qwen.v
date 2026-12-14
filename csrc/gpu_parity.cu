@@ -1041,22 +1041,6 @@ static int qsa() {
         for (int i = 0; i < 32; ++i) { kn[i] = 0.0f; vn[32 + i] = 0.0f; }
         std::vector<uint8_t> kref, vref;
         q8_flat(kn.data(), (int)kn.size(), kref); q8_flat(vn.data(), (int)vn.size(), vref);
-        // CPU quant_kv_q8 quantises K in place, so block 0's scale bytes
-        // overwrite the low 16 bits of its first float before j=0 is read.
-        for (int t = 0; t < bn; ++t) {
-            const float *blk = kn.data() + (size_t)t * per_tok;
-            float amax = 0.0f;
-            for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(blk[j]));
-            if (amax == 0.0f) continue;
-            const size_t tbase = (size_t)t * (per_tok / 32) * 34;
-            const uint16_t dh = (uint16_t)(kref[tbase] | (kref[tbase+1] << 8));
-            uint32_t bits; memcpy(&bits, &blk[0], 4);
-            bits = (bits & 0xffff0000u) | (uint32_t)dh;
-            float kx; memcpy(&kx, &bits, 4);
-            int q = (int)nearbyintf(kx * (127.0f / amax));
-            q = q > 127 ? 127 : (q < -127 ? -127 : q);
-            kref[tbase+2] = (uint8_t)(q & 0xff);
-        }
         const size_t cache_bytes = kref.size();
         float *dk,*dv; uint8_t *dkc,*dvc;
         CK(cudaMalloc(&dk,kn.size()*4)); CK(cudaMalloc(&dv,vn.size()*4));

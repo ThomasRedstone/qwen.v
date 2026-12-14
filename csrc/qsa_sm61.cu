@@ -209,17 +209,7 @@ qwen4_qsa_kv_append_q8_batch(const float *__restrict__ k_new,
     if (ak > 0.0f) {
         const __half h = __float2half_rn(ak / 127.0f);
         kd = __half_as_ushort(h);
-        float kx = kv;
-        // Existing CPU quant_kv_q8 quantises K in place: writing the fp16
-        // scale at dst[0..1] overwrites the low 16 bits of src[0] (K block 0,
-        // element 0) before it is read. Mirror that byte for bit parity with
-        // the decode/CPU KV cache.
-        if (hk == 0 && warp == 0 && lane == 0) {
-            uint32_t bits = __float_as_uint(kx);
-            bits = (bits & 0xffff0000u) | (uint32_t)kd;
-            kx = __uint_as_float(bits);
-        }
-        int q = (int)nearbyintf(kx * (127.0f / ak));
+        int q = (int)nearbyintf(kv * (127.0f / ak));
         kq = q > 127 ? 127 : (q < -127 ? -127 : q);
     }
     if (av > 0.0f) {

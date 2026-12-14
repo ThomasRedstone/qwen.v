@@ -1173,9 +1173,16 @@ fn rope_sin_grp(m &Model) u64 {
 fn quant_kv_q8(src &f32, n int, dst &u8) {
 	nb := n / 32
 	for b in 0 .. nb {
+		// Stage this block before writing dst: callers quantise K in place
+		// (src == dst), and writing block 0's fp16 scale at dst[0..1] would
+		// otherwise clobber the low 16 bits of src[0] before it is read.
+		mut blk := [32]f32{}
+		for j in 0 .. 32 {
+			blk[j] = unsafe { src[b * 32 + j] }
+		}
 		mut amax := f32(0)
 		for j in 0 .. 32 {
-			a := unsafe { src[b * 32 + j] }
+			a := blk[j]
 			aa := if a < 0 { -a } else { a }
 			if aa > amax {
 				amax = aa
@@ -1196,7 +1203,7 @@ fn quant_kv_q8(src &f32, n int, dst &u8) {
 		}
 		idv := f32(127.0) / amax
 		for j in 0 .. 32 {
-			v := int(C.nearbyintf(unsafe { src[b * 32 + j] } * idv))
+			v := int(C.nearbyintf(blk[j] * idv))
 			q := if v > 127 { 127 } else if v < -127 { -127 } else { v }
 			unsafe {
 				dst[b * 34 + 2 + j] = u8(q & 0xff)
