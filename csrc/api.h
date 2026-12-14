@@ -251,6 +251,12 @@ QW4_KERNEL void qwen4_gemm_q4_0_soa(const uint8_t *w, const int8_t *q8,
                                    const float *d8, int n_tok, int n_in,
                                    int n_out, float *y);
 
+// B7.2 2D register-tiled Q4_0 MMQ. BN=64, BM=32, BK=32, block=128;
+// grid = (ceil(n_out/64), ceil(n_tok/32)).
+QW4_KERNEL void qwen4_gemm_q4_0_soa_2d(const uint8_t *w, const int8_t *q8,
+                                      const float *d8, int n_tok, int n_in,
+                                      int n_out, float *y);
+
 // fp32[t][n_in] -> block_q8_K[t][n_in/256]. grid = (n_in/256, n_tok).
 QW4_KERNEL void qwen4_quant_q8k_batch(const float *x, uint8_t *out,
                                      int n_tok, int n_in);
@@ -275,6 +281,13 @@ QW4_KERNEL void qwen4_gemm_q3k(const uint8_t *w, const uint8_t *xq8k,
                               const int *in_idx, const int *out_idx,
                               const float *out_w, int n_tok, int n_in,
                               int n_out, float *y, int scatter);
+
+// B7.2 2D register-tiled Q3_K MMQ. BN=64, BM=32, BK=32, block=128;
+// grid = (ceil(n_out/64), ceil(n_tok/32)). Used for M > 8.
+QW4_KERNEL void qwen4_gemm_q3k_2d(const uint8_t *w, const uint8_t *xq8k,
+                                  const int *in_idx, const int *out_idx,
+                                  const float *out_w, int n_tok, int n_in,
+                                  int n_out, float *y, int scatter);
 
 // mid[t][j] = silu(g)*u then Q8_K. grid = (n_ff/256, n_tok).
 QW4_KERNEL void qwen4_swiglu_quant_q8k(const float *g, const float *u,

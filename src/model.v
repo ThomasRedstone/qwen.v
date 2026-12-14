@@ -2059,7 +2059,7 @@ const pf_dbytes = u64(d_model * 4)
 
 @[inline]
 fn (m &Model) pf_gemm(w u64, q8 u64, d8 u64, ntok int, n_in int, n_out int, y u64) ! {
-	m.kt.qwen4_gemm_q4_0_soa(m.drv, u32(cdiv(n_out, 8)), u32(cdiv(ntok, 8)), 1, 256, 1, 1, 0,
+	m.kt.qwen4_gemm_q4_0_soa_2d(m.drv, u32(cdiv(n_out, 64)), u32(cdiv(ntok, 32)), 1, 128, 1, 1, 0,
 		m.compute, w, q8, d8, ntok, n_in, n_out, y)!
 }
 
@@ -2764,15 +2764,27 @@ fn (mut m Model) pf_moe_gpu_fill(l int, n int, layer_exp u64, packets_host voidp
 // launch shape must match the decode path so prefill stays bit-comparable.
 fn (mut m Model) pf_expert_gemms(wb u64, gu u64, cnt int, tokp u64, wp u64) ! {
 	pv := m.arena.prefill
-	gy := u32(cdiv(cnt, 16))
-	m.kt.qwen4_gemm_q3k(m.drv, u32(cdiv(d_ff, 8)), gy, 1, 256, 1, 1, 0, m.compute, wb,
-		pv.x_q8k, tokp, u64(0), u64(0), cnt, d_model, d_ff, pv.gate_out, 0)!
-	m.kt.qwen4_gemm_q3k(m.drv, u32(cdiv(d_ff, 8)), gy, 1, 256, 1, 1, 0, m.compute, wb + gu,
-		pv.x_q8k, tokp, u64(0), u64(0), cnt, d_model, d_ff, pv.up_out, 0)!
-	m.kt.qwen4_swiglu_quant_q8k(m.drv, u32(cdiv(d_ff, 256)), u32(cnt), 1, 256, 1, 1, 0,
-		m.compute, pv.gate_out, pv.up_out, pv.mid_q8k, cnt, d_ff)!
-	m.kt.qwen4_gemm_q3k(m.drv, u32(cdiv(d_model, 8)), gy, 1, 256, 1, 1, 0, m.compute, wb +
-		2 * gu, pv.mid_q8k, u64(0), tokp, wp, cnt, d_ff, d_model, pv.ydelta_dev, 1)!
+	if cnt > 8 {
+		gy := u32(cdiv(cnt, 32))
+		m.kt.qwen4_gemm_q3k_2d(m.drv, u32(cdiv(d_ff, 64)), gy, 1, 128, 1, 1, 0, m.compute, wb,
+			pv.x_q8k, tokp, u64(0), u64(0), cnt, d_model, d_ff, pv.gate_out, 0)!
+		m.kt.qwen4_gemm_q3k_2d(m.drv, u32(cdiv(d_ff, 64)), gy, 1, 128, 1, 1, 0, m.compute,
+			wb + gu, pv.x_q8k, tokp, u64(0), u64(0), cnt, d_model, d_ff, pv.up_out, 0)!
+		m.kt.qwen4_swiglu_quant_q8k(m.drv, u32(cdiv(d_ff, 256)), u32(cnt), 1, 256, 1, 1,
+			0, m.compute, pv.gate_out, pv.up_out, pv.mid_q8k, cnt, d_ff)!
+		m.kt.qwen4_gemm_q3k_2d(m.drv, u32(cdiv(d_model, 64)), gy, 1, 128, 1, 1, 0, m.compute,
+			wb + 2 * gu, pv.mid_q8k, u64(0), tokp, wp, cnt, d_ff, d_model, pv.ydelta_dev, 1)!
+	} else {
+		gy := u32(cdiv(cnt, 16))
+		m.kt.qwen4_gemm_q3k(m.drv, u32(cdiv(d_ff, 8)), gy, 1, 256, 1, 1, 0, m.compute, wb,
+			pv.x_q8k, tokp, u64(0), u64(0), cnt, d_model, d_ff, pv.gate_out, 0)!
+		m.kt.qwen4_gemm_q3k(m.drv, u32(cdiv(d_ff, 8)), gy, 1, 256, 1, 1, 0, m.compute, wb + gu,
+			pv.x_q8k, tokp, u64(0), u64(0), cnt, d_model, d_ff, pv.up_out, 0)!
+		m.kt.qwen4_swiglu_quant_q8k(m.drv, u32(cdiv(d_ff, 256)), u32(cnt), 1, 256, 1, 1,
+			0, m.compute, pv.gate_out, pv.up_out, pv.mid_q8k, cnt, d_ff)!
+		m.kt.qwen4_gemm_q3k(m.drv, u32(cdiv(d_model, 8)), gy, 1, 256, 1, 1, 0, m.compute, wb +
+			2 * gu, pv.mid_q8k, u64(0), tokp, wp, cnt, d_ff, d_model, pv.ydelta_dev, 1)!
+	}
 }
 
 // One chunk of <= pf_b tokens, laid out layer-major.

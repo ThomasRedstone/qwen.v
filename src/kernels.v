@@ -44,11 +44,13 @@ pub mut:
 	fn_qwen4_gdn_gates voidptr
 	fn_qwen4_conv_step voidptr
 	fn_qwen4_gemm_q4_0_soa voidptr
+	fn_qwen4_gemm_q4_0_soa_2d voidptr
 	fn_qwen4_quant_q8k_batch voidptr
 	fn_qwen4_quant_q8k_from_pkt voidptr
 	fn_qwen4_quant_q8_1_batch voidptr
 	fn_qwen4_shared_expert_gate_batch voidptr
 	fn_qwen4_gemm_q3k voidptr
+	fn_qwen4_gemm_q3k_2d voidptr
 	fn_qwen4_swiglu_quant_q8k voidptr
 	fn_qwen4_moe_gate_up voidptr
 	fn_qwen4_moe_swiglu_quant voidptr
@@ -137,11 +139,13 @@ pub fn (mut kt KernelTable) resolve(drv &CudaDriver) ! {
 	kt.fn_qwen4_gdn_gates = drv.get_func('qwen4_gdn_gates')!
 	kt.fn_qwen4_conv_step = drv.get_func('qwen4_conv_step')!
 	kt.fn_qwen4_gemm_q4_0_soa = drv.get_func('qwen4_gemm_q4_0_soa')!
+	kt.fn_qwen4_gemm_q4_0_soa_2d = drv.get_func('qwen4_gemm_q4_0_soa_2d')!
 	kt.fn_qwen4_quant_q8k_batch = drv.get_func('qwen4_quant_q8k_batch')!
 	kt.fn_qwen4_quant_q8k_from_pkt = drv.get_func('qwen4_quant_q8k_from_pkt')!
 	kt.fn_qwen4_quant_q8_1_batch = drv.get_func('qwen4_quant_q8_1_batch')!
 	kt.fn_qwen4_shared_expert_gate_batch = drv.get_func('qwen4_shared_expert_gate_batch')!
 	kt.fn_qwen4_gemm_q3k = drv.get_func('qwen4_gemm_q3k')!
+	kt.fn_qwen4_gemm_q3k_2d = drv.get_func('qwen4_gemm_q3k_2d')!
 	kt.fn_qwen4_swiglu_quant_q8k = drv.get_func('qwen4_swiglu_quant_q8k')!
 	kt.fn_qwen4_moe_gate_up = drv.get_func('qwen4_moe_gate_up')!
 	kt.fn_qwen4_moe_swiglu_quant = drv.get_func('qwen4_moe_swiglu_quant')!
@@ -995,6 +999,28 @@ pub fn (kt &KernelTable) qwen4_gemm_q4_0_soa(drv &CudaDriver, gx u32, gy u32, gz
 	drv.launch_kernel(kt.fn_qwen4_gemm_q4_0_soa, gx, gy, gz, bx, by, bz, smem, stream, unsafe { voidptr(&kernel_params[0]) })!
 }
 
+// qwen4_gemm_q4_0_soa_2d(w, q8, d8, n_tok, n_in, n_out, y)
+pub fn (kt &KernelTable) qwen4_gemm_q4_0_soa_2d(drv &CudaDriver, gx u32, gy u32, gz u32, bx u32, by u32, bz u32, smem u32, stream voidptr, w u64, q8 u64, d8 u64, n_tok i32, n_in i32, n_out i32, y u64) ! {
+	mut a0 := w
+	mut a1 := q8
+	mut a2 := d8
+	mut a3 := n_tok
+	mut a4 := n_in
+	mut a5 := n_out
+	mut a6 := y
+	mut kernel_params := unsafe { [7]voidptr{} }
+	unsafe {
+		kernel_params[0] = voidptr(&a0)
+		kernel_params[1] = voidptr(&a1)
+		kernel_params[2] = voidptr(&a2)
+		kernel_params[3] = voidptr(&a3)
+		kernel_params[4] = voidptr(&a4)
+		kernel_params[5] = voidptr(&a5)
+		kernel_params[6] = voidptr(&a6)
+	}
+	drv.launch_kernel(kt.fn_qwen4_gemm_q4_0_soa_2d, gx, gy, gz, bx, by, bz, smem, stream, unsafe { voidptr(&kernel_params[0]) })!
+}
+
 // qwen4_quant_q8k_batch(x, out, n_tok, n_in)
 pub fn (kt &KernelTable) qwen4_quant_q8k_batch(drv &CudaDriver, gx u32, gy u32, gz u32, bx u32, by u32, bz u32, smem u32, stream voidptr, x u64, out u64, n_tok i32, n_in i32) ! {
 	mut a0 := x
@@ -1091,6 +1117,34 @@ pub fn (kt &KernelTable) qwen4_gemm_q3k(drv &CudaDriver, gx u32, gy u32, gz u32,
 		kernel_params[9] = voidptr(&a9)
 	}
 	drv.launch_kernel(kt.fn_qwen4_gemm_q3k, gx, gy, gz, bx, by, bz, smem, stream, unsafe { voidptr(&kernel_params[0]) })!
+}
+
+// qwen4_gemm_q3k_2d(w, xq8k, in_idx, out_idx, out_w, n_tok, n_in, n_out, y, scatter)
+pub fn (kt &KernelTable) qwen4_gemm_q3k_2d(drv &CudaDriver, gx u32, gy u32, gz u32, bx u32, by u32, bz u32, smem u32, stream voidptr, w u64, xq8k u64, in_idx u64, out_idx u64, out_w u64, n_tok i32, n_in i32, n_out i32, y u64, scatter i32) ! {
+	mut a0 := w
+	mut a1 := xq8k
+	mut a2 := in_idx
+	mut a3 := out_idx
+	mut a4 := out_w
+	mut a5 := n_tok
+	mut a6 := n_in
+	mut a7 := n_out
+	mut a8 := y
+	mut a9 := scatter
+	mut kernel_params := unsafe { [10]voidptr{} }
+	unsafe {
+		kernel_params[0] = voidptr(&a0)
+		kernel_params[1] = voidptr(&a1)
+		kernel_params[2] = voidptr(&a2)
+		kernel_params[3] = voidptr(&a3)
+		kernel_params[4] = voidptr(&a4)
+		kernel_params[5] = voidptr(&a5)
+		kernel_params[6] = voidptr(&a6)
+		kernel_params[7] = voidptr(&a7)
+		kernel_params[8] = voidptr(&a8)
+		kernel_params[9] = voidptr(&a9)
+	}
+	drv.launch_kernel(kt.fn_qwen4_gemm_q3k_2d, gx, gy, gz, bx, by, bz, smem, stream, unsafe { voidptr(&kernel_params[0]) })!
 }
 
 // qwen4_swiglu_quant_q8k(g, u, out, n_tok, n_ff)

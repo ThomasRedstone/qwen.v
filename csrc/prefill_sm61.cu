@@ -100,6 +100,130 @@ qwen4_gemm_q4_0_soa(const uint8_t *__restrict__ w,
     }
 }
 
+// ---- B7.2 2D register-tiled + SMEM-staged dp4a MMQ ----------------------
+//
+// Output tile BN=64 rows x BM=32 tokens per 128-thread CTA with a 16x8 thread
+// grid: tx = tid & 15 owns 4 rows, ty = tid >> 4 owns 4 tokens, so each thread
+// holds a 4x4 accumulator tile. A BK=32 fragment is staged cooperatively into
+// padded shared memory (stride 9 words keeps the tx-spaced weight row reads
+// conflict-free); the inner loop is pure LDS.32 -> __dp4a.
+#define PF_BN2D 64
+#define PF_BM2D 32
+#define PF_STRIDE2D 9
+
+extern "C" __global__ void __launch_bounds__(128, 7)
+qwen4_gemm_q4_0_soa_2d(const uint8_t *__restrict__ w,
+                       const int8_t *__restrict__ q8,
+                       const float *__restrict__ d8,
+                       int n_tok, int n_in, int n_out,
+                       float *__restrict__ y) {
+    const int tid = threadIdx.x;
+    const int tx = tid & 15;
+    const int ty = tid >> 4;
+    const int nb = n_in >> 5;
+    const int t0 = blockIdx.y * PF_BM2D;
+    const int n0 = blockIdx.x * PF_BN2D;
+
+    __shared__ int smem_w[PF_BN2D][PF_STRIDE2D];
+    __shared__ float smem_wd[PF_BN2D];
+    __shared__ int smem_x[PF_BM2D][PF_STRIDE2D];
+    __shared__ float smem_xd[PF_BM2D];
+
+    const int rows[4] = {tx, tx + 16, tx + 32, tx + 48};
+    const int toks[4] = {ty * 4, ty * 4 + 1, ty * 4 + 2, ty * 4 + 3};
+
+    float fsum[4][4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) fsum[r][c] = 0.0f;
+
+    const size_t qs_row = (size_t)nb * 16;
+    const uint16_t *dp_base = reinterpret_cast<const uint16_t *>(
+        w + (size_t)n_out * qs_row);
+    const int w_row = tid; // used by tid < 64
+    const int w_glob = n0 + w_row;
+    const bool w_ok = tid < PF_BN2D && w_glob < n_out;
+    const int a_id = tid - PF_BN2D; // used by tid >= 64
+    const int x_m = a_id >> 1;
+    const int x_half = a_id & 1;
+    const int x_glob = t0 + x_m;
+    const bool x_ok = tid >= PF_BN2D && x_glob < n_tok;
+
+    for (int b = 0; b < nb; ++b) {
+        if (tid < PF_BN2D) {
+            int wv[8];
+            if (w_ok) {
+                const int4 v = __ldg(reinterpret_cast<const int4 *>(
+                    w + (size_t)w_glob * qs_row + (size_t)b * 16));
+                q4_unpack_soa(v, wv);
+                smem_wd[w_row] = q4_scale_soa(dp_base + (size_t)w_glob * nb + b);
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) wv[i] = 0;
+                smem_wd[w_row] = 0.0f;
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) smem_w[w_row][i] = wv[i];
+        } else {
+            int xv[4] = {0, 0, 0, 0};
+            if (x_ok) {
+                const int8_t *qb = q8 + (size_t)x_glob * n_in + (size_t)b * 32
+                                      + x_half * 16;
+                const int4 x4 = __ldg(reinterpret_cast<const int4 *>(qb));
+                xv[0] = x4.x; xv[1] = x4.y; xv[2] = x4.z; xv[3] = x4.w;
+                if (x_half == 0) smem_xd[x_m] = d8[(size_t)x_glob * nb + b];
+            } else if (x_half == 0) {
+                smem_xd[x_m] = 0.0f;
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) smem_x[x_m][x_half * 4 + i] = xv[i];
+        }
+        __syncthreads();
+
+        int isum[4][4];
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) isum[r][c] = 0;
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+            int wv[4], xv[4];
+#pragma unroll
+            for (int r = 0; r < 4; ++r) wv[r] = smem_w[rows[r]][kk];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) xv[c] = smem_x[toks[c]][kk];
+#pragma unroll
+            for (int r = 0; r < 4; ++r)
+#pragma unroll
+                for (int c = 0; c < 4; ++c)
+                    isum[r][c] = __dp4a(wv[r], xv[c], isum[r][c]);
+        }
+        float wd[4], xd[4];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) wd[r] = smem_wd[rows[r]];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) xd[c] = smem_xd[toks[c]];
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+                fsum[r][c] += (float)isum[r][c] * wd[r] * xd[c];
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int gr = n0 + rows[r];
+        if (gr >= n_out) continue;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int tt = t0 + toks[c];
+            if (tt < n_tok) y[(size_t)tt * n_out + gr] = fsum[r][c];
+        }
+    }
+}
+
 // Q8_K quantiser, one 256-weight super-block per (block, token).
 // grid = (n_in / 256, n_tok), block = 256.  Matches avx2_moe_quantize_q8_k.
 extern "C" __global__ void __launch_bounds__(256, 4)
@@ -369,6 +493,205 @@ qwen4_gemm_q3k(const uint8_t *__restrict__ w,      // [n_out][nb] block_q3_K (11
                 if (scatter) y[(size_t)out_idx[tok] * n_out + r] += out_w[tok] * fsum[t];
                 else y[(size_t)tok * n_out + r] = fsum[t];
             }
+        }
+    }
+}
+
+// Unpack one 4-weight chunk from a Q3_K sub-block using preloaded q/h words.
+__device__ __forceinline__ int q3k_unpack4(uint32_t q, uint32_t h, int shift,
+                                           int hbit) {
+    const uint32_t u = ((q >> shift) & 0x03030303u) |
+                       (((h >> hbit) & 0x01010101u) << 2);
+    return (int)(((u | 0x80808080u) - 0x04040404u) ^ 0x80808080u);
+}
+
+// B7.2 Q3_K 2D MMQ. The raw 110-byte block is staged into aligned SMEM once per
+// 256-weight superblock (its odd-byte stride is not 4-byte aligned in global
+// memory); each of the 8 BK=32 tiles then unpacks two 16-weight sub-blocks into
+// smem_w/smem_ws and reads 32 gathered activation rows from SMEM. Accumulation
+// is split over kk=0..3 / kk=4..7 so each sub-block applies its own scale.
+extern "C" __global__ void __launch_bounds__(128, 6)
+qwen4_gemm_q3k_2d(const uint8_t *__restrict__ w,
+                  const uint8_t *__restrict__ xq8k,
+                  const int *__restrict__ in_idx,
+                  const int *__restrict__ out_idx,
+                  const float *__restrict__ out_w,
+                  int n_tok, int n_in, int n_out,
+                  float *__restrict__ y, int scatter) {
+    const int tid = threadIdx.x;
+    const int tx = tid & 15;
+    const int ty = tid >> 4;
+    const int nb_super = n_in >> 8;
+    const size_t row_stride = (size_t)nb_super * PF_Q8K_BYTES;
+    const int t0 = blockIdx.y * PF_BM2D;
+    const int n0 = blockIdx.x * PF_BN2D;
+
+    const int rows[4] = {tx, tx + 16, tx + 32, tx + 48};
+    const int toks[4] = {ty * 4, ty * 4 + 1, ty * 4 + 2, ty * 4 + 3};
+
+    __shared__ __align__(16) uint8_t smem_blk[PF_BN2D][112];
+    __shared__ int smem_w[PF_BN2D][PF_STRIDE2D];
+    __shared__ int8_t smem_ws[PF_BN2D][2];
+    __shared__ int smem_x[PF_BM2D][PF_STRIDE2D];
+    __shared__ float smem_xd[PF_BM2D];
+
+    float fsum[4][4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) fsum[r][c] = 0.0f;
+
+    // Weight loaders: two threads per output row (tid>>1 = row, tid&1 = half /
+    // sub-block index). Activation loaders: four threads per token (tid>>2 =
+    // local token, tid&3 = 8-byte quarter).
+    const int w_row = tid >> 1;
+    const int w_half = tid & 1;
+    const int w_glob = n0 + w_row;
+    const bool w_ok = w_glob < n_out;
+    const int x_m = tid >> 2;
+    const int x_q = tid & 3;
+    const int x_tok = t0 + x_m;
+    const bool x_ok = x_tok < n_tok;
+    const int x_grow = x_ok ? (in_idx ? in_idx[x_tok] : x_tok) : 0;
+
+    for (int k = 0; k < nb_super; ++k) {
+        // Stage the raw 110-byte block for 64 rows using 2-byte aligned copies.
+        if (w_ok) {
+            const uint8_t *src = w + (size_t)w_glob * (size_t)nb_super * 110
+                                   + (size_t)k * 110;
+            const int off0 = w_half * 56;
+            const int off1 = w_half == 0 ? 56 : 110;
+            for (int off = off0; off < off1; off += 2) {
+                *reinterpret_cast<uint16_t *>(&smem_blk[w_row][off]) =
+                    *reinterpret_cast<const uint16_t *>(src + off);
+            }
+        } else {
+            const int off0 = w_half * 56;
+            const int off1 = w_half == 0 ? 56 : 110;
+            for (int off = off0; off < off1; off += 2)
+                *reinterpret_cast<uint16_t *>(&smem_blk[w_row][off]) = 0;
+        }
+        __syncthreads();
+
+        const uint8_t *wraw = smem_blk[w_row];
+
+        for (int pr = 0; pr < 8; ++pr) {
+            const int s = (pr << 1) + w_half;
+            const int s7 = s & 7;
+            const int shift = ((s7 >> 1) & 3) * 2;
+            const int hbit = (s7 >> 1) + (s >= 8 ? 4 : 0);
+            const int qbase = 32 + w_half * 16 + (s >= 8 ? 32 : 0);
+            const int hbase = w_half * 16;
+            if (w_ok) {
+                uint32_t sa0, sa1, sa2, sa3;
+                q3k_scale_words(wraw, sa0, sa1, sa2, sa3);
+                smem_ws[w_row][w_half] =
+                    (int8_t)q3k_scale_pick(sa0, sa1, sa2, sa3, s);
+                const int4 q4 = *reinterpret_cast<const int4 *>(wraw + qbase);
+                const int4 h4 = *reinterpret_cast<const int4 *>(wraw + hbase);
+                smem_w[w_row][w_half * 4 + 0] =
+                    q3k_unpack4((uint32_t)q4.x, (uint32_t)h4.x, shift, hbit);
+                smem_w[w_row][w_half * 4 + 1] =
+                    q3k_unpack4((uint32_t)q4.y, (uint32_t)h4.y, shift, hbit);
+                smem_w[w_row][w_half * 4 + 2] =
+                    q3k_unpack4((uint32_t)q4.z, (uint32_t)h4.z, shift, hbit);
+                smem_w[w_row][w_half * 4 + 3] =
+                    q3k_unpack4((uint32_t)q4.w, (uint32_t)h4.w, shift, hbit);
+            } else {
+                smem_ws[w_row][w_half] = 0;
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    smem_w[w_row][w_half * 4 + i] = 0;
+            }
+
+            int xw0 = 0, xw1 = 0;
+            float xscale = 0.0f;
+            if (x_ok) {
+                const uint8_t *xb = xq8k + (size_t)x_grow * row_stride
+                                      + (size_t)k * PF_Q8K_BYTES;
+                const uint8_t *ap = xb + 4 + pr * 32 + x_q * 8;
+                xw0 = *reinterpret_cast<const int *>(ap);
+                xw1 = *reinterpret_cast<const int *>(ap + 4);
+                if (x_q == 0) xscale = *reinterpret_cast<const float *>(xb);
+            }
+            smem_x[x_m][x_q * 2 + 0] = xw0;
+            smem_x[x_m][x_q * 2 + 1] = xw1;
+            if (x_q == 0) smem_xd[x_m] = xscale;
+            __syncthreads();
+
+            int isum[4][4];
+#pragma unroll
+            for (int r = 0; r < 4; ++r)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) isum[r][c] = 0;
+#pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                int wv[4], xv[4];
+#pragma unroll
+                for (int r = 0; r < 4; ++r) wv[r] = smem_w[rows[r]][kk];
+#pragma unroll
+                for (int c = 0; c < 4; ++c) xv[c] = smem_x[toks[c]][kk];
+#pragma unroll
+                for (int r = 0; r < 4; ++r)
+#pragma unroll
+                    for (int c = 0; c < 4; ++c)
+                        isum[r][c] = __dp4a(wv[r], xv[c], isum[r][c]);
+            }
+            float xd[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) xd[c] = smem_xd[toks[c]];
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int ws = (int)smem_ws[rows[r]][0];
+                const float wdr = __half2float(__ushort_as_half(
+                    *reinterpret_cast<const uint16_t *>(smem_blk[rows[r]] + 108)));
+#pragma unroll
+                for (int c = 0; c < 4; ++c)
+                    fsum[r][c] += (float)(isum[r][c] * ws) * wdr * xd[c];
+            }
+
+#pragma unroll
+            for (int r = 0; r < 4; ++r)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) isum[r][c] = 0;
+#pragma unroll
+            for (int kk = 4; kk < 8; ++kk) {
+                int wv[4], xv[4];
+#pragma unroll
+                for (int r = 0; r < 4; ++r) wv[r] = smem_w[rows[r]][kk];
+#pragma unroll
+                for (int c = 0; c < 4; ++c) xv[c] = smem_x[toks[c]][kk];
+#pragma unroll
+                for (int r = 0; r < 4; ++r)
+#pragma unroll
+                    for (int c = 0; c < 4; ++c)
+                        isum[r][c] = __dp4a(wv[r], xv[c], isum[r][c]);
+            }
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int ws = (int)smem_ws[rows[r]][1];
+                const float wdr = __half2float(__ushort_as_half(
+                    *reinterpret_cast<const uint16_t *>(smem_blk[rows[r]] + 108)));
+#pragma unroll
+                for (int c = 0; c < 4; ++c)
+                    fsum[r][c] += (float)(isum[r][c] * ws) * wdr * xd[c];
+            }
+            __syncthreads();
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int gr = n0 + rows[r];
+        if (gr >= n_out) continue;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int tt = t0 + toks[c];
+            if (tt >= n_tok) continue;
+            if (scatter)
+                y[(size_t)out_idx[tt] * n_out + gr] += out_w[tt] * fsum[r][c];
+            else
+                y[(size_t)tt * n_out + gr] = fsum[r][c];
         }
     }
 }

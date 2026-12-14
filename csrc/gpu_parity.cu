@@ -1466,6 +1466,127 @@ static int prefill() {
         cudaFree(dW); cudaFree(dX); cudaFree(dY); cudaFree(d_in); cudaFree(d_o); cudaFree(d_w);
     }
 
+    // ---- 2b. qwen4_gemm_q4_0_soa_2d: 64x32 2D tile vs soa_row_dot.
+    {
+        const int NT = 33, NIN = 512, NOUT = 96, NB = NIN / 32;
+        auto W = soa_weights(NOUT, NIN);
+        std::vector<float> x((size_t)NT * NIN);
+        for (auto &v : x) v = rf();
+        std::vector<int8_t> q8((size_t)NT * NIN);
+        std::vector<float> d8((size_t)NT * NB);
+        for (int t = 0; t < NT; ++t) {
+            std::vector<int8_t> qt; std::vector<float> dt, st;
+            q8_1_host(&x[(size_t)t * NIN], NIN, qt, dt, st);
+            memcpy(&q8[(size_t)t * NIN], qt.data(), NIN);
+            memcpy(&d8[(size_t)t * NB], dt.data(), NB * 4);
+        }
+        float *dy; uint8_t *dw; int8_t *dq8; float *dd8;
+        CK(cudaMalloc(&dy, (size_t)NT * NOUT * 4)); CK(cudaMalloc(&dw, W.size()));
+        CK(cudaMalloc(&dq8, q8.size())); CK(cudaMalloc(&dd8, d8.size() * 4));
+        CK(cudaMemcpy(dw, W.data(), W.size(), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dq8, q8.data(), q8.size(), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dd8, d8.data(), d8.size() * 4, cudaMemcpyHostToDevice));
+        qwen4_gemm_q4_0_soa_2d<<<dim3((NOUT + 63) / 64, (NT + 31) / 32), 128>>>(
+            dw, dq8, dd8, NT, NIN, NOUT, dy);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> y((size_t)NT * NOUT);
+        CK(cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost));
+        std::vector<double> ref(y.size());
+        for (int t = 0; t < NT; ++t)
+            for (int r = 0; r < NOUT; ++r)
+                ref[(size_t)t * NOUT + r] = soa_row_dot(W.data(), NOUT, NB, r,
+                    &q8[(size_t)t * NIN], &d8[(size_t)t * NB]);
+        report("gemm_q4_0_soa_2d (33x96)", y.data(), ref.data(), (int)y.size(), 0.999999);
+        cudaFree(dy); cudaFree(dw); cudaFree(dq8); cudaFree(dd8);
+    }
+
+    // ---- 3c. qwen4_gemm_q3k_2d: 64x32 2D Q3_K tile vs dequant oracle.
+    {
+        const int NIN = 512, NOUT = 96, NB = NIN / 256, NT = 33, ROWS = 40;
+        std::vector<uint8_t> W((size_t)NOUT * NB * 110);
+        for (auto &b : W) b = (uint8_t)(rnd() >> 24);
+        for (int r = 0; r < NOUT; ++r)
+            for (int k = 0; k < NB; ++k) {
+                size_t p = ((size_t)r * NB + k) * 110;
+                W[p + 108] = 0x00; W[p + 109] = 0x38;
+            }
+        std::vector<float> x((size_t)ROWS * NIN);
+        for (auto &v : x) v = rf() * 2.0f;
+        std::vector<uint8_t> xq((size_t)ROWS * NB * 292);
+        for (int t = 0; t < ROWS; ++t)
+            avx2_moe_quantize_q8_k(&x[(size_t)t * NIN], NIN, &xq[(size_t)t * NB * 292]);
+        std::vector<std::vector<float>> wrow(NOUT), xrow(ROWS);
+        for (int r = 0; r < NOUT; ++r) {
+            wrow[r].resize(NIN);
+            avx2_moe_dequant_q3_k(&W[(size_t)r * NB * 110], wrow[r].data(), NIN);
+        }
+        for (int t = 0; t < ROWS; ++t)
+            deq_q8k_row(&xq[(size_t)t * NB * 292], NIN, xrow[t]);
+        std::vector<int> in_idx(NT);
+        for (int t = 0; t < NT; ++t) in_idx[t] = (t * 11 + 5) % ROWS;
+        uint8_t *dW, *dX; int *d_in, *d_o; float *d_w, *dY, *dYold;
+        CK(cudaMalloc(&dW, W.size())); CK(cudaMalloc(&dX, xq.size()));
+        CK(cudaMalloc(&d_in, NT * 4)); CK(cudaMalloc(&d_o, NT * 4));
+        CK(cudaMalloc(&d_w, NT * 4));
+        CK(cudaMalloc(&dY, (size_t)ROWS * NOUT * 4));
+        CK(cudaMalloc(&dYold, (size_t)NT * NOUT * 4));
+        CK(cudaMemcpy(dW, W.data(), W.size(), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dX, xq.data(), xq.size(), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_in, in_idx.data(), NT * 4, cudaMemcpyHostToDevice));
+        qwen4_gemm_q3k_2d<<<dim3((NOUT + 63) / 64, (NT + 31) / 32), 128>>>(
+            dW, dX, d_in, nullptr, nullptr, NT, NIN, NOUT, dY, 0);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> y((size_t)NT * NOUT);
+        CK(cudaMemcpy(y.data(), dY, y.size() * 4, cudaMemcpyDeviceToHost));
+        std::vector<double> ref(y.size());
+        for (int t = 0; t < NT; ++t)
+            for (int r = 0; r < NOUT; ++r) {
+                double a = 0;
+                for (int i = 0; i < NIN; ++i)
+                    a += (double)wrow[r][i] * xrow[in_idx[t]][i];
+                ref[(size_t)t * NOUT + r] = a;
+            }
+        report("gemm_q3k_2d dense (33x96)", y.data(), ref.data(), (int)y.size(), 0.99999);
+        // Same inputs through B7 for a direct bit-diff report.
+        qwen4_gemm_q3k<<<dim3((NOUT + 7) / 8, (NT + PF_M_TILE_Q3K - 1) / PF_M_TILE_Q3K), 256>>>(
+            dW, dX, d_in, nullptr, nullptr, NT, NIN, NOUT, dYold, 0);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> yo(y.size());
+        CK(cudaMemcpy(yo.data(), dYold, yo.size() * 4, cudaMemcpyDeviceToHost));
+        int bitm = 0; double maxd = 0;
+        for (size_t i = 0; i < y.size(); ++i) {
+            if (memcmp(&y[i], &yo[i], 4) != 0) bitm++;
+            double d = fabs((double)y[i] - yo[i]); if (d > maxd) maxd = d;
+        }
+        printf("  %-30s bit-diff=%d/%zu max|d|=%.3e\n", "q3k_2d vs q3k (dense)",
+               bitm, y.size(), maxd);
+        // Scatter path: distinct out_idx permutation with weights.
+        std::vector<int> out_idx(NT);
+        for (int t = 0; t < NT; ++t) out_idx[t] = (t * 13 + 3) % ROWS;
+        std::vector<float> ow(NT);
+        for (int t = 0; t < NT; ++t) ow[t] = 0.25f + 0.5f * (float)((rnd() % 100) / 100.0f);
+        CK(cudaMemcpy(d_o, out_idx.data(), NT * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_w, ow.data(), NT * 4, cudaMemcpyHostToDevice));
+        std::vector<float> ys0((size_t)ROWS * NOUT, 0.0f);
+        CK(cudaMemcpy(dY, ys0.data(), ys0.size() * 4, cudaMemcpyHostToDevice));
+        qwen4_gemm_q3k_2d<<<dim3((NOUT + 63) / 64, (NT + 31) / 32), 128>>>(
+            dW, dX, nullptr, d_o, d_w, NT, NIN, NOUT, dY, 1);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> ys(ys0.size());
+        CK(cudaMemcpy(ys.data(), dY, ys.size() * 4, cudaMemcpyDeviceToHost));
+        std::vector<double> refs(ys.size(), 0.0);
+        for (int t = 0; t < NT; ++t)
+            for (int r = 0; r < NOUT; ++r) {
+                double a = 0;
+                for (int i = 0; i < NIN; ++i)
+                    a += (double)wrow[r][i] * xrow[t][i];
+                refs[(size_t)out_idx[t] * NOUT + r] += (double)ow[t] * a;
+            }
+        report("gemm_q3k_2d scatter (33x40)", ys.data(), refs.data(), (int)ys.size(), 0.99999);
+        cudaFree(dW); cudaFree(dX); cudaFree(d_in); cudaFree(d_o);
+        cudaFree(d_w); cudaFree(dY); cudaFree(dYold);
+    }
+
     // ---- 3b. Chained GPU expert: quant_q8k -> gate/up gemm -> swiglu_q8k ->
     //          down gemm(scatter). Isolates the pf_moe_gpu_fill pipeline from V.
     {
