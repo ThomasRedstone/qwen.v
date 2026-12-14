@@ -202,6 +202,11 @@ pub mut:
 	// prefill GPU-MoE ping-pong events (2 staging slots)
 	pf_ev_h2d  [2]voidptr
 	pf_ev_comp [2]voidptr
+	// prefill chunk/alias state set by prefill_prepare()
+	pf_b_cur   int
+	pf_clamp   int
+	pf_alias   bool
+	pf_ready   bool
 
 	eps        f32
 	rope_theta f64
@@ -350,10 +355,10 @@ pub fn model_init(drv &CudaDriver, arena &Arena, engram &EngramIo, has_engram bo
 	m.dma = drv.stream_create()!
 	m.ev_pkt = drv.event_create()!
 	m.ev_delta = drv.event_create()!
-	m.pf_ev_h2d[0] = drv.event_create()!
-	m.pf_ev_h2d[1] = drv.event_create()!
-	m.pf_ev_comp[0] = drv.event_create()!
-	m.pf_ev_comp[1] = drv.event_create()!
+	for i in 0 .. 2 {
+		m.pf_ev_h2d[i] = drv.event_create()!
+		m.pf_ev_comp[i] = drv.event_create()!
+	}
 
 	nqsa := u64(n_blocks * qsa_per_block)
 	m.kv_layer_stride = arena.plan.kv_bytes / nqsa
@@ -2344,11 +2349,11 @@ fn (mut m Model) pf_moe(l int, n int) ! {
 	// Small buckets (< 32 tokens) go through the CPU chunk: the per-expert PCIe
 	// round-trip does not amortise, and the CPU chunk is bit-identical to decode.
 	gpu_moe := a.expert_quant == 1 && n >= 32 && os.getenv('QWEN4_PREFILL_CPU_MOE') == ''
-		&& 2 * exp_stride + u64(pf_b) * 2624 <= u64(arena_pinned_prefill)
+		&& 2 * exp_stride + u64(m.pf_b_cur) * 2624 <= u64(arena_pinned_prefill)
 	if gpu_moe {
 		m.pf_moe_gpu_fill(l, n, layer_exp, packets_host)!
 	} else {
-		ydelta_host := unsafe { voidptr(u64(a.h_prefill_stg) + u64(pf_b) * 2624) }
+		ydelta_host := unsafe { voidptr(u64(a.h_prefill_stg) + u64(m.pf_b_cur) * 2624) }
 		rc := C.avx2_moe_chunk(m.cpu_pool, a.expert_quant, unsafe { voidptr(layer_exp) }, packets_host,
 			n, unsafe { &f32(ydelta_host) })
 		if rc != 0 {
@@ -2436,18 +2441,17 @@ fn (mut m Model) pf_moe_gpu_fill(l int, n int, layer_exp u64, packets_host voidp
 			off := offsets[e]
 			tokp := pv.sorted_tok + u64(off) * 4
 			wp := pv.sorted_w + u64(off) * 4
-			slot := if m.n_pinned > 0 { m.pin_slot[l][e] } else { i32(-1) }
+			mut slot := if m.n_pinned > 0 { m.pin_slot[l][e] } else { i32(-1) }
+			if int(slot) >= m.pf_clamp {
+				slot = -1
+			}
 			if slot >= 0 {
 				wb := m.d_pin_pool + u64(int(slot)) * exp_stride
 				m.pf_expert_gemms(wb, gu, cnt, tokp, wp)!
 				continue
 			}
 			s := j & 1
-			hstg := if s == 0 {
-				a.h_prefill_stg
-			} else {
-				unsafe { voidptr(u64(a.h_prefill_stg) + exp_stride) }
-			}
+			hstg := if s == 0 { a.h_prefill_stg } else { unsafe { voidptr(u64(a.h_prefill_stg) + exp_stride) } }
 			dstg := if s == 0 { a.scratch.prefill_exp0 } else { a.scratch.prefill_exp1 }
 			if j >= 2 {
 				m.drv.event_sync(m.pf_ev_h2d[s])! // dma finished reading h_stg[s] (j-2)
@@ -2481,7 +2485,7 @@ fn (mut m Model) pf_moe_gpu_fill(l int, n int, layer_exp u64, packets_host voidp
 				continue
 			}
 			slot := m.pin_slot[l][e]
-			if slot < 0 {
+			if slot < 0 || int(slot) >= m.pf_clamp {
 				continue
 			}
 			off := offsets[e]
@@ -2499,7 +2503,7 @@ fn (mut m Model) pf_moe_gpu_fill(l int, n int, layer_exp u64, packets_host voidp
 		if cnt == 0 {
 			continue
 		}
-		if m.n_pinned > 0 && m.pin_slot[l][e] >= 0 {
+		if m.n_pinned > 0 && m.pin_slot[l][e] >= 0 && int(m.pin_slot[l][e]) < m.pf_clamp {
 			continue
 		}
 		off := offsets[e]
@@ -2661,11 +2665,78 @@ fn (mut m Model) pf_sample(temp f32) !u32 {
 	return m.sample(temp)
 }
 
+// Carve the prefill overlay lazily: alias it into the tail of the C2 pin pool
+// (slots >= pf_clamp) so pf_b=2048 needs no extra VRAM; clamp those slots out
+// of Pass-1 and invalidate them on prefill exit. Fallback fits the largest
+// chunk in the 32 MiB scratch slab when pinning is off.
+fn (mut m Model) prefill_prepare() ! {
+	if m.pf_ready {
+		return
+	}
+	m.pf_ready = true
+	m.pf_clamp = m.n_pinned
+	stride := u64(m.arena.expert_stride)
+	if m.n_pinned > 0 && stride > 0 {
+		_, need := carve_prefill_scratch(0, u64(pf_b))!
+		tail_slots := int((need + stride - 1) / stride)
+		clamp := m.n_pinned - tail_slots
+		if clamp > 0 {
+			pv, used := carve_prefill_scratch(m.d_pin_pool + u64(clamp) * stride, u64(pf_b))!
+			if used <= u64(tail_slots) * stride {
+				m.arena.prefill = pv
+				m.pf_b_cur = int(pf_b)
+				m.pf_clamp = clamp
+				m.pf_alias = true
+				return
+			}
+		}
+	}
+	pf_base := m.arena.d_scratch + align_u64(m.arena.scratch_used, arena_scratch_align)
+	rem := u64(scratch_bytes) - (pf_base - m.arena.d_scratch)
+	mut b := 256
+	for cand in [int(pf_b), 1024, 512, 256] {
+		_, need := carve_prefill_scratch(0, u64(cand))!
+		if need <= rem {
+			b = cand
+			break
+		}
+	}
+	pv, _ := carve_prefill_scratch(pf_base, u64(b))!
+	m.arena.prefill = pv
+	m.pf_b_cur = b
+	m.pf_clamp = m.n_pinned
+	m.pf_alias = false
+}
+
+// On prefill exit, drop the aliased tail slots from the pin maps so decode
+// never reads scratch as an expert; 1307/1440 (90.8%) of C2 stays pinned.
+fn (mut m Model) prefill_release() {
+	if !m.pf_alias {
+		return
+	}
+	lo := m.pf_clamp
+	hi := m.n_pinned
+	for l in 0 .. n_layers {
+		for e in 0 .. n_experts {
+			s := int(m.pin_slot[l][e])
+			if s >= lo && s < hi {
+				m.pin_slot[l][e] = -1
+			}
+		}
+	}
+	if m.dyn_on {
+		for s in lo .. hi {
+			m.dyn_slot_exp[s] = -1
+		}
+	}
+}
+
 // Public entry: prefills `ids` (>= 1 token) and returns the next token.
 pub fn (mut m Model) prefill_chunk(ids []u32, temp f32) !u32 {
 	if ids.len == 0 {
 		return error('prefill_chunk: empty prompt')
 	}
+	m.prefill_prepare()!
 	start := m.pos
 	m.pf_stat_hc_us = 0
 	m.pf_stat_attn_us = 0
@@ -2675,11 +2746,12 @@ pub fn (mut m Model) prefill_chunk(ids []u32, temp f32) !u32 {
 	mut i := 0
 	mut last := u32(0)
 	for i < ids.len {
-		n := if ids.len - i < pf_b { ids.len - i } else { pf_b }
+		n := if ids.len - i < m.pf_b_cur { ids.len - i } else { m.pf_b_cur }
 		last = m.prefill_sub(ids, i, n, start + i, i + n >= ids.len, temp)!
 		i += n
 	}
 	m.pos = start + ids.len
+	m.prefill_release()
 	if m.dyn_on && ids.len >= 32 {
 		m.dyn_apply_warm()!
 	}
@@ -4163,7 +4235,7 @@ pub fn cmd_prefill(rest []string) {
 	}
 	println(parts.join(','))
 	pf_tps := f64(ids.len) / if dt_pf > 0.0 { dt_pf } else { 1.0 }
-	println('prefill: ${ids.len} tokens in ${dt_pf:.3f}s = ${pf_tps:.1f} tok/s (chunk ${pf_b})')
+	println('prefill: ${ids.len} tokens in ${dt_pf:.3f}s = ${pf_tps:.1f} tok/s (chunk ${m.pf_b_cur})')
 	nf := f64(ids.len)
 	tot := m.pf_stat_hc_us + m.pf_stat_attn_us + m.pf_stat_moe_us + m.pf_stat_ple_us + m.pf_stat_head_us
 	println('  stages ms/token: hc=${f64(m.pf_stat_hc_us) / 1e3 / nf:.2f} attn=${f64(m.pf_stat_attn_us) / 1e3 / nf:.2f} moe=${f64(m.pf_stat_moe_us) / 1e3 / nf:.2f} ple=${f64(m.pf_stat_ple_us) / 1e3 / nf:.2f} head=${f64(m.pf_stat_head_us) / 1e3 / nf:.2f} sum=${f64(tot) / 1e3 / nf:.2f}')

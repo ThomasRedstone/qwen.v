@@ -25,7 +25,7 @@ const arena_pinned_ring = u64(262144) // engram_ring_bytes
 const arena_pinned_moe_pkt = u64(4096)
 const arena_pinned_y_delta = u64(8192)
 const arena_pinned_logits = u64(995328) // align_up(248320*4, 4096)
-const arena_pinned_prefill = u64(4) * 1024 * 1024
+const arena_pinned_prefill = u64(32) * 1024 * 1024
 
 @[inline]
 fn align_u64(v u64, a u64) u64 {
@@ -204,7 +204,7 @@ fn carve_scratch(base u64) !(ScratchViews, u64) {
 // decode). B = PF_B tokens per chunk, attention projected in PF_MC micro-chunks.
 // The persistent indexer rolling sums stay in decode's ScratchViews.
 
-pub const pf_b = 256
+pub const pf_b = 2048
 pub const pf_mc = 64
 
 pub struct PrefillScratchViews {
@@ -262,12 +262,12 @@ pub mut:
 	sorted_w    u64 // [pf_b*top_k] f32  CSR bucket weights
 }
 
-fn carve_prefill_scratch(base u64) !(PrefillScratchViews, u64) {
+fn carve_prefill_scratch(base u64, b_tokens u64) !(PrefillScratchViews, u64) {
 	mut c := ViewCursor{off: base}
 	mut v := PrefillScratchViews{}
 	d := u64(d_model) * 4
 	hcw := u64(hc_streams) * d
-	b := u64(pf_b)
+	b := b_tokens
 	mc := u64(pf_mc)
 	keydim := u64(gdn_hk) * u64(gdn_head_dim)
 	valdim := u64(gdn_hv) * u64(gdn_head_dim)
@@ -491,12 +491,9 @@ pub fn arena_init(mut drv CudaDriver, experts_len u64, hdr_expert_bytes u64,
 	sviews, sused := carve_scratch(a.d_scratch)!
 	a.scratch = sviews
 	a.scratch_used = sused
-	pf_base := a.d_scratch + align_u64(a.scratch_used, arena_scratch_align)
-	pviews, pused := carve_prefill_scratch(pf_base)!
-	a.prefill = pviews
-	if pf_base + pused > a.d_scratch + u64(scratch_bytes) {
-		return error('prefill scratch ${pused} B overflows the 32 MiB slab (decode ${a.scratch_used} B)')
-	}
+	// The prefill overlay is carved lazily in Model.prefill_prepare(): at
+	// pf_b=2048 it is ~170.7 MiB and lives in the tail of d_pin_pool (aliased
+	// during prefill only), with a scratch-slab fallback when pinning is off.
 
 	// Pinned staging, DEVICEMAP for the Engram ring.
 	a.h_engram_ring = drv.host_alloc(arena_pinned_ring,
