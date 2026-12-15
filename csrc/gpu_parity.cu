@@ -537,6 +537,143 @@ static int hcple() {
             cudaFree(du); cudaFree(dxn); cudaFree(dm_b); cudaFree(dm_r);
             cudaFree(dh_b); cudaFree(dh_r); cudaFree(dinj); cudaFree(dyv);
         }
+        // B8b fused/weight-reused HC kernels: bit-exact vs B6c chain.
+        {
+            // hc_down_2d + fused mid Q8_1 quant vs hc_down_batch + quant_q8_1_batch
+            auto w = soa_weights(LR, HCN);
+            std::vector<int8_t> q8((size_t)bn * HCN);
+            std::vector<float> d8((size_t)bn * (HCN / 32));
+            for (auto &v : q8) v = (int8_t)((int)(rnd() % 255) - 127);
+            for (auto &v : d8) v = 0.01f * (float)(rnd() % 5 + 1);
+            uint8_t *dw; int8_t *dq, *dmq_b, *dmq_r; float *dd, *dmid_b, *dmid_r, *dmdd_b, *dmdd_r, *dpart;
+            CK(cudaMalloc(&dw, w.size())); CK(cudaMalloc(&dq, q8.size()));
+            CK(cudaMalloc(&dd, d8.size()*4));
+            CK(cudaMalloc(&dpart, (size_t)8*bn*LR*4));
+            CK(cudaMalloc(&dmid_b, (size_t)bn*LR*4)); CK(cudaMalloc(&dmid_r, (size_t)bn*LR*4));
+            CK(cudaMalloc(&dmq_b, (size_t)bn*LR)); CK(cudaMalloc(&dmq_r, (size_t)bn*LR));
+            CK(cudaMalloc(&dmdd_b, (size_t)bn*(LR/32)*4)); CK(cudaMalloc(&dmdd_r, (size_t)bn*(LR/32)*4));
+            CK(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dq, q8.data(), q8.size(), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dd, d8.data(), d8.size()*4, cudaMemcpyHostToDevice));
+            qwen4_hc_down_2d<<<dim3(LR/64, (bn + 31) / 32, 8), 128>>>(dw, dq, dd, HCN, LR, bn,
+                dpart);
+            qwen4_hc_down_combine<<<bn, 256>>>(dpart, LR, bn, dmid_b, dmq_b, dmdd_b);
+            qwen4_hc_down_batch<<<dim3(LR/32, bn), 256>>>(dw, dq, dd, HCN, LR, bn, dmid_r);
+            qwen4_quant_q8_1_batch<<<dim3(((LR/32)+255)/256, bn), 256>>>(dmid_r, dmq_r, dmdd_r, bn, LR);
+            CK(cudaDeviceSynchronize());
+            std::vector<float> mid_b((size_t)bn*LR), mid_r((size_t)bn*LR);
+            std::vector<int8_t> mq_b((size_t)bn*LR), mq_r((size_t)bn*LR);
+            std::vector<float> md_b((size_t)bn*(LR/32)), md_r((size_t)bn*(LR/32));
+            CK(cudaMemcpy(mid_b.data(), dmid_b, mid_b.size()*4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(mid_r.data(), dmid_r, mid_r.size()*4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(mq_b.data(), dmq_b, mq_b.size(), cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(mq_r.data(), dmq_r, mq_r.size(), cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(md_b.data(), dmdd_b, md_b.size()*4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(md_r.data(), dmdd_r, md_r.size()*4, cudaMemcpyDeviceToHost));
+            report_exact("hc_down_2d mid", mid_b.data(), mid_r.data(), (int)mid_b.size());
+            report_exact_i8("hc_down_2d midq", mq_b.data(), mq_r.data(), (int)mq_b.size());
+            report_exact("hc_down_2d midd8", md_b.data(), md_r.data(), (int)md_b.size());
+            cudaFree(dw); cudaFree(dq); cudaFree(dd); cudaFree(dpart); cudaFree(dmid_b); cudaFree(dmid_r);
+            cudaFree(dmq_b); cudaFree(dmq_r); cudaFree(dmdd_b); cudaFree(dmdd_r);
+        }
+        {
+            // hc_up_2d vs hc_up_batch
+            auto w = soa_weights(HCN, LR);
+            std::vector<int8_t> q8((size_t)bn * LR);
+            std::vector<float> d8((size_t)bn * (LR / 32));
+            for (auto &v : q8) v = (int8_t)((int)(rnd() % 255) - 127);
+            for (auto &v : d8) v = 0.01f * (float)(rnd() % 7 + 1);
+            uint8_t *dw; int8_t *dq; float *dd, *dy_b, *dy_r;
+            CK(cudaMalloc(&dw, w.size())); CK(cudaMalloc(&dq, q8.size()));
+            CK(cudaMalloc(&dd, d8.size()*4));
+            CK(cudaMalloc(&dy_b, (size_t)bn*HCN*4)); CK(cudaMalloc(&dy_r, (size_t)bn*HCN*4));
+            CK(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dq, q8.data(), q8.size(), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dd, d8.data(), d8.size()*4, cudaMemcpyHostToDevice));
+            qwen4_hc_up_2d<<<dim3(HCN/64, (bn + 31) / 32), 256>>>(dw, dq, dd, LR, HCN, bn, dy_b);
+            qwen4_hc_up_batch<<<dim3(HCN/32, bn), 256>>>(dw, dq, dd, LR, HCN, bn, dy_r);
+            CK(cudaDeviceSynchronize());
+            std::vector<float> yb((size_t)bn*HCN), yr((size_t)bn*HCN);
+            CK(cudaMemcpy(yb.data(), dy_b, yb.size()*4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(yr.data(), dy_r, yr.size()*4, cudaMemcpyDeviceToHost));
+            report_exact("hc_up_2d", yb.data(), yr.data(), (int)yb.size());
+            cudaFree(dw); cudaFree(dq); cudaFree(dd); cudaFree(dy_b); cudaFree(dy_r);
+        }
+        {
+            // hc_reduce_quant_batch vs hc_reduce_batch + quant_q8_1_batch
+            std::vector<float> u((size_t)bn*HCN), xn((size_t)bn*HCN);
+            for (auto &v : u) v = rf();
+            for (auto &v : xn) v = rf();
+            float *du, *dxn, *dm_b, *dm_r, *dd_b, *dd_r;
+            int8_t *dq_b, *dq_r;
+            CK(cudaMalloc(&du, u.size()*4)); CK(cudaMalloc(&dxn, xn.size()*4));
+            CK(cudaMalloc(&dm_b, (size_t)bn*D*4)); CK(cudaMalloc(&dm_r, (size_t)bn*D*4));
+            CK(cudaMalloc(&dq_b, (size_t)bn*D)); CK(cudaMalloc(&dq_r, (size_t)bn*D));
+            CK(cudaMalloc(&dd_b, (size_t)bn*(D/32)*4)); CK(cudaMalloc(&dd_r, (size_t)bn*(D/32)*4));
+            CK(cudaMemcpy(du, u.data(), u.size()*4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dxn, xn.data(), xn.size()*4, cudaMemcpyHostToDevice));
+            qwen4_hc_reduce_quant_batch<<<dim3((D+255)/256, bn), 256>>>(du, dxn, dm_b, dq_b, dd_b, D, HC, bn);
+            qwen4_hc_reduce_batch<<<dim3((D+255)/256, bn), 256>>>(du, dxn, dm_r, D, HC, bn);
+            qwen4_quant_q8_1_batch<<<dim3(((D/32)+255)/256, bn), 256>>>(dm_r, dq_r, dd_r, bn, D);
+            CK(cudaDeviceSynchronize());
+            std::vector<float> m1((size_t)bn*D), m2((size_t)bn*D), d1((size_t)bn*(D/32)), d2((size_t)bn*(D/32));
+            std::vector<int8_t> q1((size_t)bn*D), q2((size_t)bn*D);
+            CK(cudaMemcpy(m1.data(), dm_b, m1.size()*4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(m2.data(), dm_r, m2.size()*4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(q1.data(), dq_b, q1.size(), cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(q2.data(), dq_r, q2.size(), cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(d1.data(), dd_b, d1.size()*4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(d2.data(), dd_r, d2.size()*4, cudaMemcpyDeviceToHost));
+            report_exact("hc_reduce_quant_batch mixed", m1.data(), m2.data(), (int)m1.size());
+            report_exact_i8("hc_reduce_quant_batch q", q1.data(), q2.data(), (int)q1.size());
+            report_exact("hc_reduce_quant_batch d", d1.data(), d2.data(), (int)d1.size());
+            cudaFree(du); cudaFree(dxn); cudaFree(dm_b); cudaFree(dm_r);
+            cudaFree(dq_b); cudaFree(dq_r); cudaFree(dd_b); cudaFree(dd_r);
+        }
+        {
+            // hc_post_norm_quant_batch vs hc_post_batch + hc_norm_quant_batch
+            std::vector<float> hb((size_t)bn*HCN), inj((size_t)bn*HC), yv((size_t)bn*D), w(HCN);
+            for (auto &v : hb) v = rf();
+            for (auto &v : inj) v = rf();
+            for (auto &v : yv) v = rf();
+            for (auto &v : w) v = rf() * 0.2f;
+            float *dh_b, *dh_r, *dinj, *dyv, *dw, *dxn_b, *dxn_r, *dd_b, *dd_r;
+            int8_t *dq_b, *dq_r;
+            CK(cudaMalloc(&dh_b, hb.size()*4)); CK(cudaMalloc(&dh_r, hb.size()*4));
+            CK(cudaMalloc(&dinj, inj.size()*4)); CK(cudaMalloc(&dyv, yv.size()*4));
+            CK(cudaMalloc(&dw, w.size()*4));
+            CK(cudaMalloc(&dxn_b, hb.size()*4)); CK(cudaMalloc(&dxn_r, hb.size()*4));
+            CK(cudaMalloc(&dq_b, hb.size())); CK(cudaMalloc(&dq_r, hb.size()));
+            CK(cudaMalloc(&dd_b, (size_t)bn*(HCN/32)*4)); CK(cudaMalloc(&dd_r, (size_t)bn*(HCN/32)*4));
+            CK(cudaMemcpy(dh_b, hb.data(), hb.size()*4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dh_r, hb.data(), hb.size()*4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dinj, inj.data(), inj.size()*4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dyv, yv.data(), yv.size()*4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dw, w.data(), w.size()*4, cudaMemcpyHostToDevice));
+            qwen4_hc_post_norm_quant_batch<<<dim3(HC, bn), 256>>>(dh_b, dinj, dyv, dw,
+                dxn_b, dq_b, dd_b, bn, HC, D, eps2);
+            qwen4_hc_post_batch<<<dim3((HCN+255)/256, bn), 256>>>(dh_r, dinj, dyv, D, HC, bn);
+            qwen4_hc_norm_quant_batch<<<dim3(HC, bn), 256>>>(dh_r, dw, dxn_r, dq_r, dd_r, bn, HC, D, eps2);
+            CK(cudaDeviceSynchronize());
+            std::vector<float> h1(hb.size()), h2(hb.size()), x1(hb.size()), x2(hb.size());
+            std::vector<float> d1((size_t)bn*(HCN/32)), d2((size_t)bn*(HCN/32));
+            std::vector<int8_t> q1(hb.size()), q2(hb.size());
+            CK(cudaMemcpy(h1.data(), dh_b, h1.size()*4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(h2.data(), dh_r, h2.size()*4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(x1.data(), dxn_b, x1.size()*4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(x2.data(), dxn_r, x2.size()*4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(q1.data(), dq_b, q1.size(), cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(q2.data(), dq_r, q2.size(), cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(d1.data(), dd_b, d1.size()*4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(d2.data(), dd_r, d2.size()*4, cudaMemcpyDeviceToHost));
+            report_exact("hc_post_norm_quant_batch h", h1.data(), h2.data(), (int)h1.size());
+            report_exact("hc_post_norm_quant_batch xn", x1.data(), x2.data(), (int)x1.size());
+            report_exact_i8("hc_post_norm_quant_batch q", q1.data(), q2.data(), (int)q1.size());
+            report_exact("hc_post_norm_quant_batch d", d1.data(), d2.data(), (int)d1.size());
+            cudaFree(dh_b); cudaFree(dh_r); cudaFree(dinj); cudaFree(dyv); cudaFree(dw);
+            cudaFree(dxn_b); cudaFree(dxn_r); cudaFree(dq_b); cudaFree(dq_r);
+            cudaFree(dd_b); cudaFree(dd_r);
+        }
         // ple_gate_batch
         {
             std::vector<float> key((size_t)bn*HCN), query((size_t)bn*HCN), val((size_t)bn*D);

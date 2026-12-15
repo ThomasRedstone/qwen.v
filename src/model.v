@@ -2137,8 +2137,13 @@ const pf_dbytes = u64(d_model * 4)
 
 @[inline]
 fn (m &Model) pf_gemm(w u64, q8 u64, d8 u64, ntok int, n_in int, n_out int, y u64) ! {
-	m.kt.qwen4_gemm_q4_0_soa_2d(m.drv, u32(cdiv(n_out, 64)), u32(cdiv(ntok, 32)), 1, 128, 1, 1, 0,
-		m.compute, w, q8, d8, ntok, n_in, n_out, y)!
+	if n_out >= 64 {
+		m.kt.qwen4_gemm_q4_0_soa_2d(m.drv, u32(cdiv(n_out, 64)), u32(cdiv(ntok, 32)), 1, 128, 1, 1,
+			0, m.compute, w, q8, d8, ntok, n_in, n_out, y)!
+	} else {
+		m.kt.qwen4_gemm_q4_0_soa(m.drv, u32(cdiv(n_out, 8)), u32(cdiv(ntok, 8)), 1, 256, 1, 1, 0,
+			m.compute, w, q8, d8, ntok, n_in, n_out, y)!
+	}
 }
 
 @[inline]
@@ -2193,15 +2198,27 @@ fn (m &Model) pf_hc_post(h_ptr u64, inj_ptr u64, y_ptr u64) ! {
 		m.compute, h_ptr, inj_ptr, y_ptr, d_model)!
 }
 
-// B6c: batched HC chain over a micro-chunk (bn tokens). Scratch aliases dead
-// pv.ydelta_dev; outputs go to h_base/inj_base/x_dst (the caller's contiguous
-// token-range views). Every kernel below is the exact single-token arithmetic.
-fn (m &Model) pf_hc_pre_batch(norm_w u64, down_w u64, up_w u64, inj_w u64,
-	h_base u64, inj_base u64, x_dst u64, bn int) ! {
-	pv := m.arena.prefill
+// B8b: fused/weight-reused HyperConnection prefill chain over a micro-chunk.
+// Scratch aliases dead pv.ydelta_dev; zero new VRAM. All arithmetic keeps the
+// exact per-token fp32 expression and reduction order of the B6c kernels.
+const pf_hc_bn = 64
+const pf_hc_bm = 32
+
+struct PfHcBufs {
+	xn u64
+	q8 u64
+	d8 u64
+	mid u64
+	midq8 u64
+	midd8 u64
+	u u64
+	part u64
+}
+
+fn pf_hc_bufs(base u64, bn int) PfHcBufs {
 	n := hc_streams * d_model
 	tok_n := u64(bn)
-	mut off := pv.ydelta_dev
+	mut off := base
 	xn := off
 	off = align_u64(xn + tok_n * u64(n) * 4, 256)
 	q8 := off
@@ -2215,17 +2232,48 @@ fn (m &Model) pf_hc_pre_batch(norm_w u64, down_w u64, up_w u64, inj_w u64,
 	midd8 := off
 	off = align_u64(midd8 + tok_n * u64(hc_lowrank / 32) * 4, 256)
 	u := off
+	off = align_u64(u + tok_n * u64(n) * 4, 256)
+	part := off
+	return PfHcBufs{
+		xn: xn
+		q8: q8
+		d8: d8
+		mid: mid
+		midq8: midq8
+		midd8: midd8
+		u: u
+		part: part
+	}
+}
+
+fn (m &Model) pf_hc_norm_quant(norm_w u64, h_base u64, hb PfHcBufs, bn int) ! {
 	m.kt.qwen4_hc_norm_quant_batch(m.drv, u32(hc_streams), u32(bn), 1, 256, 1, 1, 0,
-		m.compute, h_base, norm_w, xn, q8, d8, bn, hc_streams, d_model, m.eps)!
-	m.kt.qwen4_hc_down_batch(m.drv, u32(cdiv(hc_lowrank, 32)), u32(bn), 1, 256, 1, 1,
-		0, m.compute, down_w, q8, d8, n, hc_lowrank, bn, mid)!
-	m.kt.qwen4_hc_inject_batch(m.drv, u32(hc_streams), u32(bn), 1, 256, 1, 1, 0,
-		m.compute, inj_w, q8, d8, inj_base, n, hc_streams, bn)!
-	m.pf_quant_b(mid, midq8, midd8, bn, hc_lowrank)!
-	m.kt.qwen4_hc_up_batch(m.drv, u32(cdiv(n, 32)), u32(bn), 1, 256, 1, 1, 0, m.compute,
-		up_w, midq8, midd8, hc_lowrank, n, bn, u)!
-	m.kt.qwen4_hc_reduce_batch(m.drv, u32(cdiv(d_model, 256)), u32(bn), 1, 256, 1, 1,
-		0, m.compute, u, xn, x_dst, d_model, hc_streams, bn)!
+		m.compute, h_base, norm_w, hb.xn, hb.q8, hb.d8, bn, hc_streams, d_model, m.eps)!
+}
+
+// Fuse sub-layer k's hc_post with sub-layer k+1's 4-stream RMSNorm + Q8_1 quant.
+fn (m &Model) pf_hc_post_norm_quant(inj_base u64, y_base u64, norm_w u64, h_base u64,
+	hb PfHcBufs, bn int) ! {
+	m.kt.qwen4_hc_post_norm_quant_batch(m.drv, u32(hc_streams), u32(bn), 1, 256, 1, 1,
+		0, m.compute, h_base, inj_base, y_base, norm_w, hb.xn, hb.q8, hb.d8, bn, hc_streams,
+		d_model, m.eps)!
+}
+
+// After norm+quant: weight-reused down (+mid quant), inject, weight-reused up,
+// and fused reduce_quant into x_dst + q_out/d_out.
+fn (m &Model) pf_hc_pre_core(down_w u64, up_w u64, inj_w u64, inj_base u64, x_dst u64,
+	q_out u64, d_out u64, hb PfHcBufs, bn int) ! {
+	n := hc_streams * d_model
+	m.kt.qwen4_hc_down_2d(m.drv, u32(cdiv(hc_lowrank, pf_hc_bn)), u32(cdiv(bn, pf_hc_bm)), 8,
+		128, 1, 1, 0, m.compute, down_w, hb.q8, hb.d8, n, hc_lowrank, bn, hb.part)!
+	m.kt.qwen4_hc_down_combine(m.drv, u32(bn), 1, 1, 256, 1, 1, 0, m.compute, hb.part,
+		hc_lowrank, bn, hb.mid, hb.midq8, hb.midd8)!
+	m.kt.qwen4_hc_inject_batch(m.drv, u32(hc_streams), u32(bn), 1, 256, 1, 1, 0, m.compute,
+		inj_w, hb.q8, hb.d8, inj_base, n, hc_streams, bn)!
+	m.kt.qwen4_hc_up_2d(m.drv, u32(cdiv(n, pf_hc_bn)), u32(cdiv(bn, pf_hc_bm)), 1, 256, 1, 1,
+		0, m.compute, up_w, hb.midq8, hb.midd8, hc_lowrank, n, bn, hb.u)!
+	m.kt.qwen4_hc_reduce_quant_batch(m.drv, u32(cdiv(d_model, 256)), u32(bn), 1, 256, 1, 1,
+		0, m.compute, hb.u, hb.xn, x_dst, q_out, d_out, d_model, hc_streams, bn)!
 }
 
 fn (m &Model) pf_hc_post_batch(h_base u64, inj_base u64, y_base u64, bn int) ! {
@@ -2369,8 +2417,7 @@ fn (mut m Model) pf_gdn(l int, base int, bn int) ! {
 	keydim := gdn_hk * gdn_head_dim
 	valdim := gdn_hv * gdn_head_dim
 	qkv_dim := 2 * keydim + valdim
-	xin := pv.x_in + u64(base) * pf_dbytes
-	m.pf_quant_b(xin, pv.q8_a, pv.d8_a, bn, d_model)!
+	// x_in is already Q8_1 in pv.q8_a/d8_a (fused into hc_pre_core).
 	m.pf_gemm(soff(layer, dense_gdn_qkv[l]), pv.q8_a, pv.d8_a, bn, d_model, qkv_dim, pv.qkv)!
 	m.pf_gemm(soff(layer, dense_gdn_z[l]), pv.q8_a, pv.d8_a, bn, d_model, valdim, pv.z)!
 	m.pf_gemm(soff(layer, dense_gdn_b[l]), pv.q8_a, pv.d8_a, bn, d_model, gdn_hv, pv.gdn_b)!
@@ -2434,8 +2481,7 @@ fn (mut m Model) pf_qsa(l int, base int, bn int, pos0 int) ! {
 	idx_layer := a.d_qsa_idx_k + u64(qsa_idx) * m.idx_layer_stride
 	roll_sum := a.scratch.idx_roll_sum + u64(qsa_idx) * u64(indexer_head_dim) * 4
 	valdim := qsa_hq * qsa_head_dim
-	xin := pv.x_in + u64(base) * pf_dbytes
-	m.pf_quant_b(xin, pv.q8_a, pv.d8_a, bn, d_model)!
+	// x_in is already Q8_1 in pv.q8_a/d8_a (fused into hc_pre_core).
 	m.pf_gemm(soff(layer, dense_qsa_q[l]), pv.q8_a, pv.d8_a, bn, d_model, qsa_hq * qsa_head_dim * 2,
 		pv.qkv)!
 	m.pf_gemm(soff(layer, dense_qsa_k[l]), pv.q8_a, pv.d8_a, bn, d_model,
@@ -2606,15 +2652,16 @@ fn (mut m Model) pf_moe(l int, n int) ! {
 	a := m.arena
 	layer := a.d_dense
 	shared := a.d_shared + u64(l) * u64(shared_layer_bytes)
-	router_logits := pv.moe_q8
+	// Router logits live in shared_gate so pv.moe_q8/moe_d8 can be written by
+	// the fused hc_pre_core quantiser during the micro-chunk loop.
+	router_logits := pv.shared_gate
 	m.kt.qwen4_router_quant_pkt_batch(m.drv, u32(n), 1, 1, 256, 1, 1, 0, m.compute, pv.x_in,
 		pv.moe_pkt_dev, n)!
 	m.kt.qwen4_router_score_batch(m.drv, 8, u32(n), 1, 256, 1, 1, 0, m.compute, pv.moe_pkt_dev,
 		soff(layer, dense_router[l]), router_logits, n)!
 	m.kt.qwen4_router_top8_batch(m.drv, u32(n), 1, 1, 256, 1, 1, 0, m.compute, router_logits,
 		pv.moe_pkt_dev, n)!
-	// shared expert (batched)
-	m.pf_quant_b(pv.x_in, pv.moe_q8, pv.moe_d8, n, d_model)!
+	// shared expert (batched); q8/d8 already published by hc_pre_core.
 	m.pf_gemm(shared + u64(shared_gate_off), pv.moe_q8, pv.moe_d8, n, d_model, d_ff, pv.shared_gate)!
 	m.pf_gemm(shared + u64(shared_up_off), pv.moe_q8, pv.moe_d8, n, d_model, d_ff, pv.shared_up)!
 	m.kt.qwen4_swiglu_f32(m.drv, u32(cdiv(n * d_ff, 256)), 1, 1, 256, 1, 1, 0, m.compute,
@@ -2954,11 +3001,23 @@ fn (mut m Model) prefill_sub(ids []u32, off int, n int, pos0 int, is_final bool,
 		mut mc := 0
 		for mc < n {
 			bn := if n - mc < pf_mc { n - mc } else { pf_mc }
+			hb := pf_hc_bufs(pv.ydelta_dev, bn)
+			h_mc := pv.h_streams + u64(mc) * hcsz
+			inj_mc := pv.inj + u64(mc) * inj_step
+			inj2_mc := pv.inj2 + u64(mc) * inj_step
+			xin_mc := pv.x_in + u64(mc) * db
+			xout_mc := pv.x_out + u64(mc) * db
 			t_hc := C.qw4_now_us()
-			m.pf_hc_pre_batch(soff(layer, dense_hc_attn_norm[l]),
-				soff(layer, dense_hc_attn_down[l]), soff(layer, dense_hc_attn_up[l]),
-				soff(layer, dense_hc_attn_inject[l]), pv.h_streams + u64(mc) * hcsz,
-				pv.inj + u64(mc) * inj_step, pv.x_in + u64(mc) * db, bn)!
+			if l == 0 || (l == engram_layer && m.has_engram) {
+				m.pf_hc_norm_quant(soff(layer, dense_hc_attn_norm[l]), h_mc, hb, bn)!
+			} else {
+				// Fused previous-layer MoE post + this layer's attn norm/quant.
+				m.pf_hc_post_norm_quant(inj2_mc, xout_mc,
+					soff(layer, dense_hc_attn_norm[l]), h_mc, hb, bn)!
+			}
+			m.pf_hc_pre_core(soff(layer, dense_hc_attn_down[l]),
+				soff(layer, dense_hc_attn_up[l]), soff(layer, dense_hc_attn_inject[l]),
+				inj_mc, xin_mc, pv.q8_a, pv.d8_a, hb, bn)!
 			m.pf_stat_hc_us += C.qw4_now_us() - t_hc
 			t_attn := C.qw4_now_us()
 			if is_qsa {
@@ -2968,12 +3027,14 @@ fn (mut m Model) prefill_sub(ids []u32, off int, n int, pos0 int, is_final bool,
 			}
 			m.pf_stat_attn_us += C.qw4_now_us() - t_attn
 			t_hc2 := C.qw4_now_us()
-			m.pf_hc_post_batch(pv.h_streams + u64(mc) * hcsz, pv.inj + u64(mc) * inj_step,
-				pv.x_out + u64(mc) * db, bn)!
-			m.pf_hc_pre_batch(soff(layer, dense_hc_mlp_norm[l]),
-				soff(layer, dense_hc_mlp_down[l]), soff(layer, dense_hc_mlp_up[l]),
-				soff(layer, dense_hc_mlp_inject[l]), pv.h_streams + u64(mc) * hcsz,
-				pv.inj2 + u64(mc) * inj_step, pv.x_in + u64(mc) * db, bn)!
+			// Fused attention post + MLP 4-stream norm/quant; MLP x_in Q8_1
+			// lands directly in pv.moe_q8/pv.moe_d8 for pf_moe.
+			m.pf_hc_post_norm_quant(inj_mc, xout_mc,
+				soff(layer, dense_hc_mlp_norm[l]), h_mc, hb, bn)!
+			m.pf_hc_pre_core(soff(layer, dense_hc_mlp_down[l]),
+				soff(layer, dense_hc_mlp_up[l]), soff(layer, dense_hc_mlp_inject[l]),
+				inj2_mc, xin_mc, pv.moe_q8 + u64(mc) * u64(d_model),
+				pv.moe_d8 + u64(mc) * u64(d_model / 32) * 4, hb, bn)!
 			m.pf_stat_hc_us += C.qw4_now_us() - t_hc2
 			mc += bn
 		}
@@ -2982,9 +3043,20 @@ fn (mut m Model) prefill_sub(ids []u32, off int, n int, pos0 int, is_final bool,
 		m.pf_moe(l, n)!
 		m.pf_stat_moe_us += C.qw4_now_us() - t_moe
 
-		t_hc3 := C.qw4_now_us()
-		m.pf_hc_post_batch(pv.h_streams, pv.inj2, pv.x_out, n)!
-		m.pf_stat_hc_us += C.qw4_now_us() - t_hc3
+		// MoE post is deferred into the next layer's fused post+norm pass. Apply
+		// it here only when PLE (which touches H) or the final collapse needs H.
+		if l + 1 < n_layers {
+			if l + 1 == engram_layer && m.has_engram {
+				t_hc3 := C.qw4_now_us()
+				m.pf_hc_post_batch(pv.h_streams, pv.inj2, pv.x_out, n)!
+				m.pf_stat_hc_us += C.qw4_now_us() - t_hc3
+			}
+		} else if is_final {
+			t_hc3 := C.qw4_now_us()
+			m.pf_hc_post_batch(pv.h_streams + u64(n - 1) * hcsz,
+				pv.inj2 + u64(n - 1) * inj_step, pv.x_out + u64(n - 1) * db, 1)!
+			m.pf_stat_hc_us += C.qw4_now_us() - t_hc3
+		}
 		if m.pf_prog_active && m.pf_prog_total > 0 {
 			done := pos0 + (n * (l + 1)) / n_layers - m.pf_prog_base
 			m.pf_prog_cb(m.pf_prog_ctx, done, m.pf_prog_total)

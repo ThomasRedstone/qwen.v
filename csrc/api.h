@@ -430,6 +430,34 @@ QW4_KERNEL void qwen4_hc_post_batch(float *h, const float *inj,
                                     const float *y, int d, int streams,
                                     int n_tok);
 
+/* ---- B8b fused/weight-reused HyperConnection prefill ---------------- */
+
+// hc_post + next 4-stream RMSNorm + Q8_1 quant in one pass over H.
+QW4_KERNEL void qwen4_hc_post_norm_quant_batch(float *h, const float *inj,
+                                               const float *y, const float *w,
+                                               float *xn, int8_t *q, float *d,
+                                               int n_tok, int n_groups,
+                                               int group, float eps);
+// Weight-reused hc_down partial sums (8 decode-lane residue classes).
+// grid=(ceil(n_out/64), ceil(n_tok/32), 8), block=128.
+QW4_KERNEL void qwen4_hc_down_2d(const uint8_t *w, const int8_t *q8,
+                                 const float *d8, int n_in, int n_out,
+                                 int n_tok, float *part);
+// Tree-reduce the 8 residue partials, silu, then Q8_1 quantise mid.
+// grid=(n_tok), block=256 (n_out <= 256).
+QW4_KERNEL void qwen4_hc_down_combine(const float *part, int n_out,
+                                      int n_tok, float *mid, int8_t *midq,
+                                      float *midd8);
+// Weight-reused hc_up (sigmoid). grid=(ceil(n_out/64), ceil(n_tok/32)),
+// block=256.
+QW4_KERNEL void qwen4_hc_up_2d(const uint8_t *w, const int8_t *q8,
+                               const float *d8, int n_in, int n_out,
+                               int n_tok, float *y);
+// hc_reduce + Q8_1 quant of the mixed 2048 vector. grid=(ceil(d/256), n_tok).
+QW4_KERNEL void qwen4_hc_reduce_quant_batch(const float *u, const float *xn,
+                                            float *mixed, int8_t *q, float *dq,
+                                            int d, int streams, int n_tok);
+
 // GDN batch variants: conv/l2norm/gates + tiled recurrence + norm/gate.
 QW4_KERNEL void qwen4_conv_step_batch(float *ring, const float *w,
                                       const float *x, float *y, int n_tok,

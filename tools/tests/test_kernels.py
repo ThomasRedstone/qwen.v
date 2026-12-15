@@ -41,6 +41,8 @@ KERNELS = (
     "qwen4_hc_norm_quant_batch", "qwen4_hc_down_batch",
     "qwen4_hc_inject_batch", "qwen4_hc_up_batch",
     "qwen4_hc_reduce_batch", "qwen4_hc_post_batch",
+    "qwen4_hc_post_norm_quant_batch", "qwen4_hc_down_2d",
+    "qwen4_hc_down_combine", "qwen4_hc_up_2d", "qwen4_hc_reduce_quant_batch",
     "qwen4_conv_step_batch", "qwen4_gdn_l2norm_batch",
     "qwen4_gdn_gates_batch", "qwen4_gdn_step_batch_v2",
     "qwen4_gdn_norm_gate_batch",
