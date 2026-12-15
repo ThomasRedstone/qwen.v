@@ -2251,3 +2251,23 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .journal-page, .journal-page.is-open { transition: none !important; }
 }
+
+/* Infinite canvas: transform-based pan/zoom over an unbounded CSS grid */
+.diagram-viewport {
+  position: relative;
+  overflow: hidden;
+  padding: 0;
+  background-color: #0c0d0f;
+  background-repeat: repeat;
+  touch-action: none;
+  cursor: grab;
+}
+.tech-svg {
+  position: absolute;
+  left: 0;
+  top: 0;
+  margin: 0;
+  background: transparent;
+  transform-origin: 0 0;
+  will-change: transform;
+}

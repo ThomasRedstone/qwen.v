@@ -94,8 +94,11 @@
   const LANE_X = 240;
   const LANE_W = 996;
   const SVG_BASE_W = 1320;
+  const SVG_VB_W = 1260;
   const SVG_ASPECT = 1152 / 1260;
   let zoom = 1;
+  let panX = 0;
+  let panY = 0;
 
   const state = {
     engine: DEFAULT_ENGINE,
@@ -1853,14 +1856,58 @@
     $("#footerMeta").textContent = data.meta.branch + " · " + data.meta.head + " · " + data.meta.snapshot;
   }
 
-  function applyZoom(next) {
-    zoom = Math.max(0.35, Math.min(3, next));
+  function applyView() {
     const svg = $("#techSvg");
+    const vp = $("#diagramViewport");
     if (!svg) return;
     svg.style.width = Math.round(SVG_BASE_W * zoom) + "px";
+    svg.style.transform = `translate(${panX}px, ${panY}px)`;
+    if (vp) {
+      const unit = (SVG_BASE_W / SVG_VB_W) * zoom;
+      const fine = 24 * unit;
+      const major = 120 * unit;
+      vp.style.backgroundImage =
+        "linear-gradient(to right, #1a1c20 1px, transparent 1px), " +
+        "linear-gradient(to bottom, #1a1c20 1px, transparent 1px), " +
+        "linear-gradient(to right, #131518 1px, transparent 1px), " +
+        "linear-gradient(to bottom, #131518 1px, transparent 1px)";
+      vp.style.backgroundSize = `${major}px ${major}px, ${major}px ${major}px, ${fine}px ${fine}px, ${fine}px ${fine}px`;
+      vp.style.backgroundPosition = `${panX}px ${panY}px, ${panX}px ${panY}px, ${panX}px ${panY}px, ${panX}px ${panY}px`;
+    }
     svg.classList.toggle("is-lod", zoom < 0.8);
     const label = $("#zoomLabel");
     if (label) label.textContent = Math.round(zoom * 100) + "%";
+  }
+
+  function centerView() {
+    const vp = $("#diagramViewport");
+    if (!vp) return;
+    const w = SVG_BASE_W * zoom;
+    const h = w * SVG_ASPECT;
+    panX = (vp.clientWidth - w) / 2;
+    panY = (vp.clientHeight - h) / 2;
+  }
+
+  function applyZoom(next, anchor) {
+    const clamped = Math.max(0.35, Math.min(3, next));
+    if (anchor) {
+      const vp = $("#diagramViewport");
+      if (vp) {
+        const rect = vp.getBoundingClientRect();
+        const cx = anchor.clientX - rect.left;
+        const cy = anchor.clientY - rect.top;
+        const ux = (cx - panX) / zoom;
+        const uy = (cy - panY) / zoom;
+        zoom = clamped;
+        panX = cx - ux * zoom;
+        panY = cy - uy * zoom;
+      } else {
+        zoom = clamped;
+      }
+    } else {
+      zoom = clamped;
+    }
+    applyView();
     if (state.infoOpen) requestAnimationFrame(positionInfoOverlay);
   }
 
@@ -1869,24 +1916,10 @@
     if (!vp) return;
     const zW = Math.max(1, vp.clientWidth - 24) / SVG_BASE_W;
     const zH = Math.max(1, vp.clientHeight - 24) / (SVG_BASE_W * SVG_ASPECT);
-    applyZoom(Math.min(1.05, zW, zH));
-  }
-
-  function zoomAtClient(next, clientX, clientY) {
-    const vp = $("#diagramViewport");
-    const svg = $("#techSvg");
-    if (!vp || !svg) {
-      applyZoom(next);
-      return;
-    }
-    const before = svg.getBoundingClientRect();
-    const relX = before.width ? (clientX - before.left) / before.width : 0.5;
-    const relY = before.height ? (clientY - before.top) / before.height : 0.5;
-    applyZoom(next);
-    const after = svg.getBoundingClientRect();
-    vp.scrollLeft += (after.left + relX * after.width) - clientX;
-    vp.scrollTop += (after.top + relY * after.height) - clientY;
-    if (state.infoOpen) positionInfoOverlay();
+    zoom = Math.max(0.35, Math.min(1.05, zW, zH));
+    centerView();
+    applyView();
+    if (state.infoOpen) requestAnimationFrame(positionInfoOverlay);
   }
 
   function wireZoom() {
@@ -1899,19 +1932,21 @@
     vp.addEventListener("wheel", (event) => {
       event.preventDefault();
       const factor = event.deltaY < 0 ? 1.1 : 1 / 1.1;
-      zoomAtClient(zoom * factor, event.clientX, event.clientY);
+      applyZoom(zoom * factor, { clientX: event.clientX, clientY: event.clientY });
     }, { passive: false });
     let drag = null;
     vp.addEventListener("pointerdown", (event) => {
       if (event.button !== 0 || event.target.closest(".tech-node")) return;
-      drag = { x: event.clientX, y: event.clientY, sl: vp.scrollLeft, st: vp.scrollTop };
+      drag = { x: event.clientX, y: event.clientY, px: panX, py: panY };
       vp.classList.add("is-dragging");
       vp.setPointerCapture(event.pointerId);
     });
     vp.addEventListener("pointermove", (event) => {
       if (!drag) return;
-      vp.scrollLeft = drag.sl - (event.clientX - drag.x);
-      vp.scrollTop = drag.st - (event.clientY - drag.y);
+      panX = drag.px + (event.clientX - drag.x);
+      panY = drag.py + (event.clientY - drag.y);
+      applyView();
+      if (state.infoOpen) positionInfoOverlay();
     });
     const endDrag = () => {
       drag = null;
@@ -1919,8 +1954,9 @@
     };
     vp.addEventListener("pointerup", endDrag);
     vp.addEventListener("pointercancel", endDrag);
-    vp.addEventListener("scroll", positionInfoOverlay, { passive: true });
-    window.addEventListener("resize", positionInfoOverlay);
+    window.addEventListener("resize", () => {
+      if (state.infoOpen) positionInfoOverlay();
+    });
     document.addEventListener("keydown", (event) => {
       if (event.target && event.target.closest && event.target.closest("input, textarea, select")) return;
       const journalOpen = journalIsOpen();
@@ -1956,6 +1992,8 @@
       });
     }
     applyZoom(1);
+    centerView();
+    applyView();
   }
 
   function wireEvents() {
