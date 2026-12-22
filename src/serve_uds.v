@@ -721,7 +721,7 @@ fn run_uds_gguf_session(core string, tokenizer_path string, threads int, socket_
 	// (`gguf_plan_arena`, the same 4096→32768 ladder as the .q4e arena).
 	ctx_env := os.getenv_opt('QWEN4_CTX') or { '' }
 	ctx_override := ctx_env.int()
-	mut rt := gguf_runtime_open(mut drv, kt, core, engram, threads, ctx_override, -1, '') or {
+	mut rt := gguf_runtime_open(mut drv, kt, core, engram, threads, ctx_override, default_pin_mb, '') or {
 		println('runtime init failed: ${err}')
 		exit(1)
 	}

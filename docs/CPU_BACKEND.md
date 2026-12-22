@@ -5,6 +5,15 @@ Runs the GGUF path without a GPU, nvcc or libcuda. Needs AVX2, FMA and F16C.
     make cpu                       # bin/qwen4_cpu, bin/qwen4_cpu_serve
     ./bin/qwen4_cpu --gguf-gen <model.gguf> <id,id,...> <n> <ngram.gguf> <ctx>
 
+Server, from the repo root (then start the gateway as in the README):
+
+    python3 tools/export_tokenizer.py <tokenizer.json> build/tokenizer.bin
+    QWEN4_ENGRAM=<ngram.gguf> ./bin/qwen4_cpu_serve --serve-uds <model.gguf> build/tokenizer.bin 32 /tmp/engine.sock
+
+Prompts run one token at a time, so long ones are slow. If the disk is slow, use
+`QWEN4_KV_DISK=0`: a snapshot `fsync` that stalls for about 15 s makes the garbage
+collector abort the server.
+
 `v -d cpu` selects `src/cuda_bind_d_cpu.v` in place of `src/cuda_bind_notd_cpu.v`.
 `csrc/cpu/` then supplies the same 24 driver symbols over host memory, and
 `cuLaunchKernel` calls an AVX2 version of the kernel through a table generated
