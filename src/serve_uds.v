@@ -810,7 +810,7 @@ pub fn cmd_uds_echo(rest []string) {
 pub fn cmd_serve_uds(rest []string) {
 	core := if rest.len > 0 && rest[0] != '' { rest[0] } else { 'build/full/qwen4_core.q4e' }
 	tokenizer := if rest.len > 1 && rest[1] != '' { rest[1] } else { 'build/tokenizer.bin' }
-	threads := if rest.len > 2 { rest[2].int() } else { 6 }
+	threads := if rest.len > 2 { rest[2].int() } else { expert_threads() }
 	socket_path := if rest.len > 3 && rest[3] != '' {
 		rest[3]
 	} else {

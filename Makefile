@@ -18,7 +18,7 @@ CU_SRCS := csrc/kernels_all.cu csrc/gemv_sm61.cu csrc/hc_mix_sm61.cu \
            csrc/qsa_sm61.cu csrc/aux_sm61.cu \
            csrc/common_sm61.cuh csrc/moe_packet.cuh csrc/qwen4_dims.cuh csrc/api.h
 
-.PHONY: all preflight consts kernels gate0 gate0-params cubin driver test-engram bench-gemv clean test-parity-build test-hc-ple test-gdn test-qsa test-moe test-prefill-kernels test-gguf-kernels probe-vram parity determinism check-ckpt pack pack-hf check-hf synthetic-full tokenizer-bin serve-uds test-uds test-prefix
+.PHONY: all cpu preflight consts kernels gate0 gate0-params cubin driver test-engram bench-gemv clean test-parity-build test-hc-ple test-gdn test-qsa test-moe test-prefill-kernels test-gguf-kernels probe-vram parity determinism check-ckpt pack pack-hf check-hf synthetic-full tokenizer-bin serve-uds test-uds test-prefix
 
 all: gate0 driver
 
@@ -63,6 +63,25 @@ bin/qwen4_gp107: $(V_SRCS) src/qwen4_sm61.cubin src/qwen4_sm61.ptx $(CSRC_OBJ)
 bin/qwen4_serve: $(V_SRCS) src/qwen4_sm61.cubin src/qwen4_sm61.ptx $(CSRC_OBJ)
 	@mkdir -p bin
 	$(V) -prod -cc gcc -o $@ src/
+
+# CPU backend: no nvcc, libcuda or GPU. Runs GGUF models only (`-d cpu` selects
+# src/cuda_bind_d_cpu.v, which links these stand-ins for the driver).
+CPU_CFLAGS := -O3 -mavx2 -mfma -mf16c -pthread -std=c11 -Wall -Wextra -Icsrc -Icsrc/cpu
+CPU_OBJS := src/cuda_cpu.o src/pool_cpu.o src/kernels_cpu.o
+
+$(CPU_OBJS): src/%.o: csrc/cpu/%.c $(wildcard csrc/cpu/*.h csrc/cpu/*.inc) csrc/moe_packet.cuh csrc/qwen4_dims.cuh
+	$(CC) $(CPU_CFLAGS) -c -o $@ $<
+
+bin/qwen4_cpu: $(V_SRCS) $(CPU_OBJS) $(CSRC_OBJ)
+	@mkdir -p bin
+	$(V) -d cpu -prod -gc none -cc gcc -o $@ src/
+
+bin/qwen4_cpu_serve: $(V_SRCS) $(CPU_OBJS) $(CSRC_OBJ)
+	@mkdir -p bin
+	$(V) -d cpu -prod -cc gcc -o $@ src/
+
+cpu: bin/qwen4_cpu bin/qwen4_cpu_serve
+	@./bin/qwen4_cpu --selftest
 
 # Gate G1.1: libcuda.so.1 only, no libcudart, no stubs rpath.
 driver: bin/qwen4_gp107 bin/qwen4_serve
@@ -207,5 +226,5 @@ endif
 
 clean:
 	rm -rf build bin .pytest_cache
-	rm -f src/qwen4_sm61.cubin src/qwen4_sm61.ptx src/avx2_moe.o csrc/avx2_moe.o
+	rm -f src/qwen4_sm61.cubin src/qwen4_sm61.ptx src/avx2_moe.o csrc/avx2_moe.o $(CPU_OBJS)
 	find tools -name __pycache__ -type d -exec rm -rf {} +

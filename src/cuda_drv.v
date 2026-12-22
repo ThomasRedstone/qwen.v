@@ -15,16 +15,16 @@
 // No libcudart, no cuBLAS, no nvrtc. Kernels ship as an embedded cubin with an
 // embedded PTX fallback for drivers newer than the toolkit's SASS.
 //
+// The includes, link flags and embedded kernels live in cuda_bind_notd_cpu.v;
+// cuda_bind_d_cpu.v swaps in the CPU implementation of the same surface.
+//
 // Build: v -prod -gc none -cc gcc -o bin/qwen4_gp107 src/
 
 module main
 
 import os
 
-#include <cuda.h>
 #include "cuda_sys.h"
-
-#flag -lcuda
 
 const cu_success = 0
 const cu_memhostalloc_portable = u32(0x01)
@@ -68,11 +68,6 @@ fn C.cuMemFreeHost(p voidptr) int
 fn C.qw4_memlock_limit() u64
 
 const cu_driver_symbols = 24
-
-// -------------------------------------------------------------- embedded
-
-const cubin_blob = $embed_file('qwen4_sm61.cubin')
-const ptx_blob = $embed_file('qwen4_sm61.ptx')
 
 // ---------------------------------------------------------------- driver
 //
@@ -129,12 +124,12 @@ pub fn cuda_driver_open() !CudaDriver {
 // on this host. The .ptx is still generated for the kernel-compile gate.
 pub fn (mut d CudaDriver) load_module() ! {
 	mut m := voidptr(0)
-	rc := unsafe { C.cuModuleLoadData(&m, voidptr(cubin_blob.data())) }
+	rc := unsafe { C.cuModuleLoadData(&m, kernel_image()) }
 	if rc != cu_success {
 		return error('cuModuleLoadData(cubin) rc=${rc} (PTX fallback disabled: the CUDA 13 driver JIT rejects sm_61 PTX)')
 	}
 	d.mod_h = m
-	d.mod_kind = 'cubin'
+	d.mod_kind = backend_name
 }
 
 pub fn (d &CudaDriver) get_func(name string) !voidptr {
@@ -416,27 +411,7 @@ fn cmd_probe() {
 }
 
 fn cmd_selftest() {
-	mut ok := true
-	cb := cubin_blob.to_bytes()
-	pt := ptx_blob.to_bytes().bytestr()
-	println('embedded cubin: ${cb.len} bytes')
-	println('embedded ptx:   ${pt.len} bytes')
-
-	if cb.len < 1024 {
-		println('FAIL: cubin too small')
-		ok = false
-	} else if cb[0] != 0x7f || cb[1] != 0x45 || cb[2] != 0x4c || cb[3] != 0x46 {
-		println('FAIL: cubin is not an ELF image')
-		ok = false
-	}
-	if pt.len < 1024 || !pt.contains('.version') {
-		println('FAIL: ptx blob does not look like PTX')
-		ok = false
-	}
-	if !pt.contains('dp4a') {
-		println('FAIL: ptx does not use dp4a')
-		ok = false
-	}
+	mut ok := selftest_kernel_image()
 	if cu_driver_symbols != 24 {
 		println('FAIL: expected a closed 24-symbol libcuda surface')
 		ok = false

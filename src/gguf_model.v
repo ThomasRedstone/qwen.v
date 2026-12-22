@@ -1715,7 +1715,7 @@ pub fn cmd_gguf_moe(rest []string) {
 	for s in rest[1].split(',') {
 		toks << s.int()
 	}
-	mut threads := 6
+	mut threads := expert_threads()
 	if rest.len >= 4 {
 		threads = rest[3].int()
 	}
@@ -2142,9 +2142,15 @@ fn gguf_prefill_range(mut rt GgufRuntime, ids []int, chunk_b int) !u32 {
 	return last
 }
 
+// Routed-expert pool size for the CLI verbs that take no thread argument.
+fn expert_threads() int {
+	n := os.getenv('QWEN4_EXPERT_THREADS').int()
+	return if n > 0 { n } else { default_expert_threads }
+}
+
 fn gguf_extract_pin(rest []string) ([]string, int, string) {
 	mut out := []string{}
-	mut pm := -1 // default: auto-size from free VRAM (0 disables for A/B)
+	mut pm := default_pin_mb
 	mut po := ''
 	mut i := 0
 	for i < rest.len {
@@ -2725,7 +2731,7 @@ fn run_gguf_prefix_check(path string, engram string, ctx int) ! {
 	drv.load_module()!
 	mut kt := KernelTable{}
 	kt.resolve(&drv)!
-	mut rt := gguf_runtime_open(mut drv, kt, path, engram, 6, ctx, 0, '')!
+	mut rt := gguf_runtime_open(mut drv, kt, path, engram, expert_threads(), ctx, 0, '')!
 	rt.prefix.init(rt.ctx_cap, gguf_prefix_sizes(rt))!
 	vc := rt.vsize
 	a := seq_ids(vc, 12, 3, 1)
@@ -3202,7 +3208,7 @@ fn run_gguf_logits(path string, ids []int, out_dir string, engram string, ctx in
 	drv.load_module()!
 	mut kt := KernelTable{}
 	kt.resolve(&drv)!
-	mut rt := gguf_runtime_open(mut drv, kt, path, engram, 6, ctx, pin_mb, pin_order)!
+	mut rt := gguf_runtime_open(mut drv, kt, path, engram, expert_threads(), ctx, pin_mb, pin_order)!
 	stream := rt.stream
 	vsize := rt.vsize
 	h := drv.host_alloc(u64(vsize) * 4, 0)!
@@ -3250,7 +3256,7 @@ fn run_gguf_gen(path string, ids []int, n int, engram string, ctx int, pin_mb in
 	drv.load_module()!
 	mut kt := KernelTable{}
 	kt.resolve(&drv)!
-	mut rt := gguf_runtime_open(mut drv, kt, path, engram, 6, ctx, pin_mb, pin_order)!
+	mut rt := gguf_runtime_open(mut drv, kt, path, engram, expert_threads(), ctx, pin_mb, pin_order)!
 	mut last := u32(0)
 	tp0 := C.qw4_now_us()
 	last = gguf_prefill_range(mut rt, ids, chunk_b)!
@@ -3297,7 +3303,7 @@ fn run_gguf_profile(path string, ids []int, n int, engram string, ctx int, pin_m
 	drv.load_module()!
 	mut kt := KernelTable{}
 	kt.resolve(&drv)!
-	mut rt := gguf_runtime_open(mut drv, kt, path, engram, 6, ctx, pin_mb, pin_order)!
+	mut rt := gguf_runtime_open(mut drv, kt, path, engram, expert_threads(), ctx, pin_mb, pin_order)!
 	mut last := u32(0)
 	rt.prof.prof_on = true
 	tp0 := C.qw4_now_us()
@@ -3356,7 +3362,7 @@ fn run_gguf_trace_router(path string, ids []int, n int, out string, engram strin
 	drv.load_module()!
 	mut kt := KernelTable{}
 	kt.resolve(&drv)!
-	mut rt := gguf_runtime_open(mut drv, kt, path, engram, 6, ctx, 0, '')!
+	mut rt := gguf_runtime_open(mut drv, kt, path, engram, expert_threads(), ctx, 0, '')!
 	rt.moe.trace_on = true
 	mut last := u32(0)
 	for id in ids {
@@ -3450,7 +3456,7 @@ fn run_gguf_eval_nll(path string, ids []int, engram string, ctx int, pin_mb int,
 	drv.load_module()!
 	mut kt := KernelTable{}
 	kt.resolve(&drv)!
-	mut rt := gguf_runtime_open(mut drv, kt, path, engram, 6, ctx, pin_mb, pin_order)!
+	mut rt := gguf_runtime_open(mut drv, kt, path, engram, expert_threads(), ctx, pin_mb, pin_order)!
 	lg := unsafe { &f32(rt.h_logits) }
 	vs := rt.vsize
 	_ = rt.forward_token(u32(ids[0]), f32(1.0), true)!
@@ -3592,7 +3598,7 @@ pub fn cmd_gguf_serve(rest []string) {
 	pos, pin_mb, pin_order := gguf_extract_pin(rest)
 	model := if pos.len > 0 && pos[0] != '' { pos[0] } else { 'qwen4.gguf' }
 	engram := if pos.len > 1 { pos[1] } else { '-' }
-	threads := if pos.len > 2 { pos[2].int() } else { 6 }
+	threads := if pos.len > 2 { pos[2].int() } else { expert_threads() }
 	ctx := if pos.len > 3 { pos[3].int() } else { 0 } // 0 = auto (VRAM plan)
 	mut drv := cuda_driver_open() or {
 		println('CUDA init failed: ${err}')
